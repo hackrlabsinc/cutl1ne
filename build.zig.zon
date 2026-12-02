@@ -1,0 +1,11 @@
+.{
+    .name = .cutl1ne,
+    .version = "0.1.0",
+    .fingerprint = 0xe2704799b33b1586, // Changing this has security and trust implications.
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        // A sibling checkout of ChezUI. Nix builds substitute the pinned source here.
+        .chezui = .{ .path = "../chezui" },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "README.md" },
+}
