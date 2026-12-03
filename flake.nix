@@ -27,6 +27,12 @@
             pkgs.glib
           ];
           media = pkgs.ffmpeg-headless;
+          # The Luau release in build.zig.zon, placed where Zig looks for fetched packages.
+          luau = pkgs.fetchzip {
+            url = "https://github.com/luau-lang/luau/archive/refs/tags/0.738.tar.gz";
+            sha256 = "13dq891sjjq8pczi4fgkc7hldmvbp3bxjwnvc0n4ws7037bv5c4p";
+          };
+          luauPackage = "N-V-__8AAPjfGgFG_Ps7mXvCH5VHQbc2TojbrtiKBntwm277";
           root = ''
             export PKG_CONFIG_PATH="${
               lib.makeSearchPath "lib/pkgconfig" (
@@ -78,6 +84,7 @@
                 ./build.zig
                 ./build.zig.zon
                 ./src
+                ./data
                 ./README.md
                 ./flake.nix
               ];
@@ -92,12 +99,19 @@
             postUnpack = ''
               cp -r ${chezui} "$NIX_BUILD_TOP/chezui"
               chmod -R u+w "$NIX_BUILD_TOP/chezui"
+              mkdir -p "$sourceRoot/zig-pkg"
+              cp -r ${luau} "$sourceRoot/zig-pkg/${luauPackage}"
+              chmod -R u+w "$sourceRoot/zig-pkg"
             '';
             configurePhase = ''export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-cache"'';
             buildPhase = "zig build ${flags} -Doptimize=ReleaseSafe --prefix $out";
             doCheck = true;
             checkPhase = verify;
-            installPhase = "test -x $out/bin/cutl1ne";
+            installPhase = ''
+              test -x $out/bin/cutl1ne
+              test -f $out/share/applications/cutl1ne.desktop
+              test -f $out/share/mime/packages/cutl1ne-project.xml
+            '';
             meta.mainProgram = "cutl1ne";
           };
         in
@@ -152,6 +166,8 @@
               pkgs.sdl3
               pkgs.sdl3-ttf
               pkgs.pkg-config
+              pkgs.luau
+              pkgs.luau-lsp
               media
             ]
             ++ accessibility;

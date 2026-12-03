@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=cutl1ne
+GenericName=Video Editor
+Comment=Edit video in the editor or in code
+Exec=cutl1ne %f
+Terminal=false
+Categories=AudioVideo;Video;AudioVideoEditing;
+MimeType=application/x-cutl1ne-project;
+Keywords=video;editor;timeline;luau;

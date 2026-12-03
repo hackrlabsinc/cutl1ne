@@ -42,6 +42,9 @@ pub fn build(b: *std.Build) void {
 
     const exe = b.addExecutable(.{ .name = "cutl1ne", .root_module = app });
     b.installArtifact(exe);
+    // Lets file managers open .c1 projects with cutl1ne.
+    b.installFile("data/cutl1ne.desktop", "share/applications/cutl1ne.desktop");
+    b.installFile("data/cutl1ne-project.xml", "share/mime/packages/cutl1ne-project.xml");
     const run = b.addRunArtifact(exe);
     run.addPassthruArgs();
     b.step("run", "Open cutl1ne").dependOn(&run.step);
