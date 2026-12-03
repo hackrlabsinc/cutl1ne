@@ -3,3 +3,4 @@ zig-out/
 .direnv/
 /result
 /result-*
+zig-pkg/

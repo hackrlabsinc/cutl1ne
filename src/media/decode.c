@@ -30,8 +30,8 @@ static uint8_t *poster(AVFormatContext *format, int index,
     av_seek_frame(format, index, target, AVSEEK_FLAG_BACKWARD);
   int decoded = 0;
   // Bound the work for files whose seeks land far from a keyframe.
-  for (int reads = 0; !decoded && reads < 2000 &&
-                      av_read_frame(format, packet) >= 0;
+  for (int reads = 0;
+       !decoded && reads < 2000 && av_read_frame(format, packet) >= 0;
        ++reads) {
     if (packet->stream_index == index &&
         avcodec_send_packet(codec, packet) >= 0)
@@ -128,7 +128,8 @@ int cut_probe(const char *path, CutMediaInfo *info, int max_w, int max_h) {
       int64_t offset_us = info->duration_us / 10;
       if (offset_us > 2000000)
         offset_us = 2000000;
-      int64_t start = stream->start_time == AV_NOPTS_VALUE ? 0 : stream->start_time;
+      int64_t start =
+          stream->start_time == AV_NOPTS_VALUE ? 0 : stream->start_time;
       int64_t target =
           start + av_rescale_q(offset_us, AV_TIME_BASE_Q, stream->time_base);
       info->poster = poster(format, video, video_decoder, target, max_w, max_h,

@@ -1,0 +1,519 @@
+//! Project files: Luau scripts that evaluate to a project description.
+//!
+//! A project file runs in a sandbox: standard libraries are read-only, there is
+//! no file or network access, and runs are limited in memory and time, so the
+//! same file always describes the same project.
+const std = @import("std");
+const c = @import("luau");
+const model = @import("../timeline/model.zig");
+
+/// Project files are Luau source with their own extension, so file managers
+/// open them in cutl1ne and editors can still treat them as Luau.
+pub const extension = ".c1";
+pub const format_version = 1;
+
+/// Type definitions for luau-lsp, written into new projects.
+pub const definitions = @embedFile("cutl1ne.d.luau");
+
+pub const Media = struct {
+    /// The name the project uses for this file, such as `intro`.
+    name: []u8,
+    /// Absolute path, resolved against the project folder.
+    path: []u8,
+};
+
+pub const VideoCodec = enum { h264, hevc, av1, vp9, prores };
+pub const AudioCodec = enum { aac, opus, flac, mp3 };
+
+pub const Export = struct {
+    /// Absolute path; the container follows its extension.
+    path: []u8,
+    video: VideoCodec = .h264,
+    audio: AudioCodec = .aac,
+    /// Constant quality: lower is better. Each codec maps it to its own scale.
+    quality: u8 = 23,
+};
+
+pub const Project = struct {
+    allocator: std.mem.Allocator,
+    name: []u8,
+    width: u32,
+    height: u32,
+    rate: model.Rate,
+    /// Sorted by name, so reloads list media in a stable order.
+    media: []Media,
+    timeline: model.Timeline,
+    output: Export,
+
+    pub fn deinit(self: *Project) void {
+        for (self.media) |m| {
+            self.allocator.free(m.name);
+            self.allocator.free(m.path);
+        }
+        self.allocator.free(self.media);
+        self.allocator.free(self.name);
+        self.allocator.free(self.output.path);
+        self.timeline.deinit(self.allocator);
+    }
+
+    pub fn mediaIndex(self: Project, name: []const u8) ?u32 {
+        for (self.media, 0..) |m, i| if (std.mem.eql(u8, m.name, name)) return @intCast(i);
+        return null;
+    }
+
+    pub fn mediaNames(self: Project, buffer: [][]const u8) [][]const u8 {
+        for (self.media, 0..) |m, i| buffer[i] = m.name;
+        return buffer[0..self.media.len];
+    }
+};
+
+/// A failed load: the message includes the file and line when Luau knows them.
+pub const Failure = struct {
+    message: []u8,
+};
+
+pub const Result = union(enum) {
+    ok: Project,
+    failed: Failure,
+};
+
+const memory_limit = 256 * 1024 * 1024;
+const time_limit_ms = 2000;
+
+const Limits = struct {
+    used: usize = 0,
+    deadline: i128 = 0,
+};
+
+fn allocate(ud: ?*anyopaque, ptr: ?*anyopaque, old: usize, new: usize) callconv(.c) ?*anyopaque {
+    const limits: *Limits = @ptrCast(@alignCast(ud));
+    if (new == 0) {
+        std.c.free(ptr);
+        limits.used -|= old;
+        return null;
+    }
+    if (limits.used - @min(limits.used, old) + new > memory_limit) return null;
+    const result = std.c.realloc(ptr, new) orelse return null;
+    limits.used = limits.used - @min(limits.used, old) + new;
+    return result;
+}
+
+fn now() i128 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    return @as(i128, ts.sec) * std.time.ns_per_s + ts.nsec;
+}
+
+/// Stops scripts that run too long, such as an accidental infinite loop.
+fn interrupt(L: ?*c.lua_State, gc: c_int) callconv(.c) void {
+    if (gc >= 0) return;
+    const limits: *Limits = @ptrCast(@alignCast(c.lua_callbacks(L).*.userdata));
+    if (now() > limits.deadline) {
+        c.lua_callbacks(L).*.interrupt = null;
+        _ = c.luaL_errorL(L, "the project took longer than %d ms to evaluate", @as(c_int, time_limit_ms));
+    }
+}
+
+/// `cutl1ne.project(spec)`: checks the spec's shape where the script calls it, so
+/// mistakes are reported on the right line. Returns the spec unchanged.
+fn projectFunction(L: ?*c.lua_State) callconv(.c) c_int {
+    c.luaL_checktype(L, 1, c.LUA_TTABLE);
+    inline for (.{ "width", "height" }) |field| {
+        _ = c.lua_getfield(L, 1, field);
+        const n = c.lua_tonumberx(L, -1, null);
+        if (c.lua_type(L, -1) != c.LUA_TNUMBER or n < 1 or n > 16384 or n != @floor(n))
+            return fail(L, field ++ " must be a whole number of pixels between 1 and 16384", .{});
+        c.lua_settop(L, -2);
+    }
+    _ = c.lua_getfield(L, 1, "fps");
+    if (parseFps(L, -1) == null) return fail(L, "fps must be a positive number or a ratio such as \"60000/1001\"", .{});
+    c.lua_settop(L, -2);
+    _ = c.lua_getfield(L, 1, "media");
+    if (c.lua_type(L, -1) != c.LUA_TNIL) {
+        if (c.lua_type(L, -1) != c.LUA_TTABLE) return fail(L, "media must be a table of names and file paths", .{});
+        c.lua_pushnil(L);
+        while (c.lua_next(L, -2) != 0) {
+            if (c.lua_type(L, -2) != c.LUA_TSTRING) return fail(L, "media names must be strings", .{});
+            if (c.lua_type(L, -1) != c.LUA_TSTRING) return fail(L, "media.%s must be a file path string", .{c.lua_tolstring(L, -2, null)});
+            c.lua_settop(L, -2);
+        }
+    }
+    c.lua_settop(L, 1);
+    return 1;
+}
+
+/// Raises an error located at the script line that called the builtin.
+fn fail(L: ?*c.lua_State, comptime format: [*:0]const u8, args: anytype) c_int {
+    c.luaL_where(L, 1);
+    _ = @call(.auto, c.lua_pushfstringL, .{ L, format } ++ args);
+    c.lua_concat(L, 2);
+    c.lua_error(L);
+}
+
+/// Reads an fps value at `index`: a number, or a "num/den" string.
+fn parseFps(L: ?*c.lua_State, index: c_int) ?[2]u32 {
+    switch (c.lua_type(L, index)) {
+        c.LUA_TNUMBER => {
+            const n = c.lua_tonumberx(L, index, null);
+            if (!(n > 0 and n <= 1000)) return null;
+            // Whole rates stay exact; fractional ones keep three decimals.
+            if (n == @floor(n)) return .{ @intFromFloat(n), 1 };
+            return .{ @intFromFloat(@round(n * 1000)), 1000 };
+        },
+        c.LUA_TSTRING => {
+            const text = std.mem.span(c.lua_tolstring(L, index, null));
+            const slash = std.mem.indexOfScalar(u8, text, '/');
+            const num = std.fmt.parseInt(u32, if (slash) |i| text[0..i] else text, 10) catch return null;
+            const den = if (slash) |i| std.fmt.parseInt(u32, text[i + 1 ..], 10) catch return null else 1;
+            if (num == 0 or den == 0 or num / den > 1000) return null;
+            return .{ num, den };
+        },
+        else => return null,
+    }
+}
+
+fn failure(allocator: std.mem.Allocator, comptime format: []const u8, args: anytype) Result {
+    return .{ .failed = .{ .message = std.fmt.allocPrint(allocator, format, args) catch @constCast("out of memory") } };
+}
+
+/// Evaluates `source`, named `chunk` in error messages, for the project in `dir`.
+pub fn evaluate(allocator: std.mem.Allocator, source: []const u8, chunk: []const u8, dir: []const u8) Result {
+    var limits = Limits{ .deadline = now() + time_limit_ms * std.time.ns_per_ms };
+    const L = c.lua_newstate(allocate, &limits) orelse return failure(allocator, "{s}: not enough memory to start Luau", .{chunk});
+    defer c.lua_close(L);
+    c.luaL_openlibs(L);
+    c.lua_createtable(L, 0, 2);
+    c.lua_pushcclosurek(L, projectFunction, "project", 0, null);
+    c.lua_setfield(L, -2, "project");
+    _ = c.lua_pushstring(L, "1");
+    c.lua_setfield(L, -2, "format");
+    c.lua_setfield(L, c.LUA_GLOBALSINDEX, "cutl1ne");
+    c.luaL_sandbox(L);
+    c.lua_callbacks(L).*.userdata = &limits;
+    c.lua_callbacks(L).*.interrupt = interrupt;
+
+    var name_buffer: [256]u8 = undefined;
+    const chunkname = std.fmt.bufPrintSentinel(&name_buffer, "={s}", .{chunk}, 0) catch "=project";
+    var size: usize = 0;
+    const bytecode = c.luau_compile(source.ptr, source.len, null, &size) orelse return failure(allocator, "{s}: could not compile", .{chunk});
+    defer std.c.free(bytecode);
+    const T = c.lua_newthread(L).?;
+    c.luaL_sandboxthread(T);
+    if (c.luau_load(T, chunkname.ptr, bytecode, size, 0) != 0 or c.lua_pcall(T, 0, 1, 0) != 0) {
+        const message = c.lua_tolstring(T, -1, null);
+        return failure(allocator, "{s}", .{if (message != null) std.mem.span(message) else "unknown error"});
+    }
+    if (c.lua_type(T, -1) != c.LUA_TTABLE) return failure(allocator, "{s}: the file must end with `return cutl1ne.project({{ ... }})`", .{chunk});
+    return read(allocator, T, chunk, dir) catch failure(allocator, "{s}: out of memory", .{chunk});
+}
+
+/// Reads the returned project table at the top of the stack.
+fn read(allocator: std.mem.Allocator, L: *c.lua_State, chunk: []const u8, dir: []const u8) !Result {
+    // A table that skipped `cutl1ne.project` still gets the same checks.
+    c.lua_pushcclosurek(L, projectFunction, "project", 0, null);
+    c.lua_pushvalue(L, -2);
+    if (c.lua_pcall(L, 1, 1, 0) != 0) return failure(allocator, "{s}: {s}", .{ chunk, std.mem.span(c.lua_tolstring(L, -1, null)) });
+
+    _ = c.lua_getfield(L, -1, "name");
+    const stem = std.fs.path.stem(chunk);
+    const name = try allocator.dupe(u8, if (c.lua_type(L, -1) == c.LUA_TSTRING) std.mem.span(c.lua_tolstring(L, -1, null)) else stem);
+    errdefer allocator.free(name);
+    c.lua_settop(L, -2);
+    _ = c.lua_getfield(L, -1, "width");
+    const width: u32 = @intFromFloat(c.lua_tonumberx(L, -1, null));
+    _ = c.lua_getfield(L, -2, "height");
+    const height: u32 = @intFromFloat(c.lua_tonumberx(L, -1, null));
+    _ = c.lua_getfield(L, -3, "fps");
+    const fps = parseFps(L, -1).?;
+    c.lua_settop(L, -4);
+
+    var media: std.ArrayList(Media) = .empty;
+    errdefer {
+        for (media.items) |m| {
+            allocator.free(m.name);
+            allocator.free(m.path);
+        }
+        media.deinit(allocator);
+    }
+    _ = c.lua_getfield(L, -1, "media");
+    if (c.lua_type(L, -1) == c.LUA_TTABLE) {
+        c.lua_pushnil(L);
+        while (c.lua_next(L, -2) != 0) {
+            const key = std.mem.span(c.lua_tolstring(L, -2, null));
+            const value = std.mem.span(c.lua_tolstring(L, -1, null));
+            const path = if (std.fs.path.isAbsolute(value)) try allocator.dupe(u8, value) else try std.fs.path.join(allocator, &.{ dir, value });
+            errdefer allocator.free(path);
+            try media.append(allocator, .{ .name = try allocator.dupe(u8, key), .path = path });
+            c.lua_settop(L, -2);
+        }
+    }
+    c.lua_settop(L, -2);
+    std.mem.sort(Media, media.items, {}, struct {
+        fn less(_: void, a: Media, b: Media) bool {
+            return std.mem.lessThan(u8, a.name, b.name);
+        }
+    }.less);
+    var project = Project{ .allocator = allocator, .name = name, .width = width, .height = height, .rate = .{ .num = fps[0], .den = fps[1] }, .media = try media.toOwnedSlice(allocator), .timeline = .{}, .output = undefined };
+    var problem: [200]u8 = undefined;
+    project.timeline = readTimeline(allocator, L, &project, &problem) catch |err| {
+        const message = if (err == error.Invalid) std.mem.sliceTo(&problem, 0) else "out of memory";
+        const result = failure(allocator, "{s}: {s}", .{ chunk, message });
+        project.timeline = .{};
+        project.output.path = &.{};
+        project.deinit();
+        return result;
+    };
+    project.output = readExport(allocator, L, dir, name, &problem) catch |err| {
+        const message = if (err == error.Invalid) std.mem.sliceTo(&problem, 0) else "out of memory";
+        const result = failure(allocator, "{s}: {s}", .{ chunk, message });
+        project.output.path = &.{};
+        project.deinit();
+        return result;
+    };
+    return .{ .ok = project };
+}
+
+fn complain(problem: *[200]u8, comptime format: []const u8, args: anytype) error{Invalid} {
+    const text = std.fmt.bufPrint(problem[0 .. problem.len - 1], format, args) catch problem[0 .. problem.len - 1];
+    problem[text.len] = 0;
+    return error.Invalid;
+}
+
+/// A time value at `index`: seconds as a number, or a string such as "00:00:02:00" or "2.5s".
+fn timeAt(L: *c.lua_State, index: c_int, rate: model.Rate) ?i64 {
+    return switch (c.lua_type(L, index)) {
+        c.LUA_TNUMBER => rate.frames(c.lua_tonumberx(L, index, null)),
+        c.LUA_TSTRING => model.parseTime(std.mem.span(c.lua_tolstring(L, index, null)), rate) catch null,
+        else => null,
+    };
+}
+
+/// Reads `timeline = { video = { track, ... }, audio = { track, ... } }` from the project table at the top.
+fn readTimeline(allocator: std.mem.Allocator, L: *c.lua_State, project: *const Project, problem: *[200]u8) !model.Timeline {
+    var timeline = model.Timeline{};
+    errdefer timeline.deinit(allocator);
+    _ = c.lua_getfield(L, -1, "timeline");
+    defer c.lua_settop(L, -2);
+    if (c.lua_type(L, -1) == c.LUA_TNIL) {
+        // A new project starts with one video and one audio track.
+        try timeline.tracks.append(allocator, .{ .kind = .video });
+        try timeline.tracks.append(allocator, .{ .kind = .audio });
+        return timeline;
+    }
+    if (c.lua_type(L, -1) != c.LUA_TTABLE) return complain(problem, "timeline must be a table with video and audio tracks", .{});
+    inline for (.{ model.Kind.video, model.Kind.audio }) |kind| {
+        const kind_name = @tagName(kind);
+        _ = c.lua_getfield(L, -1, kind_name);
+        defer c.lua_settop(L, -2);
+        if (c.lua_type(L, -1) != c.LUA_TNIL) {
+            if (c.lua_type(L, -1) != c.LUA_TTABLE) return complain(problem, "timeline.{s} must be a list of tracks", .{kind_name});
+            const tracks = c.lua_objlen(L, -1);
+            for (1..@as(usize, @intCast(tracks)) + 1) |ti| {
+                _ = c.lua_rawgeti(L, -1, @intCast(ti));
+                defer c.lua_settop(L, -2);
+                if (c.lua_type(L, -1) != c.LUA_TTABLE) return complain(problem, "timeline.{s}[{d}] must be a track table", .{ kind_name, ti });
+                var track = model.Track{ .kind = kind };
+                errdefer track.clips.deinit(allocator);
+                _ = c.lua_getfield(L, -1, "speed");
+                if (c.lua_type(L, -1) != c.LUA_TNIL) {
+                    const speed = c.lua_tonumberx(L, -1, null);
+                    if (c.lua_type(L, -1) != c.LUA_TNUMBER or !(speed >= 0.1 and speed <= 16)) return complain(problem, "timeline.{s}[{d}].speed must be a number from 0.1 to 16", .{ kind_name, ti });
+                    track.speed = speed;
+                }
+                c.lua_settop(L, -2);
+                _ = c.lua_getfield(L, -1, "height");
+                if (c.lua_type(L, -1) == c.LUA_TNUMBER) track.height = std.math.clamp(@as(i32, @intFromFloat(c.lua_tonumberx(L, -1, null))), model.min_track_height, model.max_track_height);
+                c.lua_settop(L, -2);
+                _ = c.lua_getfield(L, -1, "clips");
+                defer c.lua_settop(L, -2);
+                if (c.lua_type(L, -1) == c.LUA_TTABLE) {
+                    const clips = c.lua_objlen(L, -1);
+                    for (1..@as(usize, @intCast(clips)) + 1) |ci| {
+                        _ = c.lua_rawgeti(L, -1, @intCast(ci));
+                        defer c.lua_settop(L, -2);
+                        if (c.lua_type(L, -1) != c.LUA_TTABLE) return complain(problem, "timeline.{s}[{d}].clips[{d}] must be a clip table", .{ kind_name, ti, ci });
+                        _ = c.lua_getfield(L, -1, "media");
+                        const media_name = if (c.lua_type(L, -1) == c.LUA_TSTRING) std.mem.span(c.lua_tolstring(L, -1, null)) else "";
+                        const media = project.mediaIndex(media_name) orelse return complain(problem, "timeline.{s}[{d}].clips[{d}].media names \"{s}\", which is not in media", .{ kind_name, ti, ci, media_name });
+                        c.lua_settop(L, -2);
+                        var times: [3]i64 = undefined;
+                        inline for (.{ "at", "from", "to" }, 0..) |field, fi| {
+                            _ = c.lua_getfield(L, -1, field);
+                            times[fi] = timeAt(L, -1, project.rate) orelse return complain(problem, "timeline.{s}[{d}].clips[{d}].{s} must be a time such as \"00:00:02:00\" or \"2.5s\"", .{ kind_name, ti, ci, field });
+                            c.lua_settop(L, -2);
+                        }
+                        const clip = model.Clip{ .media = media, .at = times[0], .from = times[1], .to = times[2] };
+                        if (clip.from < 0 or clip.to <= clip.from) return complain(problem, "timeline.{s}[{d}].clips[{d}] must end after it starts", .{ kind_name, ti, ci });
+                        if (!track.fits(clip, null)) return complain(problem, "timeline.{s}[{d}].clips[{d}] overlaps another clip on its track", .{ kind_name, ti, ci });
+                        try track.clips.append(allocator, clip);
+                        track.sort();
+                    }
+                }
+                try timeline.tracks.append(allocator, track);
+            }
+        }
+    }
+    if (timeline.count(.video) == 0) try timeline.tracks.append(allocator, .{ .kind = .video });
+    if (timeline.count(.audio) == 0) try timeline.tracks.append(allocator, .{ .kind = .audio });
+    return timeline;
+}
+
+/// Reads `export = { path = ..., video = "h264", audio = "aac", quality = 23 }`.
+fn readExport(allocator: std.mem.Allocator, L: *c.lua_State, dir: []const u8, name: []const u8, problem: *[200]u8) !Export {
+    _ = c.lua_getfield(L, -1, "export");
+    defer c.lua_settop(L, -2);
+    var result = Export{ .path = undefined };
+    var path: []const u8 = "";
+    if (c.lua_type(L, -1) == c.LUA_TTABLE) {
+        _ = c.lua_getfield(L, -1, "path");
+        if (c.lua_type(L, -1) == c.LUA_TSTRING) path = std.mem.span(c.lua_tolstring(L, -1, null));
+        c.lua_settop(L, -2);
+        inline for (.{ .{ "video", VideoCodec }, .{ "audio", AudioCodec } }) |entry| {
+            _ = c.lua_getfield(L, -1, entry[0]);
+            if (c.lua_type(L, -1) == c.LUA_TSTRING) {
+                const text = std.mem.span(c.lua_tolstring(L, -1, null));
+                @field(result, entry[0]) = std.meta.stringToEnum(entry[1], text) orelse return complain(problem, "export.{s} must be one of {s}", .{ entry[0], comptime names(entry[1]) });
+            }
+            c.lua_settop(L, -2);
+        }
+        _ = c.lua_getfield(L, -1, "quality");
+        if (c.lua_type(L, -1) == c.LUA_TNUMBER) {
+            const q = c.lua_tonumberx(L, -1, null);
+            if (!(q >= 0 and q <= 51)) return complain(problem, "export.quality must be from 0 (best) to 51", .{});
+            result.quality = @intFromFloat(q);
+        }
+        c.lua_settop(L, -2);
+    } else if (c.lua_type(L, -1) != c.LUA_TNIL) return complain(problem, "export must be a table", .{});
+    var default_name: [256]u8 = undefined;
+    if (path.len == 0) path = std.fmt.bufPrint(&default_name, "{s}.mp4", .{name}) catch "export.mp4";
+    result.path = if (std.fs.path.isAbsolute(path)) try allocator.dupe(u8, path) else try std.fs.path.join(allocator, &.{ dir, path });
+    return result;
+}
+
+fn names(comptime E: type) []const u8 {
+    comptime var text: []const u8 = "";
+    inline for (@typeInfo(E).@"enum".field_names, 0..) |field, i| text = text ++ (if (i > 0) ", " else "") ++ "\"" ++ field ++ "\"";
+    return text;
+}
+
+pub const template =
+    "--!strict\n" ++
+    "-- A cutl1ne project. Edit it here or in cutl1ne; each picks up the other's changes.\n" ++
+    "-- Paths are relative to this folder.\n" ++
+    "\n" ++
+    "return cutl1ne.project({{\n" ++
+    "\tname = \"{s}\",\n" ++
+    "\twidth = 1920,\n" ++
+    "\theight = 1080,\n" ++
+    "\tfps = 24,\n" ++
+    "\tmedia = {{}},\n" ++
+    "\ttimeline = {{\n" ++
+    "\t\tvideo = {{\n" ++
+    "\t\t\t{{ clips = {{}} }},\n" ++
+    "\t\t}},\n" ++
+    "\t\taudio = {{\n" ++
+    "\t\t\t{{ clips = {{}} }},\n" ++
+    "\t\t}},\n" ++
+    "\t}},\n" ++
+    "\texport = {{ path = \"{s}.mp4\", video = \"h264\", audio = \"aac\", quality = 23 }},\n" ++
+    "}})\n";
+
+/// luau-lsp settings for VS Code; other editors take the same definitions file.
+pub const vscode_settings =
+    \\{
+    \\  "files.associations": { "*.c1": "luau" },
+    \\  "luau-lsp.types.definitionFiles": ["cutl1ne.d.luau"],
+    \\  "luau-lsp.platform.type": "standard"
+    \\}
+    \\
+;
+pub const luaurc =
+    \\{ "languageMode": "strict" }
+    \\
+;
+
+fn expectFailure(source: []const u8, needle: []const u8) !void {
+    var result = evaluate(std.testing.allocator, source, "interview.c1", "/p");
+    switch (result) {
+        .ok => |*p| {
+            p.deinit();
+            return error.TestExpectedFailure;
+        },
+        .failed => |f| {
+            defer std.testing.allocator.free(f.message);
+            if (std.mem.indexOf(u8, f.message, needle) == null) {
+                std.debug.print("message: {s}\n", .{f.message});
+                return error.TestUnexpectedMessage;
+            }
+        },
+    }
+}
+
+test "a project evaluates with functions and resolves media against its folder" {
+    const source =
+        \\--!strict
+        \\local function clip(n: number): string return "media/take-" .. n .. ".mov" end
+        \\local media: {[string]: string} = { intro = "intro.mp4", abs = "/footage/a.mov" }
+        \\for i = 1, 2 do media["take" .. i] = clip(i) end
+        \\return cutl1ne.project({ name = "Interview", width = 3840, height = 2160, fps = "60000/1001", media = media })
+    ;
+    var result = evaluate(std.testing.allocator, source, "interview.c1", "/home/me/cut");
+    defer switch (result) {
+        .ok => |*p| p.deinit(),
+        .failed => |f| std.testing.allocator.free(f.message),
+    };
+    const p = result.ok;
+    try std.testing.expectEqualStrings("Interview", p.name);
+    try std.testing.expect(p.width == 3840 and p.height == 2160 and p.rate.num == 60000 and p.rate.den == 1001);
+    try std.testing.expectEqual(@as(usize, 2), p.timeline.tracks.items.len);
+    try std.testing.expectEqualStrings("/home/me/cut/Interview.mp4", p.output.path);
+    try std.testing.expectEqual(@as(usize, 4), p.media.len);
+    try std.testing.expectEqualStrings("abs", p.media[0].name);
+    try std.testing.expectEqualStrings("/footage/a.mov", p.media[0].path);
+    try std.testing.expectEqualStrings("/home/me/cut/intro.mp4", p.media[1].path);
+    try std.testing.expectEqualStrings("/home/me/cut/media/take-2.mov", p.media[3].path);
+}
+
+test "mistakes report the file and line" {
+    try expectFailure("return cutl1ne.project({ width = 1920, height = 1080, fps = 24,\n media = { intro = 3 } })", "interview.c1:1: media.intro must be a file path string");
+    try expectFailure("local x = \nreturn 1", "interview.c1:2:");
+    try expectFailure("return 5", "must end with `return cutl1ne.project");
+    try expectFailure("error('no footage yet')", "interview.c1:1: no footage yet");
+    try expectFailure("return cutl1ne.project({ width = 0, height = 1, fps = 24 })", "width must be a whole number");
+}
+
+test "the sandbox blocks file access and stops runaway scripts" {
+    try expectFailure("io.open('/etc/passwd')", "interview.c1:1:");
+    try expectFailure("cutl1ne.project = nil", "readonly");
+    try expectFailure("while true do end", "took longer than 2000 ms");
+}
+
+test "timelines and export settings are read with precise error paths" {
+    const source =
+        \\return cutl1ne.project({ width = 1920, height = 1080, fps = 24,
+        \\  media = { intro = "intro.mp4", tone = "tone.wav" },
+        \\  timeline = {
+        \\    video = { { speed = 2, height = 90, clips = { { media = "intro", at = "1s", from = "00:00:00:12", to = 3 } } } },
+        \\    audio = { { clips = { { media = "tone", at = 0, from = "0s", to = "10s" } } }, { clips = {} } },
+        \\  },
+        \\  export = { path = "/renders/cut.mkv", video = "av1", audio = "opus", quality = 30 } })
+    ;
+    var result = evaluate(std.testing.allocator, source, "cut.c1", "/p");
+    defer switch (result) {
+        .ok => |*p| p.deinit(),
+        .failed => |f| std.testing.allocator.free(f.message),
+    };
+    if (result == .failed) std.debug.print("{s}\n", .{result.failed.message});
+    const p = result.ok;
+    const tracks = p.timeline.tracks.items;
+    try std.testing.expectEqual(@as(usize, 3), tracks.len);
+    try std.testing.expect(tracks[0].kind == .video and tracks[0].speed == 2 and tracks[0].height == 90);
+    try std.testing.expectEqual(model.Clip{ .media = 0, .at = 24, .from = 12, .to = 72 }, tracks[0].clips.items[0]);
+    try std.testing.expect(tracks[1].kind == .audio and tracks[1].clips.items[0].to == 240 and tracks[2].clips.items.len == 0);
+    try std.testing.expect(p.output.video == .av1 and p.output.audio == .opus and p.output.quality == 30);
+
+    try expectFailure("return cutl1ne.project({ width = 1, height = 1, fps = 24, timeline = { video = { { clips = { { media = \"missing\", at = 0, from = 0, to = 1 } } } } } })", "timeline.video[1].clips[1].media names \"missing\"");
+    try expectFailure("return cutl1ne.project({ width = 1, height = 1, fps = 24, media = { a = \"a\" }, timeline = { audio = { { clips = { { media = \"a\", at = 0, from = \"soon\", to = 1 } } } } } })", "timeline.audio[1].clips[1].from must be a time");
+    try expectFailure("return cutl1ne.project({ width = 1, height = 1, fps = 24, media = { a = \"a\" }, timeline = { video = { { clips = { { media = \"a\", at = 0, from = 0, to = 2 }, { media = \"a\", at = 1, from = 0, to = 2 } } } } } })", "overlaps another clip");
+    try expectFailure("return cutl1ne.project({ width = 1, height = 1, fps = 24, export = { video = \"divx\" } })", "export.video must be one of \"h264\", \"hevc\", \"av1\", \"vp9\", \"prores\"");
+}

@@ -652,6 +652,9 @@ pub fn main(init: std.process.Init) !u8 {
 test {
     _ = layout;
     _ = media;
+    _ = @import("project/project.zig");
+    _ = @import("timeline/model.zig");
+    _ = @import("project/edit.zig");
 }
 
 test "clip properties format the probe results" {

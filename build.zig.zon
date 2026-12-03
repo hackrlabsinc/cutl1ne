@@ -6,6 +6,10 @@
     .dependencies = .{
         // A sibling checkout of ChezUI. Nix builds substitute the pinned source here.
         .chezui = .{ .path = "../chezui" },
+        .luau = .{
+            .url = "https://github.com/luau-lang/luau/archive/refs/tags/0.738.tar.gz",
+            .hash = "N-V-__8AAPjfGgFG_Ps7mXvCH5VHQbc2TojbrtiKBntwm277",
+        },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src", "README.md" },
 }
