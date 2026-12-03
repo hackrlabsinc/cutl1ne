@@ -655,6 +655,8 @@ test {
     _ = @import("project/project.zig");
     _ = @import("timeline/model.zig");
     _ = @import("project/edit.zig");
+    _ = @import("media/stream.zig");
+    _ = @import("render/compose.zig");
 }
 
 test "clip properties format the probe results" {

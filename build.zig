@@ -17,8 +17,9 @@ pub fn build(b: *std.Build) void {
     app.addImport("chezui-atspi", chezui.module("chezui-atspi"));
     // FFmpeg reads media through a small C shim; see src/media/decode.h.
     app.addCSourceFile(.{ .file = b.path("src/media/decode.c") });
+    app.addCSourceFile(.{ .file = b.path("src/media/stream.c") });
     app.addIncludePath(b.path("src/media"));
-    for ([_][]const u8{ "libavformat", "libavcodec", "libavutil", "libswscale" }) |library| app.linkSystemLibrary(library, .{ .use_pkg_config = .force });
+    for ([_][]const u8{ "libavformat", "libavcodec", "libavutil", "libswscale", "libswresample", "libavfilter" }) |library| app.linkSystemLibrary(library, .{ .use_pkg_config = .force });
     app.link_libc = true;
 
     // Luau runs project files. Only the VM, compiler, and parser are built; type
