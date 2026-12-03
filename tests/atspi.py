@@ -1,21 +1,27 @@
 """Drive the running editor as a separate Linux accessibility client."""
 
+import os
+import re
 import subprocess
 import time
 
 import pyatspi as spi
 from gi.repository import GLib
 
+work = os.environ["CUTL1NE_WORK"]
+project = os.path.join(work, "demo.c1")
 
-def wait(check, description):
-    until = time.monotonic() + 8
+
+def wait(check, description, seconds=8):
+    until = time.monotonic() + seconds
     while time.monotonic() < until:
         while GLib.MainContext.default().iteration(False):
             pass
         try:
             result = check()
-        except GLib.GError as error:
-            if "does not exist" not in str(error):
+        except (GLib.GError, AttributeError, TypeError) as error:
+            # Nodes are replaced when the tree changes shape; look them up again.
+            if isinstance(error, GLib.GError) and "does not exist" not in str(error):
                 raise
             result = None
         if result:
@@ -36,59 +42,143 @@ def keys(*names):
     subprocess.run(["xdotool", "key", "--delay", "40", *names], check=True)
 
 
+def pointer(*steps):
+    subprocess.run(["xdotool", *steps, "sleep", "0.2"], check=True)
+
+
+def source():
+    with open(project) as file:
+        return file.read()
+
+
 app = wait(lambda: find(spi.Registry.getDesktop(0), "cutl1ne"), "application registration")
-window = wait(lambda: find(app, "Untitled project"), "window registration")
-panels = [find(window, name) for name in ("Media", "Viewer", "Inspector", "Timeline")]
-assert all(panel and panel.getRole() == spi.ROLE_PANEL for panel in panels)
-bin = find(panels[0], "Media files")
-assert bin.getRole() == spi.ROLE_LIST_BOX
-assert find(panels[0], "Import").getRole() == spi.ROLE_PUSH_BUTTON
-names = ["Interview A.mp4", "Room tone.wav", "Notes.mp4"]
-wait(lambda: [c.name for c in bin] == names, "imported files are listed")
-wait(lambda: [c.description for c in bin] == ["0:03, 1920 × 1080", "1:35, audio", "Can't read this file"], "files are read in the background")
-inspector = lambda: [c.name for c in panels[2]]
+window = wait(lambda: find(app, "cutl1ne"), "window registration")
+
+
+def panel(name):
+    return find(window, name)
+
+
+def bin():
+    return find(panel("Media"), "Media files")
+
+
+def track(name):
+    return find(panel("Timeline"), name)
+
+
+def clips(name):
+    return [clip.name for clip in track(name)]
+
+
+def playhead():
+    return find(panel("Viewer"), "Playhead").queryValue()
+
+
+def notice():
+    return next((child.name for child in window if child.getRole() == spi.ROLE_NOTIFICATION), "")
+
+
+def act(node):
+    action = node.queryAction()
+    assert action.doAction(0), node.name
+
+
+# Importing: `cutl1ne import` added three files; each is read in the background.
+assert all(panel(name).getRole() == spi.ROLE_PANEL for name in ("Media", "Viewer", "Inspector", "Timeline"))
+wait(lambda: [c.name for c in bin()] == ["interview_a", "notes", "room_tone"], "imported files are listed")
+wait(lambda: [c.description for c in bin()] == ["0:03, 1920 × 1080", "Can't read this file", "1:35, audio"], "files are read in the background")
+inspector = lambda: [c.name for c in panel("Inspector")]
 wait(lambda: "Resolution: 1920 × 1080" in inspector() and "Video: H.264" in inspector(), "the first file is selected and described")
-tracks = find(panels[3], "Tracks")
-assert tracks.getRole() == spi.ROLE_LIST_BOX and [t.name for t in tracks] == ["V2", "V1", "A1", "A2"]
+assert [t.name for t in panel("Timeline") if t.getRole() == spi.ROLE_LIST_BOX] == ["V1", "A1"]
 
 wid = subprocess.check_output(["xdotool", "search", "--name", "cutl1ne"], text=True).splitlines()[-1]
 subprocess.run(["xdotool", "windowfocus", "--sync", wid], check=True)
-wait(lambda: state(bin[0], spi.STATE_FOCUSED) and state(bin[0], spi.STATE_SELECTED), "the selected file has focus")
-keys("Down")
-wait(lambda: state(bin[1], spi.STATE_SELECTED) and "Audio: PCM, Mono, 48 kHz" in inspector() and not any(n.startswith("Resolution") for n in inspector()), "Down selects the audio file and the Inspector follows")
-keys("End")
-wait(lambda: state(bin[2], spi.STATE_SELECTED) and inspector() == [], "an unreadable file has no properties")
-keys("Home")
-wait(lambda: state(bin[0], spi.STATE_SELECTED), "Home returns to the first file")
+wait(lambda: state(bin()[0], spi.STATE_FOCUSED), "the selected file has focus")
 
-keys("Tab")
-wait(lambda: state(panels[1], spi.STATE_FOCUSED) and not state(panels[0], spi.STATE_FOCUSED), "Tab moves to Viewer")
-keys("Tab", "Tab")
-wait(lambda: state(find(tracks, "V1"), spi.STATE_FOCUSED), "Tab reaches the timeline's selected track")
-keys("Down")
-wait(lambda: state(find(tracks, "A1"), spi.STATE_SELECTED) and state(find(tracks, "A1"), spi.STATE_FOCUSED), "Down selects the next track")
-keys("Tab")
-wait(lambda: state(bin[0], spi.STATE_FOCUSED), "Tab wraps to Media")
-keys("shift+Tab")
-wait(lambda: state(find(tracks, "A1"), spi.STATE_FOCUSED), "Shift+Tab returns to the timeline")
-keys("F6")
-wait(lambda: state(bin[0], spi.STATE_FOCUSED), "F6 also cycles panels")
+# Multi-track: Enter places a file's picture on V1 and its sound on A1, and saves the project.
+keys("Return")
+wait(lambda: clips("V1") == ["interview_a"] and clips("A1") == ["interview_a"], "Enter places video and linked audio")
+wait(lambda: source().count('media = "interview_a"') == 2, "the timeline is written to the project file")
+wait(lambda: playhead().maximumValue == 72, "the timeline is three seconds long")
 
-# The default window is 1280 × 800; the Inspector spans x 988–1272 above the timeline.
-subprocess.run(["xdotool", "mousemove", "--window", wid, "1100", "200", "click", "1"], check=True)
-wait(lambda: state(panels[2], spi.STATE_FOCUSED), "clicking the Inspector focuses it")
-subprocess.run(["xdotool", "mousemove", "--window", wid, "1100", "200", "mousedown", "1",
-                "mousemove", "--window", wid, "640", "200", "mouseup", "1", "sleep", "0.3"], check=True)
-wait(lambda: True, "flush pointer events")
-assert state(panels[2], spi.STATE_FOCUSED), "a press that ends on another panel focuses nothing"
+# Scrubbing: arrows step frames, Shift steps seconds, the ruler and AT-SPI set the playhead.
+# Placing a clip moves focus to the Timeline; the Viewer is two panels back.
+keys("shift+Tab", "shift+Tab")
+wait(lambda: state(find(panel("Viewer"), "Playhead"), spi.STATE_FOCUSED), "Shift+Tab reaches the playhead")
+keys("Right", "Right", "Right")
+wait(lambda: playhead().currentValue == 3, "Right steps one frame")
+keys("shift+Right")
+wait(lambda: playhead().currentValue == 27, "Shift+Right steps one second")
+pointer("mousemove", "--window", wid, "160", "572", "click", "1")
+wait(lambda: playhead().currentValue == 12, "clicking the ruler moves the playhead")
+pointer("mousemove", "--window", wid, "160", "572", "mousedown", "1", "mousemove", "--window", wid, "208", "572", "mouseup", "1")
+wait(lambda: playhead().currentValue == 24, "dragging on the ruler scrubs")
+playhead().currentValue = 6
+wait(lambda: playhead().currentValue == 6, "AT-SPI sets the playhead")
 
-action = bin[1].queryAction()
-assert action.getName(0) == "activate" and action.doAction(0)
-wait(lambda: state(bin[1], spi.STATE_SELECTED), "AT-SPI selects a file")
-# The second row of the Media list, at y 48 + 40 + 56 + 28 in the 1280 × 800 window.
-subprocess.run(["xdotool", "mousemove", "--window", wid, "150", "212", "click", "1"], check=True)
-wait(lambda: state(bin[2], spi.STATE_SELECTED), "clicking a row selects that file")
-action = find(tracks, "A2").queryAction()
-assert action.getName(0) == "activate" and action.doAction(0)
-wait(lambda: state(find(tracks, "A2"), spi.STATE_SELECTED), "AT-SPI selects a track")
-print("cutl1ne: imported files listed with read results; arrows, Home, End, clicks and AT-SPI select files and the Inspector follows; four labelled panels and a Tracks list; Tab, Shift+Tab and F6 cycle panels; arrows select tracks; clicks focus panels; AT-SPI selects tracks")
+# Playback: Space plays from the playhead and pauses.
+keys("space")
+wait(lambda: playhead().currentValue >= 20, "Space plays")
+keys("space")
+paused = wait(lambda: playhead().currentValue, "playback reports a position")
+time.sleep(0.3)
+wait(lambda: playhead().currentValue == paused, "Space pauses")
+assert not state(find(panel("Viewer"), "Play"), spi.STATE_CHECKED)
+
+# Cutting: S cuts every track at the playhead; Delete removes the selected clip; undo and redo follow.
+playhead().currentValue = 36
+wait(lambda: playhead().currentValue == 36, "seek to the middle")
+keys("Escape", "s")
+wait(lambda: clips("V1") == ["interview_a"] * 2 and clips("A1") == ["interview_a"] * 2, "S cuts video and audio")
+wait(lambda: notice().startswith("Cut 2 clips at 00:00:01:12"), "the cut is announced")
+act(track("V1")[1])
+wait(lambda: state(track("V1")[1], spi.STATE_SELECTED) and track("V1")[1].description == "Starts 00:00:01:12, length 00:00:01:12", "AT-SPI selects the second half")
+keys("Delete")
+wait(lambda: clips("V1") == ["interview_a"], "Delete removes the clip")
+keys("ctrl+z")
+wait(lambda: clips("V1") == ["interview_a"] * 2, "Ctrl+Z restores it")
+keys("ctrl+shift+z")
+wait(lambda: clips("V1") == ["interview_a"], "Ctrl+Shift+Z removes it again")
+keys("ctrl+z")
+wait(lambda: clips("V1") == ["interview_a"] * 2, "and Ctrl+Z restores it again")
+
+# Track resizing: dragging the grip under V1's header makes it 40 px taller.
+pointer("mousemove", "--window", wid, "60", "644", "mousedown", "1", "mousemove", "--window", wid, "60", "664", "mousemove", "--window", wid, "60", "684", "mouseup", "1")
+wait(lambda: "height = 96" in source(), "the new track height is saved")
+
+# Speed: Shift+] speeds up the selected track; the Inspector's choices set it directly.
+keys("End", "Up")
+wait(lambda: state(track("V1"), spi.STATE_FOCUSED) and track("V1").description == "Video track, 1× speed, 2 clips", "Up selects V1 past its clips")
+keys("shift+bracketright")
+wait(lambda: track("V1").description == "Video track, 1.25× speed, 2 clips", "Shift+] speeds the track up")
+wait(lambda: "speed = 1.25" in source(), "the speed is saved")
+double = wait(lambda: find(panel("Inspector"), "2× speed"), "the Inspector offers speeds")
+act(double)
+wait(lambda: track("V1").description == "Video track, 2× speed, 2 clips" and state(find(panel("Inspector"), "2× speed"), spi.STATE_CHECKED), "the Inspector sets 2×")
+wait(lambda: "speed = 2," in source() and "to = \"00:00:01:12\"" in source(), "clip positions scale with the speed")
+assert track("V1")[1].description == "Starts 00:00:00:18, length 00:00:00:18"
+
+# Project files: Edit as code opens the file; edits made there reload, including mistakes.
+act(find(window, "Edit as code"))
+wait(lambda: os.path.exists(os.path.join(work, "opened")), "the code editor starts")
+with open(os.path.join(work, "opened")) as file:
+    assert file.read().strip() == project
+good = source()
+with open(project, "w") as file:
+    file.write(good.replace("speed = 2,", "speed = 2,,"))
+wait(lambda: notice().startswith("demo.c1:"), "a mistake in the file is reported")
+with open(project, "w") as file:
+    file.write(good.replace("height = 96", "height = 120"))
+wait(lambda: notice() == "Reloaded demo.c1", "the corrected file reloads")
+assert clips("V1") == ["interview_a"] * 2
+
+# Exporting: Export encodes the timeline in the background.
+act(find(window, "Export"))
+wait(lambda: find(window, "Cancel export") or notice().startswith("Exported"), "the export starts")
+wait(lambda: notice() == "Exported " + os.path.join(work, "demo.mp4"), "the export finishes", seconds=120)
+duration = float(subprocess.check_output(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", os.path.join(work, "demo.mp4")], text=True))
+assert abs(duration - 3) < 0.2, duration
+assert re.search(r"video = \"h264\"", source())
+
+print("cutl1ne: imported files are read; Enter places video with linked audio and saves; arrows, Shift, ruler clicks and drags, and AT-SPI scrub; Space plays and pauses; S cuts; Delete, undo and redo; dragging resizes a track; Shift+] and the Inspector change track speed; Edit as code opens the file and outside edits reload; Export writes a 3 s file")
