@@ -96,12 +96,18 @@ pub const Engine = struct {
         s.SDL_SignalCondition(self.wake);
         s.SDL_UnlockMutex(self.mutex);
         s.SDL_LockMutex(self.audio_mutex);
-        if (self.audio_snapshot) |*old| old.deinit();
+        var old_snapshot = self.audio_snapshot;
+        var old_sources: ?compose.Sources = null;
+        // Readers are keyed by media index, so they carry over while the media list is unchanged.
+        if (old_snapshot == null or !old_snapshot.?.sameMedia(&audio)) {
+            old_sources = self.audio_sources;
+            self.audio_sources = compose.Sources.init(self.allocator);
+        }
         self.audio_snapshot = audio;
-        // Readers belong to the old snapshot's media list.
-        self.audio_sources.deinit();
-        self.audio_sources = compose.Sources.init(self.allocator);
         s.SDL_UnlockMutex(self.audio_mutex);
+        // Closing readers is slow, so it happens after the audio thread is free to continue.
+        if (old_snapshot) |*snap| snap.deinit();
+        if (old_sources) |*sources| sources.deinit();
     }
 
     /// Asks for frame `t` at `width` × `height`; replaces any earlier request.
@@ -135,11 +141,14 @@ pub const Engine = struct {
                 return;
             }
             if (self.incoming) |fresh| {
+                const same = if (snapshot) |*old| old.sameMedia(&fresh) else false;
                 if (snapshot) |*old| old.deinit();
                 snapshot = fresh;
                 self.incoming = null;
-                sources.deinit();
-                sources = compose.Sources.init(self.allocator);
+                if (!same) {
+                    sources.deinit();
+                    sources = compose.Sources.init(self.allocator);
+                }
             }
             const request = self.request;
             self.request = null;

@@ -234,17 +234,26 @@ fn runEditor(args: []const [:0]const u8, capture: bool, smoke: bool) !u8 {
     defer acc.tree.deinit();
     var dirty = true;
     var previous = s.SDL_GetTicks();
+    var checked_file: u64 = 0;
     while (true) {
         const now = s.SDL_GetTicks();
         var animating = app.bin.advance(draw.binRect(&app), now - previous, app.reduced_motion);
         previous = now;
         if (app.tick(app.view_layout().timeline)) animating = true;
         if (app.exporting) animating = true;
-        if (app.doc) |*doc| if (doc.reloadIfChanged()) {
-            app.projectChanged();
-            if (doc.problem) |problem| app.say(true, "{s}", .{problem}) else app.say(false, "Reloaded {s}", .{doc.fileName()});
-            dirty = true;
-        };
+        // Edits made in a code editor are noticed within a quarter second.
+        if (now - checked_file >= 250) {
+            checked_file = now;
+            if (app.doc) |*doc| if (doc.reloadIfChanged()) {
+                app.projectChanged();
+                if (doc.problem) |problem| app.say(true, "{s}", .{problem}) else app.say(false, "Reloaded {s}", .{doc.fileName()});
+                dirty = true;
+            };
+        }
+        if (app.draft_changed) {
+            app.draft_changed = false;
+            app.pushSnapshot();
+        }
         if (dirty or animating) {
             var pw: c_int = 0;
             var ph: c_int = 0;
@@ -265,12 +274,16 @@ fn runEditor(args: []const [:0]const u8, capture: bool, smoke: bool) !u8 {
             dirty = false;
         }
         var event: s.SDL_Event = undefined;
-        // Wake at least every 250 ms to notice edits made in a code editor.
         const wait: i32 = if (animating) 8 else if (acc.tree.available) 32 else 250;
         if (acc.tree.available) access.chez_atspi_dispatch();
         if (!s.SDL_WaitEventTimeout(&event, wait)) continue;
-        dirty = handle(&app, &event) or dirty;
-        if (event.type == s.SDL_EVENT_QUIT) return 0;
+        // Presenting waits for the display, so handle everything queued first:
+        // one frame then covers all the pointer motion since the last one.
+        while (true) {
+            dirty = handle(&app, &event) or dirty;
+            if (event.type == s.SDL_EVENT_QUIT) return 0;
+            if (!s.SDL_PollEvent(&event)) break;
+        }
         for (accessibility.pending.items) |id| actOn(&app, id);
         if (accessibility.pending.items.len > 0) dirty = true;
         accessibility.pending.clearRetainingCapacity();
@@ -625,7 +638,8 @@ fn motion(app: *App, x: i32, y: i32) bool {
             if (track.fits(clip, tr.clip)) track.clips.items[tr.clip] = clip;
         },
     }
-    if (app.draft != null) app.pushSnapshot();
+    // The engine gets the draft once per frame, not once per pointer event.
+    if (app.draft != null) app.draft_changed = true;
     return true;
 }
 

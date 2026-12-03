@@ -73,6 +73,8 @@ pub const App = struct {
     selection: Selection = .{},
     /// A working copy while dragging; committed to the file on release.
     draft: ?model.Timeline = null,
+    /// The draft changed since the playback engine last saw it.
+    draft_changed: bool = false,
     drag: Drag = .none,
     press: ?Control = null,
     hover_clip: ?usize = null,
@@ -380,6 +382,7 @@ pub const App = struct {
     pub fn endDraft(self: *App, keep: bool) void {
         var d = self.draft orelse return;
         self.draft = null;
+        self.draft_changed = false;
         if (keep) self.commit(&d) else {
             d.deinit(allocator);
             self.pushSnapshot();

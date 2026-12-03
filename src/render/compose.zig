@@ -29,6 +29,13 @@ pub const Snapshot = struct {
         return .{ .allocator = allocator, .paths = owned, .timeline = try timeline.clone(allocator), .rate = rate, .width = width, .height = height };
     }
 
+    /// Whether both snapshots read the same files, so decoders opened for one serve the other.
+    pub fn sameMedia(self: *const Snapshot, other: *const Snapshot) bool {
+        if (self.paths.len != other.paths.len) return false;
+        for (self.paths, other.paths) |a, b| if (!std.mem.eql(u8, a, b)) return false;
+        return true;
+    }
+
     pub fn deinit(self: *Snapshot) void {
         for (self.paths) |p| self.allocator.free(p);
         self.allocator.free(self.paths);
