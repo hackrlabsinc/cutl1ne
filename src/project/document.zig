@@ -1,0 +1,260 @@
+//! An open project file: its source, the project it evaluates to, and the edit
+//! history. Every change from the editor is written to the file immediately, and
+//! changes made elsewhere, such as in a code editor, are picked up on reload.
+const std = @import("std");
+const s = @import("chezui-sdl").c;
+const project = @import("project.zig");
+const edit = @import("edit.zig");
+const model = @import("../timeline/model.zig");
+
+pub const Error = error{ ReadFailed, WriteFailed, OutOfMemory, Broken } || edit.Error;
+
+pub const Document = struct {
+    allocator: std.mem.Allocator,
+    path: [:0]u8,
+    dir: []u8,
+    source: []u8,
+    modified: i64 = 0,
+    /// The last project that evaluated successfully.
+    current: ?project.Project = null,
+    /// Why the file's latest contents didn't evaluate, if they didn't.
+    problem: ?[]u8 = null,
+    undo_stack: std.ArrayList([]u8) = .empty,
+    redo_stack: std.ArrayList([]u8) = .empty,
+
+    pub fn open(allocator: std.mem.Allocator, path: []const u8) Error!Document {
+        const owned = try allocator.dupeSentinel(u8, path, 0);
+        errdefer allocator.free(owned);
+        const dir = try allocator.dupe(u8, std.fs.path.dirname(path) orelse ".");
+        errdefer allocator.free(dir);
+        var doc = Document{ .allocator = allocator, .path = owned, .dir = dir, .source = try read(allocator, owned) };
+        doc.modified = modifiedTime(owned);
+        doc.evaluate();
+        return doc;
+    }
+
+    pub fn deinit(self: *Document) void {
+        if (self.current) |*p| p.deinit();
+        if (self.problem) |m| self.allocator.free(m);
+        for (self.undo_stack.items) |x| self.allocator.free(x);
+        for (self.redo_stack.items) |x| self.allocator.free(x);
+        self.undo_stack.deinit(self.allocator);
+        self.redo_stack.deinit(self.allocator);
+        self.allocator.free(self.source);
+        self.allocator.free(self.dir);
+        self.allocator.free(self.path);
+    }
+
+    pub fn fileName(self: *const Document) []const u8 {
+        return std.fs.path.basename(self.path);
+    }
+
+    fn evaluate(self: *Document) void {
+        if (self.problem) |m| self.allocator.free(m);
+        self.problem = null;
+        switch (project.evaluate(self.allocator, self.source, self.fileName(), self.dir)) {
+            .ok => |p| {
+                if (self.current) |*old| old.deinit();
+                self.current = p;
+            },
+            .failed => |f| self.problem = f.message,
+        }
+    }
+
+    /// Re-reads the file when it changed on disk. Returns whether it did.
+    pub fn reloadIfChanged(self: *Document) bool {
+        const when = modifiedTime(self.path);
+        if (when == self.modified) return false;
+        self.modified = when;
+        const fresh = read(self.allocator, self.path) catch return false;
+        if (std.mem.eql(u8, fresh, self.source)) {
+            self.allocator.free(fresh);
+            return false;
+        }
+        // Outside changes join the history, so undo can step back over them too.
+        self.undo_stack.append(self.allocator, self.source) catch self.allocator.free(self.source);
+        self.source = fresh;
+        self.evaluate();
+        return true;
+    }
+
+    /// Replaces the file's contents with `source`, which the document takes.
+    fn replace(self: *Document, source: []u8) Error!void {
+        try write(self.path, source);
+        try self.undo_stack.append(self.allocator, self.source);
+        for (self.redo_stack.items) |x| self.allocator.free(x);
+        self.redo_stack.clearRetainingCapacity();
+        self.source = source;
+        self.modified = modifiedTime(self.path);
+        self.evaluate();
+    }
+
+    fn swap(self: *Document, from: *std.ArrayList([]u8), to: *std.ArrayList([]u8)) Error!bool {
+        const previous = from.pop() orelse return false;
+        write(self.path, previous) catch |err| {
+            from.append(self.allocator, previous) catch self.allocator.free(previous);
+            return err;
+        };
+        try to.append(self.allocator, self.source);
+        self.source = previous;
+        self.modified = modifiedTime(self.path);
+        self.evaluate();
+        return true;
+    }
+
+    pub fn undo(self: *Document) Error!bool {
+        return self.swap(&self.undo_stack, &self.redo_stack);
+    }
+    pub fn redo(self: *Document) Error!bool {
+        return self.swap(&self.redo_stack, &self.undo_stack);
+    }
+
+    /// Adds files to `media`, naming each after its file. Paths inside the project
+    /// folder are stored relative to it. Files already in the project are skipped.
+    pub fn addMedia(self: *Document, paths: []const []const u8) Error!usize {
+        const current = self.current orelse return error.Broken;
+        if (self.problem != null) return error.Broken;
+        var names: std.ArrayList([]const u8) = .empty;
+        defer {
+            for (names.items[current.media.len..]) |n| self.allocator.free(n);
+            names.deinit(self.allocator);
+        }
+        for (current.media) |m| try names.append(self.allocator, m.name);
+        var source = try self.allocator.dupe(u8, self.source);
+        errdefer self.allocator.free(source);
+        var added: usize = 0;
+        outer: for (paths) |path| {
+            for (current.media) |m| if (std.mem.eql(u8, m.path, path)) continue :outer;
+            var buffer: [96]u8 = undefined;
+            const name = try self.allocator.dupe(u8, edit.mediaName(&buffer, path, names.items));
+            try names.append(self.allocator, name);
+            const relative = if (std.mem.startsWith(u8, path, self.dir) and path.len > self.dir.len and path[self.dir.len] == '/') path[self.dir.len + 1 ..] else path;
+            const next = try edit.addMedia(self.allocator, source, name, relative);
+            self.allocator.free(source);
+            source = next;
+            added += 1;
+        }
+        if (added == 0) {
+            self.allocator.free(source);
+            return 0;
+        }
+        try self.replace(source);
+        return added;
+    }
+
+    /// Writes `timeline` into the file's `timeline` table.
+    pub fn setTimeline(self: *Document, timeline: model.Timeline) Error!void {
+        const current = self.current orelse return error.Broken;
+        if (self.problem != null) return error.Broken;
+        var names_buffer: [512][]const u8 = undefined;
+        if (current.media.len > names_buffer.len) return error.OutOfMemory;
+        const names = current.mediaNames(&names_buffer);
+        var text: std.Io.Writer.Allocating = .init(self.allocator);
+        defer text.deinit();
+        model.write(&text.writer, timeline, names, current.rate, 1) catch return error.OutOfMemory;
+        const source = try edit.setField(self.allocator, self.source, "timeline", text.written());
+        errdefer self.allocator.free(source);
+        try self.replace(source);
+    }
+
+    /// Whether the editor may change the timeline, rather than code generating it.
+    pub fn timelineEditable(self: *const Document) bool {
+        return edit.editable(self.source, "timeline") catch false;
+    }
+};
+
+fn read(allocator: std.mem.Allocator, path: [:0]const u8) Error![]u8 {
+    var size: usize = 0;
+    const data = s.SDL_LoadFile(path.ptr, &size) orelse return error.ReadFailed;
+    defer s.SDL_free(data);
+    return allocator.dupe(u8, @as([*]const u8, @ptrCast(data))[0..size]);
+}
+
+fn write(path: [:0]const u8, data: []const u8) Error!void {
+    if (!s.SDL_SaveFile(path.ptr, data.ptr, data.len)) return error.WriteFailed;
+}
+
+fn modifiedTime(path: [:0]const u8) i64 {
+    var info: s.SDL_PathInfo = undefined;
+    if (!s.SDL_GetPathInfo(path.ptr, &info)) return 0;
+    return info.modify_time;
+}
+
+fn exists(path: [:0]const u8) bool {
+    var info: s.SDL_PathInfo = undefined;
+    return s.SDL_GetPathInfo(path.ptr, &info);
+}
+
+/// Creates a project at `path` (ending in `.c1`) with editor support files beside
+/// it: luau-lsp type definitions and settings. Existing support files are kept.
+pub fn create(allocator: std.mem.Allocator, path: []const u8) Error!void {
+    const dir = std.fs.path.dirname(path) orelse ".";
+    const name = std.fs.path.stem(path);
+    const dir_z = try allocator.dupeSentinel(u8, dir, 0);
+    defer allocator.free(dir_z);
+    _ = s.SDL_CreateDirectory(dir_z.ptr);
+    const vscode = try std.fs.path.joinZ(allocator, &.{ dir, ".vscode" });
+    defer allocator.free(vscode);
+    _ = s.SDL_CreateDirectory(vscode.ptr);
+    const main = try std.fmt.allocPrint(allocator, project.template, .{ name, name });
+    defer allocator.free(main);
+    const target = try allocator.dupeSentinel(u8, path, 0);
+    defer allocator.free(target);
+    if (exists(target)) return error.WriteFailed;
+    try write(target, main);
+    const support = [_][2][]const u8{
+        .{ "cutl1ne.d.luau", project.definitions },
+        .{ ".luaurc", project.luaurc },
+        .{ ".vscode/settings.json", project.vscode_settings },
+    };
+    for (support) |file| {
+        const file_path = try std.fs.path.joinZ(allocator, &.{ dir, file[0] });
+        defer allocator.free(file_path);
+        if (!exists(file_path)) try write(file_path, file[1]);
+    }
+}
+
+test "a new project opens, records edits, and undoes them" {
+    const a = std.testing.allocator;
+    var dir_buffer: [256]u8 = undefined;
+    const tmp = std.mem.span(std.c.getenv("TMPDIR") orelse @as([*:0]const u8, "/tmp"));
+    const dir = try std.fmt.bufPrint(&dir_buffer, "{s}/cutl1ne-doc-{d}", .{ tmp, std.c.getpid() });
+    const path = try std.fmt.allocPrint(a, "{s}/Interview cut.c1", .{dir});
+    defer a.free(path);
+    try create(a, path);
+    try std.testing.expectError(error.WriteFailed, create(a, path));
+
+    var doc = try Document.open(a, path);
+    defer doc.deinit();
+    try std.testing.expect(doc.problem == null);
+    try std.testing.expectEqualStrings("Interview cut", doc.current.?.name);
+    try std.testing.expect(doc.timelineEditable());
+
+    const inside = try std.fmt.allocPrint(a, "{s}/media/Room Tone.wav", .{dir});
+    defer a.free(inside);
+    try std.testing.expectEqual(@as(usize, 2), try doc.addMedia(&.{ "/footage/Interview A.mov", inside }));
+    try std.testing.expectEqual(@as(usize, 0), try doc.addMedia(&.{"/footage/Interview A.mov"}));
+    try std.testing.expect(std.mem.indexOf(u8, doc.source, "interview_a = \"/footage/Interview A.mov\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, doc.source, "room_tone = \"media/Room Tone.wav\"") != null);
+
+    var timeline = try doc.current.?.timeline.clone(a);
+    defer timeline.deinit(a);
+    try timeline.tracks.items[0].clips.append(a, .{ .media = 0, .at = 0, .from = 24, .to = 72 });
+    try doc.setTimeline(timeline);
+    try std.testing.expectEqual(@as(usize, 1), doc.current.?.timeline.tracks.items[0].clips.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, doc.source, "-- A cutl1ne project.") != null);
+
+    try std.testing.expect(try doc.undo());
+    try std.testing.expectEqual(@as(usize, 0), doc.current.?.timeline.tracks.items[0].clips.items.len);
+    try std.testing.expect(try doc.redo());
+    try std.testing.expectEqual(@as(usize, 1), doc.current.?.timeline.tracks.items[0].clips.items.len);
+
+    // A broken outside edit keeps the last good project and reports the problem.
+    try write(doc.path, "return cutl1ne.project({ width = ");
+    doc.modified = 0;
+    try std.testing.expect(doc.reloadIfChanged());
+    try std.testing.expect(doc.problem != null and doc.current != null);
+    try std.testing.expectError(error.Broken, doc.addMedia(&.{"/x.mov"}));
+    try std.testing.expect(try doc.undo());
+    try std.testing.expect(doc.problem == null);
+}
