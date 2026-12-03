@@ -1,0 +1,663 @@
+//! Editor state and every change the user can make. Drawing lives in draw.zig;
+//! the event loop in main.zig feeds input here.
+const std = @import("std");
+const ui = @import("chezui");
+const backend = @import("chezui-sdl");
+const s = backend.c;
+const layout = @import("layout.zig");
+const media = @import("media/library.zig");
+const model = @import("timeline/model.zig");
+const project = @import("project/project.zig");
+const Document = @import("project/document.zig").Document;
+const document = @import("project/document.zig");
+const compose = @import("render/compose.zig");
+const Engine = @import("engine/playback.zig").Engine;
+const View = @import("ui/timeline_view.zig").View;
+const code_editor = @import("code_editor.zig");
+const Rect = ui.Rect;
+const Region = layout.Region;
+
+pub const allocator = std.heap.c_allocator;
+
+/// Track speeds offered by Shift+[ and Shift+], and by the Inspector.
+pub const speeds = [_]f64{ 0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4 };
+
+pub const Selection = struct {
+    track: ?usize = null,
+    clip: ?usize = null,
+};
+
+pub const Drag = union(enum) {
+    none,
+    scrub,
+    /// A press on a media row that becomes a drag once the pointer moves.
+    media_pending: struct { media: u32, x: i32, y: i32 },
+    media: struct { media: u32 },
+    move: struct { track: usize, clip: usize, grab: i64, original: model.Clip, current_track: usize },
+    trim: struct { track: usize, clip: usize, start: bool, original: model.Clip },
+    resize: struct { track: usize, y: i32, height: i32 },
+};
+
+/// Buttons and other click targets outside the panels' own content.
+pub const Control = enum { code, export_project, play, add_video, add_audio, new_project, open_project, cancel_export };
+
+pub const Events = struct {
+    /// File dialog results carry a list of paths and what to do with them.
+    dialog: u32,
+    wake: u32,
+    frame: u32,
+    exported: u32,
+};
+
+const DialogPurpose = enum(u8) { import, open, create };
+
+pub const App = struct {
+    width: i32 = 1280,
+    height: i32 = 800,
+    theme: ui.Theme = ui.Theme.dark,
+    focus: Region = .media,
+    keyboard_focus: bool = false,
+    reduced_motion: bool = false,
+    window: ?*s.SDL_Window = null,
+    events: Events,
+
+    doc: ?Document = null,
+    library: media.Library,
+    bin: ui.ListBox = .{ .name = "Media files", .row_height = 56 },
+    engine: *Engine,
+    /// The newest rendered frame, shown in the viewer.
+    texture: ?*s.SDL_Texture = null,
+    texture_size: [2]u32 = .{ 0, 0 },
+    playhead: i64 = 0,
+    view: View = .{},
+    selection: Selection = .{},
+    /// A working copy while dragging; committed to the file on release.
+    draft: ?model.Timeline = null,
+    drag: Drag = .none,
+    press: ?Control = null,
+    hover_clip: ?usize = null,
+    welcome_focus: usize = 0,
+
+    exporting: bool = false,
+    progress: compose.Progress = .{},
+    export_message: [256]u8 = @splat(0),
+    export_thread: ?std.Thread = null,
+
+    status: [256]u8 = @splat(0),
+    status_len: usize = 0,
+    status_until: u64 = 0,
+    status_error: bool = false,
+
+    settings_open: bool = false,
+    editor_field: ui.Input(512) = .{},
+
+    pub fn init(events: Events, engine: *Engine) App {
+        return .{ .events = events, .engine = engine, .library = media.Library.init(allocator) };
+    }
+
+    pub fn deinit(self: *App) void {
+        if (self.export_thread) |t| {
+            self.progress.cancel.store(true, .monotonic);
+            t.join();
+        }
+        if (self.draft) |*d| d.deinit(allocator);
+        if (self.doc) |*d| d.deinit();
+        if (self.texture) |t| s.SDL_DestroyTexture(t);
+        self.library.deinit();
+    }
+
+    // --- Project lifecycle ---------------------------------------------------
+
+    pub fn openProject(self: *App, path: []const u8) void {
+        const doc = Document.open(allocator, path) catch {
+            self.say(true, "Couldn't open {s}", .{path});
+            return;
+        };
+        if (self.doc) |*old| old.deinit();
+        self.doc = doc;
+        self.selection = .{};
+        self.playhead = 0;
+        self.view = .{};
+        self.bin = .{ .name = "Media files", .row_height = 56 };
+        self.focus = .media;
+        if (self.window) |w| {
+            var title: [300]u8 = undefined;
+            const fallback: [:0]const u8 = "cutl1ne";
+            const text = std.fmt.bufPrintSentinel(&title, "{s} — cutl1ne", .{self.doc.?.fileName()}, 0) catch fallback;
+            _ = s.SDL_SetWindowTitle(w, text.ptr);
+        }
+        self.projectChanged();
+        if (self.doc.?.problem) |problem| self.say(true, "{s}", .{problem});
+    }
+
+    pub fn createProject(self: *App, path: []const u8) void {
+        var with_extension: [1024]u8 = undefined;
+        const target = if (std.mem.endsWith(u8, path, project.extension)) path else std.fmt.bufPrint(&with_extension, "{s}{s}", .{ path, project.extension }) catch path;
+        document.create(allocator, target) catch {
+            self.say(true, "Couldn't create {s}; it may already exist", .{target});
+            return;
+        };
+        self.openProject(target);
+    }
+
+    /// Called after the project file changes, from the editor or outside it.
+    pub fn projectChanged(self: *App) void {
+        const doc = &(self.doc orelse return);
+        const current = doc.current orelse return;
+        var paths: std.ArrayList([]const u8) = .empty;
+        defer paths.deinit(allocator);
+        for (current.media) |m| paths.append(allocator, m.path) catch return;
+        _ = self.library.import(paths.items) catch {};
+        self.bin.setCount(current.media.len);
+        if (self.bin.selected == null and current.media.len > 0) self.bin.selected = 0;
+        // Keep the selection valid for the new timeline.
+        const tracks = current.timeline.tracks.items;
+        if (self.selection.track) |t| {
+            if (t >= tracks.len) self.selection = .{} else if (self.selection.clip) |c| if (c >= tracks[t].clips.items.len) {
+                self.selection.clip = null;
+            };
+        }
+        self.pushSnapshot();
+    }
+
+    /// The timeline being shown: the draft while dragging, otherwise the project's.
+    pub fn timeline(self: *const App) ?*const model.Timeline {
+        if (self.draft) |*d| return d;
+        const doc = &(self.doc orelse return null);
+        return if (doc.current) |*p| &p.timeline else null;
+    }
+
+    pub fn currentProject(self: *const App) ?*const project.Project {
+        const doc = &(self.doc orelse return null);
+        return if (doc.current) |*p| p else null;
+    }
+
+    /// Gives the playback engine the current timeline and shows the playhead's frame.
+    pub fn pushSnapshot(self: *App) void {
+        const p = self.currentProject() orelse return;
+        const t = self.timeline() orelse return;
+        var paths: [512][]const u8 = undefined;
+        for (p.media, 0..) |m, i| paths[i] = m.path;
+        const video = compose.Snapshot.init(allocator, paths[0..p.media.len], t.*, p.rate, p.width, p.height) catch return;
+        var audio = compose.Snapshot.init(allocator, paths[0..p.media.len], t.*, p.rate, p.width, p.height) catch {
+            var v = video;
+            v.deinit();
+            return;
+        };
+        _ = &audio;
+        self.engine.update(video, audio);
+        self.requestFrame();
+    }
+
+    pub fn viewerSize(self: *const App, scale: f32) [2]u32 {
+        const p = self.currentProject() orelse return .{ 16, 9 };
+        const frame = self.viewerFrame();
+        const fit = layout.fitInside(frame, @intCast(p.width), @intCast(p.height));
+        const w: u32 = @intFromFloat(@min(@as(f32, @floatFromInt(p.width)), @as(f32, @floatFromInt(fit.w)) * scale));
+        const h: u32 = @intFromFloat(@min(@as(f32, @floatFromInt(p.height)), @as(f32, @floatFromInt(fit.h)) * scale));
+        return .{ @max(2, w & ~@as(u32, 1)), @max(2, h & ~@as(u32, 1)) };
+    }
+
+    pub var density: f32 = 1;
+
+    pub fn requestFrame(self: *App) void {
+        const size = self.viewerSize(density);
+        self.engine.show(self.playhead, size[0], size[1]);
+    }
+
+    // --- Status line ---------------------------------------------------------
+
+    pub fn say(self: *App, is_error: bool, comptime format: []const u8, args: anytype) void {
+        const text = std.fmt.bufPrint(&self.status, format, args) catch self.status[0..];
+        self.status_len = text.len;
+        self.status_error = is_error;
+        self.status_until = s.SDL_GetTicks() + (if (is_error) @as(u64, 8000) else 4000);
+    }
+
+    pub fn statusText(self: *const App) ?[]const u8 {
+        if (self.doc) |*doc| if (doc.problem) |problem| return problem;
+        if (self.status_len == 0 or s.SDL_GetTicks() > self.status_until) return null;
+        return self.status[0..self.status_len];
+    }
+
+    fn explain(self: *App, err: anyerror) void {
+        const name = if (self.doc) |*d| d.fileName() else "the project";
+        switch (err) {
+            error.Generated => self.say(true, "The timeline in {s} is built by code, so change it there (Ctrl+Shift+E)", .{name}),
+            error.Broken, error.ParseError => self.say(true, "Fix the error in {s} first", .{name}),
+            error.WriteFailed => self.say(true, "Couldn't save {s}", .{name}),
+            else => self.say(true, "That change couldn't be made: {t}", .{err}),
+        }
+    }
+
+    // --- Timeline edits ------------------------------------------------------
+
+    /// A copy of the project's timeline to change and commit.
+    fn editable(self: *App) ?model.Timeline {
+        const p = self.currentProject() orelse return null;
+        if (self.doc.?.problem != null) {
+            self.explain(error.Broken);
+            return null;
+        }
+        if (!self.doc.?.timelineEditable()) {
+            self.explain(error.Generated);
+            return null;
+        }
+        return p.timeline.clone(allocator) catch null;
+    }
+
+    fn commit(self: *App, next: *model.Timeline) void {
+        defer next.deinit(allocator);
+        self.doc.?.setTimeline(next.*) catch |err| return self.explain(err);
+        self.projectChanged();
+    }
+
+    pub fn duration(self: *const App) i64 {
+        const t = self.timeline() orelse return 0;
+        return t.duration();
+    }
+
+    /// Places media `index` on the timeline at `at`: its picture on a video track
+    /// and its sound on an audio track, starting together. `hint` prefers a track.
+    pub fn place(self: *App, index: u32, at_frame: i64, hint: ?usize) void {
+        const p = self.currentProject() orelse return;
+        const clip_info = self.library.byPath(p.media[index].path) orelse return;
+        if (clip_info.state == .reading) return self.say(false, "Still reading {s}", .{p.media[index].name});
+        if (clip_info.state == .failed) return self.say(true, "{s} can't be read, so it can't go on the timeline", .{p.media[index].name});
+        const info = clip_info.info;
+        var length = p.rate.frames(@as(f64, @floatFromInt(info.duration_us)) / 1e6);
+        if (length <= 0) length = p.rate.frames(5);
+        var next = self.editable() orelse return;
+        const clip = model.Clip{ .media = index, .at = @max(0, at_frame), .from = 0, .to = length };
+        var placed_track: ?usize = null;
+        inline for (.{ model.Kind.video, model.Kind.audio }) |kind| {
+            const wanted = if (kind == .video) info.has_video != 0 else info.has_audio != 0;
+            if (wanted) {
+                const track = findTrack(&next, kind, clip, hint) catch {
+                    next.deinit(allocator);
+                    return;
+                };
+                next.tracks.items[track].clips.append(allocator, clip) catch {};
+                next.tracks.items[track].sort();
+                if (placed_track == null) placed_track = track;
+            }
+        }
+        const track = placed_track orelse {
+            next.deinit(allocator);
+            return;
+        };
+        const sorted_index = for (next.tracks.items[track].clips.items, 0..) |c, i| {
+            if (c.at == clip.at) break i;
+        } else 0;
+        self.commit(&next);
+        self.selection = .{ .track = track, .clip = sorted_index };
+        self.focus = .timeline;
+        self.say(false, "Added {s} at {s}", .{ p.media[index].name, self.timecode(clip.at) });
+    }
+
+    /// A track of `kind` where `clip` fits: the hinted one, then others, then a new one.
+    fn findTrack(t: *model.Timeline, kind: model.Kind, clip: model.Clip, hint: ?usize) !usize {
+        if (hint) |h| if (h < t.tracks.items.len and t.tracks.items[h].kind == kind and t.tracks.items[h].fits(clip, null)) return h;
+        for (t.tracks.items, 0..) |track, i| if (track.kind == kind and track.fits(clip, null)) return i;
+        try t.tracks.append(allocator, .{ .kind = kind });
+        return t.tracks.items.len - 1;
+    }
+
+    var timecode_buffer: [16]u8 = undefined;
+    pub fn timecode(self: *const App, frame: i64) []const u8 {
+        const p = self.currentProject() orelse return "";
+        return model.formatTime(&timecode_buffer, frame, p.rate);
+    }
+
+    /// Splits clips under the playhead: on the selected track, or on all tracks.
+    pub fn split(self: *App) void {
+        var next = self.editable() orelse return;
+        const count = next.split(allocator, self.playhead, self.selection.track) catch 0;
+        if (count == 0) {
+            next.deinit(allocator);
+            return self.say(false, "No clip under the playhead to cut", .{});
+        }
+        self.commit(&next);
+        self.say(false, "Cut {d} clip{s} at {s}", .{ count, if (count == 1) "" else "s", self.timecode(self.playhead) });
+    }
+
+    pub fn deleteSelected(self: *App) void {
+        const track = self.selection.track orelse return;
+        const clip = self.selection.clip orelse return;
+        var next = self.editable() orelse return;
+        _ = next.tracks.items[track].clips.orderedRemove(clip);
+        self.commit(&next);
+        self.selection.clip = null;
+    }
+
+    pub fn addTrack(self: *App, kind: model.Kind) void {
+        var next = self.editable() orelse return;
+        next.tracks.append(allocator, .{ .kind = kind }) catch {};
+        self.selection = .{ .track = next.tracks.items.len - 1 };
+        self.commit(&next);
+    }
+
+    /// Steps the selected track's speed through `speeds`.
+    pub fn stepSpeed(self: *App, faster: bool) void {
+        const track = self.selection.track orelse return self.say(false, "Select a track to change its speed", .{});
+        const t = self.timeline() orelse return;
+        const current = t.tracks.items[track].speed;
+        var target = current;
+        if (faster) {
+            for (speeds) |v| if (v > current + 1e-6) {
+                target = v;
+                break;
+            };
+        } else {
+            var i = speeds.len;
+            while (i > 0) {
+                i -= 1;
+                if (speeds[i] < current - 1e-6) {
+                    target = speeds[i];
+                    break;
+                }
+            }
+        }
+        self.setSpeed(track, target);
+    }
+
+    pub fn setSpeed(self: *App, track: usize, speed: f64) void {
+        var next = self.editable() orelse return;
+        next.tracks.items[track].setSpeed(speed);
+        self.commit(&next);
+        var label: [8]u8 = undefined;
+        self.say(false, "{s} plays at {d}×", .{ @import("ui/timeline_view.zig").trackLabel(&label, self.timeline().?.*, track), speed });
+    }
+
+    // --- Drags ---------------------------------------------------------------
+
+    pub fn beginDraft(self: *App) bool {
+        if (self.draft != null) return true;
+        self.draft = self.editable() orelse return false;
+        return true;
+    }
+
+    pub fn endDraft(self: *App, keep: bool) void {
+        var d = self.draft orelse return;
+        self.draft = null;
+        if (keep) self.commit(&d) else {
+            d.deinit(allocator);
+            self.pushSnapshot();
+        }
+    }
+
+    /// Snaps `frame` to the playhead or a clip edge within 8 px, ignoring `skip`.
+    pub fn snap(self: *const App, r: Rect, frame: i64, skip_track: ?usize, skip_clip: ?usize) i64 {
+        const t = self.timeline() orelse return frame;
+        const reach: i64 = @intFromFloat(@ceil(8 / self.view.zoom));
+        var best = frame;
+        var best_distance = reach + 1;
+        _ = r;
+        const consider = struct {
+            fn f(candidate: i64, target: i64, b: *i64, d: *i64) void {
+                const distance: i64 = @intCast(@abs(candidate - target));
+                if (distance < d.*) {
+                    d.* = distance;
+                    b.* = candidate;
+                }
+            }
+        }.f;
+        consider(self.playhead, frame, &best, &best_distance);
+        consider(0, frame, &best, &best_distance);
+        for (t.tracks.items, 0..) |track, ti| for (track.clips.items, 0..) |clip, ci| {
+            if (skip_track == ti and skip_clip == ci) continue;
+            consider(clip.at, frame, &best, &best_distance);
+            consider(track.end(clip), frame, &best, &best_distance);
+        };
+        return best;
+    }
+
+    // --- Playback ------------------------------------------------------------
+
+    pub fn togglePlay(self: *App) void {
+        if (self.engine.playing) self.engine.pause() else {
+            if (self.playhead >= self.duration()) self.playhead = 0;
+            self.engine.play(self.playhead, 1);
+        }
+    }
+
+    pub fn seek(self: *App, frame: i64) void {
+        self.playhead = std.math.clamp(frame, 0, @max(self.duration(), 0));
+        if (self.engine.playing) self.engine.play(self.playhead, self.engine.direction);
+        self.requestFrame();
+    }
+
+    /// Advances the playhead during playback. Returns true while playing.
+    pub fn tick(self: *App, timeline_rect: Rect) bool {
+        if (!self.engine.playing) return false;
+        var position = self.engine.position();
+        const end = self.duration();
+        if (position >= end or position < 0) {
+            position = std.math.clamp(position, 0, end);
+            self.engine.pause();
+        }
+        if (position != self.playhead) {
+            self.playhead = position;
+            self.view.follow(timeline_rect, position);
+            self.requestFrame();
+        }
+        return self.engine.playing;
+    }
+
+    // --- Export --------------------------------------------------------------
+
+    pub fn startExport(self: *App) void {
+        if (self.exporting) return;
+        const p = self.currentProject() orelse return;
+        if (p.timeline.duration() == 0) return self.say(false, "Add clips to the timeline to export", .{});
+        if (self.export_thread) |t| t.join();
+        self.export_thread = null;
+        var paths: [512][]const u8 = undefined;
+        for (p.media, 0..) |m, i| paths[i] = m.path;
+        const snapshot = compose.Snapshot.init(allocator, paths[0..p.media.len], p.timeline, p.rate, p.width, p.height) catch return;
+        const job = allocator.create(ExportJob) catch return;
+        job.* = .{ .app = self, .snapshot = snapshot, .settings = exportSettings(p.output) catch {
+            allocator.destroy(job);
+            return;
+        } };
+        self.progress = .{};
+        self.exporting = true;
+        self.export_thread = std.Thread.spawn(.{}, ExportJob.run, .{job}) catch {
+            self.exporting = false;
+            return;
+        };
+        self.say(false, "Exporting to {s}", .{std.fs.path.basename(p.output.path)});
+    }
+
+    pub fn cancelExport(self: *App) void {
+        if (self.exporting) self.progress.cancel.store(true, .monotonic);
+    }
+
+    pub fn exportFinished(self: *App, event: *const s.SDL_Event) void {
+        self.exporting = false;
+        if (self.export_thread) |t| t.join();
+        self.export_thread = null;
+        const code = event.user.code;
+        const p = self.currentProject() orelse return;
+        switch (code) {
+            0 => self.say(false, "Exported {s}", .{p.output.path}),
+            1 => self.say(false, "Export cancelled", .{}),
+            else => self.say(true, "Export failed: {s}", .{std.mem.sliceTo(&self.export_message, 0)}),
+        }
+    }
+
+    pub fn exportFraction(self: *const App) f32 {
+        const total = self.progress.total.load(.monotonic);
+        if (total == 0) return 0;
+        return @as(f32, @floatFromInt(self.progress.done.load(.monotonic))) / @as(f32, @floatFromInt(total));
+    }
+
+    // --- Code editor ---------------------------------------------------------
+
+    pub fn savedEditor(buffer: []u8) ?[]const u8 {
+        var path_buffer: [512]u8 = undefined;
+        const path = code_editor.settingsPath(&path_buffer) orelse return null;
+        var size: usize = 0;
+        const data = s.SDL_LoadFile(path.ptr, &size) orelse return null;
+        defer s.SDL_free(data);
+        const n = @min(size, buffer.len);
+        @memcpy(buffer[0..n], @as([*]const u8, @ptrCast(data))[0..n]);
+        return buffer[0..n];
+    }
+
+    pub fn openInEditor(self: *App) void {
+        const doc = &(self.doc orelse return);
+        var saved_buffer: [512]u8 = undefined;
+        const cmd = code_editor.command(savedEditor(&saved_buffer));
+        const path_env = if (std.c.getenv("PATH")) |p| std.mem.span(p) else "";
+        var script: [4096]u8 = undefined;
+        const line = code_editor.shellCommand(&script, cmd, doc.path, code_editor.terminal(path_env)) catch |err| {
+            if (err == error.NoTerminal) return self.say(true, "{s} runs in a terminal, but none was found; set $TERMINAL", .{code_editor.program(cmd)});
+            return self.say(true, "Couldn't open the code editor", .{});
+        };
+        code_editor.spawn(line) catch return self.say(true, "Couldn't start {s}", .{code_editor.program(cmd)});
+        self.say(false, "Opened {s} in {s}; changes load when you save", .{ doc.fileName(), code_editor.program(cmd) });
+    }
+
+    pub fn openEditorSettings(self: *App) void {
+        var saved_buffer: [512]u8 = undefined;
+        self.editor_field = ui.Input(512).init(code_editor.command(savedEditor(&saved_buffer))) catch .{};
+        self.editor_field.selectAll();
+        self.settings_open = true;
+    }
+
+    pub fn saveEditorSettings(self: *App) void {
+        var path_buffer: [512]u8 = undefined;
+        const path = code_editor.settingsPath(&path_buffer) orelse return;
+        const dir = std.fs.path.dirname(path) orelse return;
+        var dir_buffer: [512]u8 = undefined;
+        _ = s.SDL_CreateDirectory((std.fmt.bufPrintSentinel(&dir_buffer, "{s}", .{dir}, 0) catch return).ptr);
+        const text = self.editor_field.value();
+        if (!s.SDL_SaveFile(path.ptr, text.ptr, text.len)) return self.say(true, "Couldn't save the editor setting", .{});
+        self.settings_open = false;
+        self.say(false, "Code editor set to {s}", .{code_editor.program(text)});
+    }
+
+    // --- Dialogs -------------------------------------------------------------
+
+    pub fn showDialog(self: *App, purpose: DialogPurpose) void {
+        const w = self.window orelse return;
+        const userdata: ?*anyopaque = @ptrFromInt(@as(usize, self.events.dialog) << 8 | @backingInt(purpose));
+        switch (purpose) {
+            .import => {
+                const filters = [_]s.SDL_DialogFileFilter{
+                    .{ .name = "Video and audio", .pattern = "mp4;mov;mkv;webm;avi;m4v;mxf;mts;mp3;wav;aac;flac;m4a;ogg;opus" },
+                    .{ .name = "All files", .pattern = "*" },
+                };
+                const dir = if (self.doc) |*d| d.dir else null;
+                var dir_z: [1024]u8 = undefined;
+                const location: ?[*:0]const u8 = if (dir) |d| (std.fmt.bufPrintSentinel(&dir_z, "{s}", .{d}, 0) catch null) else null;
+                s.SDL_ShowOpenFileDialog(onDialog, userdata, w, &filters, filters.len, location, true);
+            },
+            .open => {
+                const filters = [_]s.SDL_DialogFileFilter{.{ .name = "cutl1ne projects", .pattern = "c1" }};
+                s.SDL_ShowOpenFileDialog(onDialog, userdata, w, &filters, filters.len, null, false);
+            },
+            .create => {
+                const filters = [_]s.SDL_DialogFileFilter{.{ .name = "cutl1ne projects", .pattern = "c1" }};
+                s.SDL_ShowSaveFileDialog(onDialog, userdata, w, &filters, filters.len, "Untitled.c1");
+            },
+        }
+    }
+
+    pub const DialogResult = struct { purpose: DialogPurpose, paths: std.ArrayList([]u8) };
+
+    /// Runs on whichever thread SDL chooses; posts copies of the paths to the UI thread.
+    fn onDialog(userdata: ?*anyopaque, files: [*c]const [*c]const u8, _: c_int) callconv(.c) void {
+        if (files == null or files[0] == null) return;
+        const tag = @intFromPtr(userdata);
+        var result = DialogResult{ .purpose = @fromBackingInt(@intCast(@as(u8, @truncate(tag)))), .paths = .empty };
+        var i: usize = 0;
+        while (files[i] != null) : (i += 1) {
+            const copy = allocator.dupe(u8, std.mem.span(files[i])) catch continue;
+            result.paths.append(allocator, copy) catch allocator.free(copy);
+        }
+        const owned = allocator.create(DialogResult) catch return;
+        owned.* = result;
+        var event = std.mem.zeroes(s.SDL_Event);
+        event.type = @intCast(tag >> 8);
+        event.user.data1 = owned;
+        _ = s.SDL_PushEvent(&event);
+    }
+
+    pub fn dialogFinished(self: *App, event: *const s.SDL_Event) void {
+        const result: *DialogResult = @ptrCast(@alignCast(event.user.data1 orelse return));
+        defer {
+            for (result.paths.items) |p| allocator.free(p);
+            result.paths.deinit(allocator);
+            allocator.destroy(result);
+        }
+        switch (result.purpose) {
+            .import => self.importFiles(@ptrCast(result.paths.items)),
+            .open => self.openProject(result.paths.items[0]),
+            .create => self.createProject(result.paths.items[0]),
+        }
+    }
+
+    pub fn importFiles(self: *App, paths: []const []const u8) void {
+        const doc = &(self.doc orelse return);
+        const added = doc.addMedia(paths) catch |err| return self.explain(err);
+        self.projectChanged();
+        if (added > 0) self.say(false, "Added {d} file{s} to {s}", .{ added, if (added == 1) "" else "s", doc.fileName() });
+    }
+
+    pub fn viewerFrame(self: *const App) Rect {
+        const body = self.view_layout().viewer;
+        return layout.fitFrame(.{ .x = body.x + 12, .y = body.y + 40, .w = body.w - 24, .h = body.h - 40 - 56 });
+    }
+
+    pub fn view_layout(self: *const App) layout.Layout {
+        return layout.Layout.of(self.width, self.height);
+    }
+};
+
+const ExportJob = struct {
+    app: *App,
+    snapshot: compose.Snapshot,
+    settings: compose.ExportSettings,
+
+    fn run(job: *ExportJob) void {
+        defer {
+            job.snapshot.deinit();
+            allocator.free(job.settings.path);
+            allocator.destroy(job);
+        }
+        const app = job.app;
+        @memset(&app.export_message, 0);
+        var code: i32 = 0;
+        compose.exportTimeline(allocator, &job.snapshot, job.settings, &app.progress, &app.export_message) catch |err| {
+            code = if (err == error.Cancelled) 1 else 2;
+            if (err != error.Cancelled and app.export_message[0] == 0) _ = std.fmt.bufPrint(&app.export_message, "{t}", .{err}) catch {};
+        };
+        var event = std.mem.zeroes(s.SDL_Event);
+        event.type = app.events.exported;
+        event.user.code = code;
+        _ = s.SDL_PushEvent(&event);
+    }
+};
+
+/// FFmpeg encoder names for the project's export settings.
+pub fn exportSettings(o: project.Export) !compose.ExportSettings {
+    return .{
+        .path = try allocator.dupeSentinel(u8, o.path, 0),
+        .video = switch (o.video) {
+            .h264 => "libx264",
+            .hevc => "libx265",
+            .av1 => "libsvtav1",
+            .vp9 => "libvpx-vp9",
+            .prores => "prores_ks",
+        },
+        .audio = switch (o.audio) {
+            .aac => "aac",
+            .opus => "libopus",
+            .flac => "flac",
+            .mp3 => "libmp3lame",
+        },
+        .quality = o.quality,
+    };
+}

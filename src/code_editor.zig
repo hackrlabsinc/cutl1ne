@@ -110,7 +110,7 @@ pub fn spawn(script: [:0]const u8) !void {
         _ = std.c.setsid();
         if (std.c.fork() == 0) {
             const argv = [_:null]?[*:0]const u8{ "sh", "-c", script.ptr };
-            _ = std.c.execvp("sh", &argv);
+            _ = std.c.execve("/bin/sh", &argv, std.c.environ);
         }
         std.c._exit(0);
     }

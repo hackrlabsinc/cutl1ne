@@ -2,656 +2,693 @@ const std = @import("std");
 const ui = @import("chezui");
 const backend = @import("chezui-sdl");
 const access = @import("chezui-atspi");
-const layout = @import("layout.zig");
-const media = @import("media/library.zig");
 const s = backend.c;
-const Canvas = backend.Canvas;
-const Rect = ui.Rect;
+const layout = @import("layout.zig");
+const model = @import("timeline/model.zig");
+const project = @import("project/project.zig");
+const document = @import("project/document.zig");
+const compose = @import("render/compose.zig");
+const Engine = @import("engine/playback.zig").Engine;
+const tv = @import("ui/timeline_view.zig");
+const draw = @import("draw.zig");
+const app_mod = @import("app.zig");
+const accessibility = @import("accessibility.zig");
+const App = app_mod.App;
+const Control = app_mod.Control;
 const Region = layout.Region;
-
-const tracks = [_][:0]const u8{ "V2", "V1", "A1", "A2" };
-const fps = 24;
-
-/// Familiar names for common codecs; others keep FFmpeg's short name.
-fn codecName(id: []const u8) []const u8 {
-    const names = [_][2][]const u8{
-        .{ "h264", "H.264" },        .{ "hevc", "HEVC" },     .{ "av1", "AV1" },     .{ "vp8", "VP8" },
-        .{ "vp9", "VP9" },           .{ "prores", "ProRes" }, .{ "dnxhd", "DNxHD" }, .{ "mpeg2video", "MPEG-2" },
-        .{ "mjpeg", "Motion JPEG" }, .{ "aac", "AAC" },       .{ "mp3", "MP3" },     .{ "opus", "Opus" },
-        .{ "vorbis", "Vorbis" },     .{ "flac", "FLAC" },     .{ "ac3", "AC-3" },    .{ "eac3", "E-AC-3" },
-        .{ "alac", "ALAC" },
-    };
-    for (names) |pair| if (std.mem.eql(u8, id, pair[0])) return pair[1];
-    if (std.mem.startsWith(u8, id, "pcm_")) return "PCM";
-    return id;
-}
-
-/// Clip properties shown in the Inspector, formatted once per change.
-const Properties = struct {
-    entries: [6]ui.PropertyList.Entry = undefined,
-    count: usize = 0,
-    text: [6][96]u8 = undefined,
-
-    fn add(self: *Properties, label: [:0]const u8, comptime format: []const u8, args: anytype) void {
-        const value = std.fmt.bufPrintSentinel(&self.text[self.count], format, args, 0) catch "…";
-        self.entries[self.count] = .{ .label = label, .value = value };
-        self.count += 1;
-    }
-
-    /// Fills the entries in place: their values point into `text`, so the
-    /// struct must not be copied afterwards.
-    fn fill(p: *Properties, clip: *const media.Clip) void {
-        p.count = 0;
-        const info = &clip.info;
-        const rate = info.fps();
-        var buffer: [32]u8 = undefined;
-        const frames: u64 = @intFromFloat(@round(@as(f64, @floatFromInt(@max(info.duration_us, 0))) / 1e6 * (if (rate > 0) rate else fps)));
-        p.add("Duration", "{s}", .{layout.timecode(&buffer, frames, if (rate > 0) @intFromFloat(@round(rate)) else fps)});
-        if (info.has_video != 0) {
-            p.add("Resolution", "{d} × {d}", .{ info.width, info.height });
-            if (rate > 0) {
-                if (@abs(rate - @round(rate)) < 0.005) p.add("Frame rate", "{d} fps", .{@as(u32, @intFromFloat(@round(rate)))}) else p.add("Frame rate", "{d:.3} fps", .{rate});
-            }
-            p.add("Video", "{s}", .{codecName(info.videoCodec())});
-        }
-        if (info.has_audio != 0) {
-            const channels = switch (info.channels) {
-                1 => "Mono",
-                2 => "Stereo",
-                else => "Multichannel",
-            };
-            const khz = @as(f64, @floatFromInt(info.sample_rate)) / 1000;
-            if (@mod(info.sample_rate, 1000) == 0) p.add("Audio", "{s}, {s}, {d} kHz", .{ codecName(info.audioCodec()), channels, @divTrunc(info.sample_rate, 1000) }) else p.add("Audio", "{s}, {s}, {d:.1} kHz", .{ codecName(info.audioCodec()), channels, khz });
-        }
-        const dir_end = std.mem.lastIndexOfScalar(u8, clip.path, '/') orelse 0;
-        p.add("Folder", "{s}", .{if (dir_end == 0) "/" else clip.path[0..dir_end]});
-    }
-};
-
-const App = struct {
-    width: i32 = 1280,
-    height: i32 = 800,
-    theme: ui.Theme = ui.Theme.dark,
-    focus: Region = .media,
-    /// Focus rings show only after keyboard navigation, as on desktop platforms.
-    keyboard_focus: bool = false,
-    track: usize = 1,
-    playhead: u64 = 0,
-    library: media.Library,
-    bin: ui.ListBox = .{ .name = "Media files", .row_height = 56 },
-    import_button: ui.Button = .{ .label = "Import" },
-    /// Files being dragged over the window are imported on drop.
-    dropping: bool = false,
-    dropped: std.ArrayList([]u8) = .empty,
-    hover_clip: ?usize = null,
-    /// Where the current left-button press began.
-    press: ?Press = null,
-    import_event: u32,
-    /// Wakes the event loop after an accessibility action changes state. Registered
-    /// rather than SDL_EVENT_USER, which SDL hands out as the first registered type.
-    wake_event: u32,
-    reduced_motion: bool = false,
-
-    const Press = struct { region: ?Region, part: ?usize };
-
-    fn view(a: *const App) layout.Layout {
-        return layout.Layout.of(a.width, a.height);
-    }
-    fn importRect(a: *const App) Rect {
-        const r = a.view().media;
-        return .{ .x = r.x + r.w - 92, .y = r.y + 6, .w = 84, .h = 28 };
-    }
-    fn binRect(a: *const App) Rect {
-        const r = a.view().media;
-        return .{ .x = r.x + 4, .y = r.y + 40, .w = r.w - 8, .h = r.h - 44 };
-    }
-    fn selectedClip(a: *const App) ?*const media.Clip {
-        const i = a.bin.selected orelse return null;
-        return &a.library.clips.items[i];
-    }
-
-    /// Opens the system file picker. Chosen files arrive as an import event.
-    fn openImportDialog(a: *App, window: *s.SDL_Window) void {
-        const filters = [_]s.SDL_DialogFileFilter{
-            .{ .name = "Video and audio", .pattern = "mp4;mov;mkv;webm;avi;m4v;mxf;mts;mp3;wav;aac;flac;m4a;ogg;opus" },
-            .{ .name = "All files", .pattern = "*" },
-        };
-        s.SDL_ShowOpenFileDialog(onFilesChosen, @ptrFromInt(a.import_event), window, &filters, filters.len, null, true);
-    }
-
-    /// Runs on whichever thread SDL chooses; posts copies of the paths to the UI thread.
-    fn onFilesChosen(userdata: ?*anyopaque, files: [*c]const [*c]const u8, _: c_int) callconv(.c) void {
-        if (files == null) return;
-        var paths: std.ArrayList([]u8) = .empty;
-        var i: usize = 0;
-        while (files[i] != null) : (i += 1) {
-            const copy = std.heap.c_allocator.dupe(u8, std.mem.span(files[i])) catch continue;
-            paths.append(std.heap.c_allocator, copy) catch std.heap.c_allocator.free(copy);
-        }
-        if (paths.items.len == 0) return paths.deinit(std.heap.c_allocator);
-        const owned = std.heap.c_allocator.create(std.ArrayList([]u8)) catch return;
-        owned.* = paths;
-        var event = std.mem.zeroes(s.SDL_Event);
-        event.type = @intCast(@intFromPtr(userdata));
-        event.user.data1 = owned;
-        _ = s.SDL_PushEvent(&event);
-    }
-
-    fn import(a: *App, paths: []const []const u8) void {
-        const before = a.library.clips.items.len;
-        _ = a.library.import(paths) catch |err| std.log.err("import failed: {t}", .{err});
-        a.bin.setCount(a.library.clips.items.len);
-        // Select the first new file when nothing was selected.
-        if (a.bin.selected == null and a.library.clips.items.len > before) a.bin.select(a.binRect(), before);
-    }
-
-    fn key(a: *App, code: s.SDL_Keycode, mods: u16, window: *s.SDL_Window) bool {
-        const shift = mods & s.SDL_KMOD_SHIFT != 0;
-        const ctrl = mods & s.SDL_KMOD_CTRL != 0;
-        switch (code) {
-            s.SDLK_TAB, s.SDLK_F6 => a.focus = a.focus.next(shift),
-            s.SDLK_I => {
-                if (!ctrl) return false;
-                a.openImportDialog(window);
-                return true;
-            },
-            s.SDLK_UP, s.SDLK_DOWN, s.SDLK_PAGEUP, s.SDLK_PAGEDOWN, s.SDLK_HOME, s.SDLK_END => switch (a.focus) {
-                .timeline => {
-                    if (code != s.SDLK_UP and code != s.SDLK_DOWN) return false;
-                    a.track = if (code == s.SDLK_UP) a.track -| 1 else @min(a.track + 1, tracks.len - 1);
-                },
-                .media => a.bin.key(a.binRect(), switch (code) {
-                    s.SDLK_UP => .up,
-                    s.SDLK_DOWN => .down,
-                    s.SDLK_PAGEUP => .page_up,
-                    s.SDLK_PAGEDOWN => .page_down,
-                    s.SDLK_HOME => .home,
-                    else => .end,
-                }),
-                else => return false,
-            },
-            s.SDLK_RETURN, s.SDLK_SPACE => {
-                // With an empty bin, the Import button is the Media panel's only action.
-                if (a.focus != .media or a.library.clips.items.len != 0) return false;
-                a.openImportDialog(window);
-            },
-            else => return false,
-        }
-        a.keyboard_focus = true;
-        return true;
-    }
-
-    fn pressAt(a: *const App, x: i32, y: i32) Press {
-        const region = a.view().regionAt(x, y);
-        if (region == .media) {
-            if (a.importRect().contains(x, y)) return .{ .region = region, .part = 1000 };
-            if (a.bin.hit(a.binRect(), x, y)) |i| return .{ .region = region, .part = i };
-        }
-        if (region == .timeline) for (0..tracks.len) |i| if (a.trackRow(i).contains(x, y)) return .{ .region = region, .part = i };
-        return .{ .region = region, .part = null };
-    }
-
-    /// A click acts only when the press and the release land on the same target.
-    fn release(a: *App, x: i32, y: i32, window: *s.SDL_Window) void {
-        const pressed = a.press orelse return;
-        a.press = null;
-        a.import_button.down = false;
-        const target = a.pressAt(x, y);
-        if (!std.meta.eql(pressed, target)) return;
-        const region = target.region orelse return;
-        a.focus = region;
-        a.keyboard_focus = false;
-        const part = target.part orelse return;
-        switch (region) {
-            .media => if (part == 1000) a.openImportDialog(window) else a.bin.select(a.binRect(), part),
-            .timeline => a.track = part,
-            else => {},
-        }
-    }
-
-    fn trackRow(a: *const App, i: usize) Rect {
-        const t = a.view().timeline;
-        return .{ .x = t.x + 8, .y = t.y + 40 + 28 + @as(i32, @intCast(i)) * 40, .w = t.w - 16, .h = 36 };
-    }
-
-    fn draw(a: *const App, c: Canvas) void {
-        const t = a.theme;
-        const l = a.view();
-        c.color(t.background);
-        _ = s.SDL_RenderClear(c.renderer);
-        c.typeAt(18, 13, "cutl1ne", t.ink, 17, false);
-        c.text(112, 15, "Untitled project", t.muted);
-
-        for (std.enums.values(Region)) |region| {
-            const r = l.rect(region);
-            if (a.keyboard_focus and a.focus == region) c.rounded(.{ .x = r.x - 2, .y = r.y - 2, .w = r.w + 4, .h = r.h + 4 }, 12, t.ring);
-            c.rounded(r, 10, t.panel);
-            c.text(r.x + 14, r.y + 11, region.title(), if (a.focus == region) t.ink else t.muted);
-            const body = Rect{ .x = r.x, .y = r.y + 40, .w = r.w, .h = r.h - 40 };
-            const clipped = c.clipTo(r);
-            defer clipped.unclip(c);
-            switch (region) {
-                .media => a.drawMedia(clipped, r, body),
-                .inspector => a.drawInspector(clipped, body),
-                .viewer => a.drawViewer(clipped, body),
-                .timeline => a.drawTimeline(clipped),
-            }
-        }
-    }
-
-    fn drawMedia(a: *const App, c: Canvas, panel: Rect, body: Rect) void {
-        const t = a.theme;
-        a.import_button.draw(c, a.importRect(), t, false);
-        if (a.dropping) {
-            // Drag-over state: an outlined drop zone across the whole panel body.
-            const zone = Rect{ .x = body.x + 8, .y = body.y + 4, .w = body.w - 16, .h = body.h - 12 };
-            c.rounded(zone, 10, t.ring);
-            c.rounded(.{ .x = zone.x + 2, .y = zone.y + 2, .w = zone.w - 4, .h = zone.h - 4 }, 8, ui.blend(t.panel, t.raised, 0.5));
-            (ui.Empty{ .title = "Drop to import", .description = "Video and audio files are added to the project." }).draw(c, zone, t);
-            return;
-        }
-        if (a.library.clips.items.len == 0) {
-            (ui.Empty{ .title = "No media", .description = "Drop files here, or press Ctrl+I." }).draw(c, body, t);
-            return;
-        }
-        _ = panel;
-        const area = a.binRect();
-        const list = c.clipTo(area);
-        defer list.unclip(c);
-        const range = a.bin.visible(area);
-        for (range[0]..range[1]) |i| {
-            const clip = &a.library.clips.items[i];
-            const row = a.bin.rowRect(area, i);
-            a.bin.drawRow(list, row, t, a.bin.selected == i, a.keyboard_focus and a.focus == .media, a.hover_clip == i);
-            const thumb = Rect{ .x = row.x + 12, .y = row.y + 8, .w = 72, .h = 40 };
-            list.rounded(thumb, 4, 0x000000);
-            if (clip.poster) |texture| list.image(texture, layout.fitInside(thumb, clip.info.poster_width, clip.info.poster_height)) else if (clip.state == .ready and clip.info.has_video == 0) list.centerSized(thumb, "Audio", 0x8c8c8c, 11);
-            const text_x = thumb.x + thumb.w + 12;
-            const row_text = list.clipTo(.{ .x = text_x, .y = row.y, .w = row.x + row.w - text_x - 8, .h = row.h });
-            defer row_text.unclip(list);
-            row_text.text(text_x, row.y + 8, clip.name(), t.ink);
-            var buffer: [48]u8 = undefined;
-            const detail: []const u8 = switch (clip.state) {
-                .reading => "Reading…",
-                .failed => "Can't read this file",
-                .ready => if (clip.info.has_video != 0) blk: {
-                    var d: [16]u8 = undefined;
-                    break :blk std.fmt.bufPrint(&buffer, "{s}  ·  {d} × {d}", .{ media.shortDuration(&d, clip.info.duration_us), clip.info.width, clip.info.height }) catch "";
-                } else media.shortDuration(&buffer, clip.info.duration_us),
-            };
-            row_text.typeAt(text_x, row.y + 29, detail, if (clip.state == .failed) t.error_ink else t.muted, 12, false);
-        }
-        a.bin.drawScrollbar(list, area, t);
-    }
-
-    fn drawInspector(a: *const App, c: Canvas, body: Rect) void {
-        const t = a.theme;
-        const clip = a.selectedClip() orelse {
-            (ui.Empty{ .title = "Nothing selected", .description = "Select a clip to see its properties." }).draw(c, body, t);
-            return;
-        };
-        switch (clip.state) {
-            .reading => (ui.Empty{ .title = "Reading file…", .description = clip.name() }).draw(c, body, t),
-            .failed => (ui.Empty{ .title = "Can't read this file", .description = "It has no video or audio that cutl1ne can open." }).draw(c, body, t),
-            .ready => {
-                c.text(body.x + 14, body.y + 4, clip.name(), t.ink);
-                var props = Properties{};
-                props.fill(clip);
-                (ui.PropertyList{ .entries = props.entries[0..props.count] }).draw(c, .{ .x = body.x + 14, .y = body.y + 36, .w = body.w - 28, .h = body.h - 44 }, t);
-            },
-        }
-    }
-
-    fn drawViewer(a: *const App, c: Canvas, body: Rect) void {
-        const t = a.theme;
-        const frame = layout.fitFrame(.{ .x = body.x + 12, .y = body.y, .w = body.w - 24, .h = body.h - 48 });
-        c.rounded(frame, 4, 0x000000);
-        const clip = a.selectedClip();
-        if (clip) |selected| {
-            if (selected.poster) |texture| c.image(texture, layout.fitInside(frame, selected.info.poster_width, selected.info.poster_height)) else c.center(frame, if (selected.state == .reading) "Reading…" else if (selected.info.has_audio != 0) "Audio only" else "No picture", 0x8c8c8c);
-        } else c.center(frame, "No clip", 0x8c8c8c);
-        var position: [16]u8 = undefined;
-        var length: [16]u8 = undefined;
-        var line: [40]u8 = undefined;
-        const now = layout.timecode(&position, a.playhead, fps);
-        const label = if (clip) |selected| std.fmt.bufPrintSentinel(&line, "{s}  /  {s}", .{ now, layout.timecode(&length, @intCast(@divTrunc(@max(selected.info.duration_us, 0) * fps, 1_000_000)), fps) }, 0) catch now else now;
-        c.center(.{ .x = body.x, .y = body.y + body.h - 44, .w = body.w, .h = 36 }, label, t.ink);
-    }
-
-    fn drawTimeline(a: *const App, c: Canvas) void {
-        const t = a.theme;
-        const r = a.view().timeline;
-        const lanes_x = r.x + 8 + 72;
-        const pixels_per_second = 24;
-        // Ruler: a tick each second and a label every five.
-        var second: i32 = 0;
-        while (lanes_x + second * pixels_per_second < r.x + r.w - 8) : (second += 1) {
-            const x = lanes_x + second * pixels_per_second;
-            const major = @mod(second, 5) == 0;
-            c.fill(.{ .x = x, .y = r.y + 40 + (if (major) @as(i32, 15) else 20), .w = 1, .h = if (major) 9 else 4 }, ui.blend(t.panel, t.muted, 0.6));
-            if (major) {
-                var buffer: [8]u8 = undefined;
-                const label = std.fmt.bufPrintSentinel(&buffer, "{d:0>2}:{d:0>2}", .{ @as(u32, @intCast(@divTrunc(second, 60))), @as(u32, @intCast(@mod(second, 60))) }, 0) catch unreachable;
-                c.typeAt(x + 4, r.y + 36, label, t.muted, 11, false);
-            }
-        }
-        for (tracks, 0..) |name, i| {
-            const row = a.trackRow(i);
-            const selected = i == a.track;
-            const head = Rect{ .x = row.x, .y = row.y, .w = 64, .h = row.h };
-            c.rounded(head, 6, if (selected) t.raised else ui.blend(t.panel, t.background, 0.4));
-            c.center(head, name, if (selected) t.ink else t.muted);
-            if (selected and a.keyboard_focus and a.focus == .timeline) c.pill(.{ .x = head.x + 6, .y = head.y + 9, .w = 3, .h = head.h - 18 }, t.ring);
-            c.rounded(.{ .x = lanes_x, .y = row.y, .w = row.x + row.w - lanes_x, .h = row.h }, 6, ui.blend(t.panel, t.background, if (selected) 0.55 else 0.3));
-        }
-        // The playhead spans the ruler and every lane; its handle sits in the tick row.
-        const x = lanes_x + @as(i32, @intCast(a.playhead * pixels_per_second / fps));
-        const bottom = a.trackRow(tracks.len - 1);
-        c.rounded(.{ .x = x - 5, .y = r.y + 54, .w = 11, .h = 10 }, 3, t.ink);
-        c.fill(.{ .x = x, .y = r.y + 60, .w = 1, .h = bottom.y + bottom.h - (r.y + 60) }, t.ink);
-    }
-};
-
-/// Mirrors the editor on the Linux accessibility bus.
-const Accessibility = struct {
-    tree: access.Tree,
-    panels: [4]*access.Node = undefined,
-    tracks: [tracks.len]*access.Node = undefined,
-    track_list: *access.Node = undefined,
-    import: *access.Node = undefined,
-    bin: *access.Node = undefined,
-    clips: std.ArrayList(*access.Node) = .empty,
-    properties: std.ArrayList(*access.Node) = .empty,
-    /// The clip and state the Inspector's nodes describe.
-    shown: ?struct { id: u32, ready: bool } = null,
-
-    const import_id = 20;
-    const track_id = 30;
-    const clip_id = 100;
-
-    fn init(app: *App) Accessibility {
-        var a = Accessibility{ .tree = access.Tree.init("cutl1ne", "Untitled project", activate, app) };
-        if (!a.tree.available) return a;
-        for (std.enums.values(Region), 0..) |region, i| a.panels[i] = access.add(a.tree.window, .{ .name = region.title(), .role = .tab_panel, .disabled = false, .focused = false }, @intCast(i + 1));
-        a.import = access.add(a.panels[0], app.import_button.node(false), import_id);
-        a.bin = access.add(a.panels[0], app.bin.node(), 0);
-        a.track_list = access.add(a.panels[3], .{ .name = "Tracks", .role = .list_box, .disabled = false, .focused = false }, 0);
-        for (tracks, 0..) |name, i| a.tracks[i] = access.add(a.track_list, .{ .name = name, .role = .option, .disabled = false, .focused = false, .selected = false }, @intCast(track_id + i));
-        return a;
-    }
-
-    fn clipDescription(clip: *const media.Clip, buffer: []u8) [:0]const u8 {
-        return switch (clip.state) {
-            .reading => "Reading",
-            .failed => "Can't read this file",
-            .ready => blk: {
-                var d: [16]u8 = undefined;
-                const length = media.shortDuration(&d, clip.info.duration_us);
-                break :blk (if (clip.info.has_video != 0) std.fmt.bufPrintSentinel(buffer, "{s}, {d} × {d}", .{ length, clip.info.width, clip.info.height }, 0) else std.fmt.bufPrintSentinel(buffer, "{s}, audio", .{length}, 0)) catch "";
-            },
-        };
-    }
-
-    fn sync(a: *Accessibility, app: *const App, window_focused: bool) void {
-        if (!a.tree.available) return;
-        const alloc = std.heap.c_allocator;
-        const empty = app.library.clips.items.len == 0;
-        access.chez_description(a.panels[0], if (empty) "No media. Drop files here, or press Control+I." else "");
-        for (std.enums.values(Region), 0..) |region, i| {
-            // Panels with a focusable child report focus on that child instead.
-            const owns_focus = switch (region) {
-                .timeline => false,
-                .media => empty,
-                else => true,
-            };
-            access.update(a.panels[i], .{ .name = region.title(), .role = .tab_panel, .disabled = false, .focused = window_focused and app.focus == region and owns_focus });
-        }
-        for (tracks, 0..) |name, i| access.update(a.tracks[i], .{ .name = name, .role = .option, .disabled = false, .selected = i == app.track, .focused = window_focused and app.focus == .timeline and i == app.track });
-
-        // Media files: one option per clip, rebuilt when the count changes.
-        const clips = app.library.clips.items;
-        if (a.clips.items.len != clips.len) {
-            for (a.clips.items) |node| access.remove(a.bin, node);
-            a.clips.clearRetainingCapacity();
-            for (clips, 0..) |*clip, i| {
-                const node = access.add(a.bin, app.bin.child(i, clip.name(), false), @intCast(clip_id + i));
-                a.clips.append(alloc, node) catch break;
-            }
-        }
-        for (clips[0..a.clips.items.len], a.clips.items, 0..) |*clip, node, i| {
-            access.update(node, app.bin.child(i, clip.name(), window_focused and app.focus == .media));
-            var buffer: [64]u8 = undefined;
-            access.chez_description(node, clipDescription(clip, &buffer));
-        }
-
-        // Inspector: one label per property of the selected, readable clip.
-        const clip = app.selectedClip();
-        const want: ?@TypeOf(a.shown.?) = if (clip) |c| .{ .id = c.id, .ready = c.state == .ready } else null;
-        if (!std.meta.eql(want, a.shown)) {
-            for (a.properties.items) |node| access.remove(a.panels[2], node);
-            a.properties.clearRetainingCapacity();
-            a.shown = want;
-            if (clip) |c| if (c.state == .ready) {
-                var props = Properties{};
-                props.fill(c);
-                for (props.entries[0..props.count]) |entry| {
-                    var name: [160]u8 = undefined;
-                    const node = access.add(a.panels[2], .{ .name = ui.PropertyList.entryName(entry, &name), .role = .label, .disabled = false, .focused = false }, 0);
-                    a.properties.append(alloc, node) catch break;
-                }
-            };
-        }
-    }
-
-    fn activate(ptr: *anyopaque, id: c_uint) callconv(.c) bool {
-        const app: *App = @ptrCast(@alignCast(ptr));
-        if (id == import_id) {
-            pending_import_dialog = true;
-        } else if (id >= track_id and id < track_id + tracks.len) {
-            app.track = id - track_id;
-            app.focus = .timeline;
-        } else if (id >= clip_id and id < clip_id + app.library.clips.items.len) {
-            app.bin.select(app.binRect(), id - clip_id);
-            app.focus = .media;
-        } else return false;
-        var event = std.mem.zeroes(s.SDL_Event);
-        event.type = app.wake_event;
-        _ = s.SDL_PushEvent(&event);
-        return true;
-    }
-};
-
-/// Set by the accessibility action; the dialog must open from the event loop.
-var pending_import_dialog = false;
-
-fn systemTheme() ui.Theme {
-    return if (s.SDL_GetSystemTheme() == s.SDL_SYSTEM_THEME_LIGHT) ui.Theme.light else ui.Theme.dark;
-}
+const Rect = ui.Rect;
+const allocator = app_mod.allocator;
 
 const usage =
-    \\Usage: cutl1ne [FILE...]
-    \\       cutl1ne --smoke
-    \\       cutl1ne --capture OUTPUT WIDTH HEIGHT [dark|light] [SCALE] [FILE...]
+    \\Usage: cutl1ne [PROJECT.c1]           Open the editor
+    \\       cutl1ne new PROJECT.c1         Create a project
+    \\       cutl1ne check PROJECT.c1       Report errors in a project
+    \\       cutl1ne render PROJECT.c1      Export a project without the editor
+    \\       cutl1ne --capture OUTPUT WIDTH HEIGHT [dark|light] [SCALE] [PROJECT.c1] [FRAME]
     \\
 ;
 
 pub fn main(init: std.process.Init) !u8 {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "new")) return cliNew(args);
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "check")) return cliCheck(args);
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "render")) return cliRender(args);
     const capture = args.len >= 2 and std.mem.eql(u8, args[1], "--capture");
     const smoke = args.len == 2 and std.mem.eql(u8, args[1], "--smoke");
-    if (capture and args.len < 5) {
+    if ((capture and args.len < 5) or (!capture and !smoke and (args.len > 2 or (args.len == 2 and std.mem.startsWith(u8, args[1], "-"))))) {
         std.debug.print("{s}", .{usage});
         return 2;
     }
-    const files: []const [:0]const u8 = if (capture) args[@min(args.len, 7)..] else if (smoke) &.{} else args[1..];
-    for (files) |file| if (std.mem.startsWith(u8, file, "--")) {
-        std.debug.print("{s}", .{usage});
-        return 2;
-    };
+    return runEditor(args, capture, smoke);
+}
 
-    if (!s.SDL_Init(s.SDL_INIT_VIDEO)) return backend.fail();
+// --- Command line ------------------------------------------------------------
+
+fn cliNew(args: []const [:0]const u8) u8 {
+    if (args.len != 3 or !std.mem.endsWith(u8, args[2], project.extension)) {
+        std.debug.print("Usage: cutl1ne new PROJECT.c1\n", .{});
+        return 2;
+    }
+    if (!s.SDL_Init(0)) return 1;
+    defer s.SDL_Quit();
+    document.create(allocator, args[2]) catch {
+        std.debug.print("Couldn't create {s}; it may already exist.\n", .{args[2]});
+        return 1;
+    };
+    std.debug.print("Created {s}, with luau-lsp definitions beside it.\n", .{args[2]});
+    return 0;
+}
+
+fn cliCheck(args: []const [:0]const u8) u8 {
+    if (args.len != 3) {
+        std.debug.print("Usage: cutl1ne check PROJECT.c1\n", .{});
+        return 2;
+    }
+    if (!s.SDL_Init(0)) return 1;
+    defer s.SDL_Quit();
+    var doc = document.Document.open(allocator, args[2]) catch {
+        std.debug.print("Couldn't read {s}.\n", .{args[2]});
+        return 1;
+    };
+    defer doc.deinit();
+    if (doc.problem) |problem| {
+        std.debug.print("{s}\n", .{problem});
+        return 1;
+    }
+    const p = doc.current.?;
+    var buffer: [16]u8 = undefined;
+    std.debug.print("{s}: {d} media files, {d} tracks, {s} long.\n", .{ doc.fileName(), p.media.len, p.timeline.tracks.items.len, model.formatTime(&buffer, p.timeline.duration(), p.rate) });
+    return 0;
+}
+
+fn cliRender(args: []const [:0]const u8) u8 {
+    if (args.len != 3) {
+        std.debug.print("Usage: cutl1ne render PROJECT.c1\n", .{});
+        return 2;
+    }
+    if (!s.SDL_Init(0)) return 1;
+    defer s.SDL_Quit();
+    var doc = document.Document.open(allocator, args[2]) catch {
+        std.debug.print("Couldn't read {s}.\n", .{args[2]});
+        return 1;
+    };
+    defer doc.deinit();
+    if (doc.problem) |problem| {
+        std.debug.print("{s}\n", .{problem});
+        return 1;
+    }
+    const p = doc.current.?;
+    var paths: [512][]const u8 = undefined;
+    for (p.media, 0..) |m, i| paths[i] = m.path;
+    var snapshot = compose.Snapshot.init(allocator, paths[0..p.media.len], p.timeline, p.rate, p.width, p.height) catch return 1;
+    defer snapshot.deinit();
+    const settings = app_mod.exportSettings(p.output) catch return 1;
+    defer allocator.free(settings.path);
+    var progress = compose.Progress{};
+    var message: [256]u8 = @splat(0);
+    const Watch = struct {
+        fn run(pr: *compose.Progress, done: *std.atomic.Value(bool)) void {
+            var last: u32 = 0;
+            while (!done.load(.monotonic)) {
+                const total = pr.total.load(.monotonic);
+                const now = pr.done.load(.monotonic);
+                if (total > 0 and now * 10 / total != last) {
+                    last = now * 10 / total;
+                    std.debug.print("{d}%\n", .{last * 10});
+                }
+                s.SDL_Delay(100);
+            }
+        }
+    };
+    var done = std.atomic.Value(bool).init(false);
+    const watch = std.Thread.spawn(.{}, Watch.run, .{ &progress, &done }) catch null;
+    compose.exportTimeline(allocator, &snapshot, settings, &progress, &message) catch |err| {
+        done.store(true, .monotonic);
+        if (watch) |t| t.join();
+        std.debug.print("Export failed: {s}\n", .{if (message[0] != 0) std.mem.sliceTo(&message, 0) else @errorName(err)});
+        return 1;
+    };
+    done.store(true, .monotonic);
+    if (watch) |t| t.join();
+    std.debug.print("Exported {s}\n", .{p.output.path});
+    return 0;
+}
+
+// --- Editor ------------------------------------------------------------------
+
+fn systemTheme() ui.Theme {
+    return if (s.SDL_GetSystemTheme() == s.SDL_SYSTEM_THEME_LIGHT) ui.Theme.light else ui.Theme.dark;
+}
+
+fn upload(app: *App, frame: @import("engine/playback.zig").Frame) void {
+    const renderer = s.SDL_GetRenderer(app.window.?) orelse return;
+    if (app.texture == null or app.texture_size[0] != frame.width or app.texture_size[1] != frame.height) {
+        if (app.texture) |t| s.SDL_DestroyTexture(t);
+        app.texture = s.SDL_CreateTexture(renderer, s.SDL_PIXELFORMAT_RGBA32, s.SDL_TEXTUREACCESS_STREAMING, @intCast(frame.width), @intCast(frame.height));
+        if (app.texture) |t| _ = s.SDL_SetTextureScaleMode(t, s.SDL_SCALEMODE_LINEAR);
+        app.texture_size = .{ frame.width, frame.height };
+    }
+    if (app.texture) |t| _ = s.SDL_UpdateTexture(t, null, frame.pixels.ptr, @intCast(frame.width * 4));
+}
+
+fn runEditor(args: []const [:0]const u8, capture: bool, smoke: bool) !u8 {
+    if (!s.SDL_Init(s.SDL_INIT_VIDEO | s.SDL_INIT_AUDIO)) {
+        // Without audio, the editor still works silently.
+        if (!s.SDL_Init(s.SDL_INIT_VIDEO)) return backend.fail();
+    }
     defer s.SDL_Quit();
     if (!s.TTF_Init()) return backend.fail();
     defer s.TTF_Quit();
+    const first = s.SDL_RegisterEvents(4);
+    const events = app_mod.Events{ .dialog = first, .wake = first + 1, .frame = first + 2, .exported = first + 3 };
+    accessibility.Accessibility.wake_event = events.wake;
+    const engine = try Engine.create(allocator, events.frame);
+    defer engine.destroy();
+    var app = App.init(events, engine);
+    defer app.deinit();
 
-    var app = App{ .library = media.Library.init(std.heap.c_allocator), .import_event = s.SDL_RegisterEvents(1), .wake_event = s.SDL_RegisterEvents(1) };
-    defer app.library.deinit();
     var density: f32 = 1;
+    var capture_frame: ?i64 = null;
+    var project_arg: ?[]const u8 = if (!capture and !smoke and args.len == 2) args[1] else null;
     if (capture) {
         app.width = try std.fmt.parseInt(i32, args[3], 10);
         app.height = try std.fmt.parseInt(i32, args[4], 10);
         if (args.len >= 7) density = try std.fmt.parseFloat(f32, args[6]);
+        if (args.len >= 8) project_arg = args[7];
+        if (args.len >= 9) capture_frame = try std.fmt.parseInt(i64, args[8], 10);
     }
     const surface = try backend.Surface.init(.{ .title = "cutl1ne", .width = app.width, .height = app.height, .min_width = layout.min_width, .min_height = layout.min_height, .font_path = s.SDL_getenv("CUTL1NE_FONT") });
     defer surface.deinit();
+    app.window = surface.window;
     var canvas = surface.canvas();
     std.debug.print("Renderer: {s}, rounded shader: {}\n", .{ surface.rendererName(), surface.shader != null });
     app.theme = systemTheme();
     if (capture and args.len >= 6) app.theme = if (std.mem.eql(u8, args[5], "light")) ui.Theme.light else ui.Theme.dark;
-    const motion = s.SDL_getenv("CUTL1NE_REDUCED_MOTION");
-    app.reduced_motion = motion != null and std.mem.eql(u8, std.mem.span(motion), "1");
+    const reduced = s.SDL_getenv("CUTL1NE_REDUCED_MOTION");
+    app.reduced_motion = reduced != null and std.mem.eql(u8, std.mem.span(reduced), "1");
+    if (project_arg) |path| app.openProject(path);
 
-    var paths: std.ArrayList([]const u8) = .empty;
-    defer paths.deinit(std.heap.c_allocator);
-    for (files) |file| try paths.append(std.heap.c_allocator, file);
-    app.import(paths.items);
+    if (smoke or capture) return renderOnce(&app, surface, &canvas, density, capture_frame, if (capture) args[2] else null);
 
-    if (smoke or capture) {
-        // Captures wait for every file to be read so the frame shows final content.
-        var pending = app.library.clips.items.len;
-        while (pending > 0) {
-            var event: s.SDL_Event = undefined;
-            if (!s.SDL_WaitEventTimeout(&event, 10_000)) return error.MediaTimeout;
-            if (app.library.finish(surface.renderer, &event) != null) pending -= 1;
-        }
-        var pw: c_int = 0;
-        var ph: c_int = 0;
-        _ = s.SDL_GetRenderOutputSize(surface.renderer, &pw, &ph);
-        canvas.density = density;
-        app.width = @intFromFloat(@as(f32, @floatFromInt(pw)) / density);
-        app.height = @intFromFloat(@as(f32, @floatFromInt(ph)) / density);
-        _ = s.SDL_SetRenderScale(surface.renderer, density, density);
-        _ = app.bin.advance(app.binRect(), 0, true);
-        app.draw(canvas);
-        if (capture) {
-            const frame = s.SDL_RenderReadPixels(surface.renderer, null) orelse return backend.fail();
-            defer s.SDL_DestroySurface(frame);
-            if (!s.SDL_SavePNG(frame, args[2].ptr)) return backend.fail();
-            std.debug.print("Captured {d}x{d}: {s}\n", .{ pw, ph, args[2] });
-        } else _ = s.SDL_RenderPresent(surface.renderer);
-        return 0;
-    }
-
-    var accessibility = Accessibility.init(&app);
-    defer accessibility.tree.deinit();
+    var acc = accessibility.Accessibility.init(&app);
+    defer acc.tree.deinit();
     var dirty = true;
-    var animating = false;
     var previous = s.SDL_GetTicks();
     while (true) {
         const now = s.SDL_GetTicks();
-        animating = app.bin.advance(app.binRect(), now - previous, app.reduced_motion);
+        var animating = app.bin.advance(draw.binRect(&app), now - previous, app.reduced_motion);
         previous = now;
+        if (app.tick(app.view_layout().timeline)) animating = true;
+        if (app.exporting) animating = true;
+        if (app.doc) |*doc| if (doc.reloadIfChanged()) {
+            app.projectChanged();
+            if (doc.problem) |problem| app.say(true, "{s}", .{problem}) else app.say(false, "Reloaded {s}", .{doc.fileName()});
+            dirty = true;
+        };
         if (dirty or animating) {
             var pw: c_int = 0;
             var ph: c_int = 0;
             _ = s.SDL_GetRenderOutputSize(surface.renderer, &pw, &ph);
             canvas.density = @max(1, s.SDL_GetWindowDisplayScale(surface.window));
-            app.width = @intFromFloat(@as(f32, @floatFromInt(pw)) / canvas.density);
-            app.height = @intFromFloat(@as(f32, @floatFromInt(ph)) / canvas.density);
+            App.density = canvas.density;
+            const width: i32 = @intFromFloat(@as(f32, @floatFromInt(pw)) / canvas.density);
+            const height: i32 = @intFromFloat(@as(f32, @floatFromInt(ph)) / canvas.density);
+            if (width != app.width or height != app.height) {
+                app.width = width;
+                app.height = height;
+                app.requestFrame();
+            }
             _ = s.SDL_SetRenderScale(surface.renderer, canvas.density, canvas.density);
-            app.draw(canvas);
+            draw.draw(&app, canvas);
             _ = s.SDL_RenderPresent(surface.renderer);
-            accessibility.sync(&app, s.SDL_GetWindowFlags(surface.window) & s.SDL_WINDOW_INPUT_FOCUS != 0);
+            acc.sync(&app, s.SDL_GetWindowFlags(surface.window) & s.SDL_WINDOW_INPUT_FOCUS != 0);
             dirty = false;
         }
-        if (pending_import_dialog) {
-            pending_import_dialog = false;
-            app.openImportDialog(surface.window);
-        }
-        // Frames are drawn only while something moves or after events that change what is visible.
         var event: s.SDL_Event = undefined;
-        if (animating) {
-            if (accessibility.tree.available) access.chez_atspi_dispatch();
-            if (!s.SDL_WaitEventTimeout(&event, 12)) continue;
-        } else if (accessibility.tree.available) {
-            while (true) {
-                access.chez_atspi_dispatch();
-                if (s.SDL_WaitEventTimeout(&event, 32)) break;
-            }
-        } else if (!s.SDL_WaitEvent(&event)) return backend.fail();
-        if (!animating) previous = s.SDL_GetTicks();
-
-        if (app.library.finish(surface.renderer, &event) != null) {
+        // Wake at least every 250 ms to notice edits made in a code editor.
+        const wait: i32 = if (animating) 8 else if (acc.tree.available) 32 else 250;
+        if (acc.tree.available) access.chez_atspi_dispatch();
+        if (!s.SDL_WaitEventTimeout(&event, wait)) continue;
+        dirty = handle(&app, &event) or dirty;
+        if (event.type == s.SDL_EVENT_QUIT) return 0;
+        for (accessibility.pending.items) |id| actOn(&app, id);
+        if (accessibility.pending.items.len > 0) dirty = true;
+        accessibility.pending.clearRetainingCapacity();
+        if (accessibility.pending_value) |v| {
+            app.seek(@intFromFloat(@round(v)));
+            accessibility.pending_value = null;
             dirty = true;
-            continue;
-        }
-        if (event.type == app.wake_event) {
-            dirty = true;
-            continue;
-        }
-        if (event.type == app.import_event) {
-            const chosen: *std.ArrayList([]u8) = @ptrCast(@alignCast(event.user.data1));
-            app.import(@ptrCast(chosen.items));
-            for (chosen.items) |path| std.heap.c_allocator.free(path);
-            chosen.deinit(std.heap.c_allocator);
-            std.heap.c_allocator.destroy(chosen);
-            dirty = true;
-            continue;
-        }
-        switch (event.type) {
-            s.SDL_EVENT_QUIT => return 0,
-            s.SDL_EVENT_KEY_DOWN => dirty = app.key(event.key.key, event.key.mod, surface.window),
-            s.SDL_EVENT_MOUSE_BUTTON_DOWN => if (event.button.button == s.SDL_BUTTON_LEFT and s.SDL_ConvertEventToRenderCoordinates(surface.renderer, &event)) {
-                const x: i32 = @intFromFloat(event.button.x);
-                const y: i32 = @intFromFloat(event.button.y);
-                app.press = app.pressAt(x, y);
-                if (app.importRect().contains(x, y)) app.import_button.begin();
-                dirty = true;
-            },
-            s.SDL_EVENT_MOUSE_BUTTON_UP => if (event.button.button == s.SDL_BUTTON_LEFT and s.SDL_ConvertEventToRenderCoordinates(surface.renderer, &event)) {
-                app.release(@intFromFloat(event.button.x), @intFromFloat(event.button.y), surface.window);
-                dirty = true;
-            },
-            s.SDL_EVENT_MOUSE_MOTION => if (s.SDL_ConvertEventToRenderCoordinates(surface.renderer, &event)) {
-                const over = app.bin.hit(app.binRect(), @intFromFloat(event.motion.x), @intFromFloat(event.motion.y));
-                dirty = dirty or !std.meta.eql(over, app.hover_clip);
-                app.hover_clip = over;
-            },
-            s.SDL_EVENT_WINDOW_MOUSE_LEAVE => {
-                dirty = app.hover_clip != null;
-                app.hover_clip = null;
-            },
-            s.SDL_EVENT_MOUSE_WHEEL => if (s.SDL_ConvertEventToRenderCoordinates(surface.renderer, &event) and app.binRect().contains(@intFromFloat(event.wheel.mouse_x), @intFromFloat(event.wheel.mouse_y))) {
-                app.bin.wheel(app.binRect(), event.wheel.y);
-            },
-            s.SDL_EVENT_DROP_BEGIN => {
-                app.dropping = true;
-                dirty = true;
-            },
-            s.SDL_EVENT_DROP_FILE => if (event.drop.data) |data| {
-                const copy = std.heap.c_allocator.dupe(u8, std.mem.span(data)) catch continue;
-                app.dropped.append(std.heap.c_allocator, copy) catch std.heap.c_allocator.free(copy);
-            },
-            s.SDL_EVENT_DROP_COMPLETE => {
-                app.dropping = false;
-                app.import(@ptrCast(app.dropped.items));
-                for (app.dropped.items) |path| std.heap.c_allocator.free(path);
-                app.dropped.clearRetainingCapacity();
-                dirty = true;
-            },
-            s.SDL_EVENT_SYSTEM_THEME_CHANGED => {
-                app.theme = systemTheme();
-                dirty = true;
-            },
-            s.SDL_EVENT_WINDOW_EXPOSED, s.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED, s.SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED, s.SDL_EVENT_WINDOW_FOCUS_GAINED, s.SDL_EVENT_WINDOW_FOCUS_LOST => dirty = true,
-            else => {},
         }
     }
 }
 
+/// Renders one frame and saves it, waiting first for media reads and the viewer's frame.
+fn renderOnce(app: *App, surface: backend.Surface, canvas: *backend.Canvas, density: f32, frame: ?i64, output: ?[:0]const u8) !u8 {
+    var pw: c_int = 0;
+    var ph: c_int = 0;
+    _ = s.SDL_GetRenderOutputSize(surface.renderer, &pw, &ph);
+    canvas.density = density;
+    App.density = density;
+    app.width = @intFromFloat(@as(f32, @floatFromInt(pw)) / density);
+    app.height = @intFromFloat(@as(f32, @floatFromInt(ph)) / density);
+    if (app.currentProject()) |p| {
+        var pending = p.media.len;
+        while (pending > 0) {
+            var event: s.SDL_Event = undefined;
+            if (!s.SDL_WaitEventTimeout(&event, 10_000)) return error.MediaTimeout;
+            if (app.library.finish(surface.renderer, &event) != null) pending -= 1;
+        }
+        if (frame) |f| app.playhead = f;
+        if (app.timeline()) |t| if (t.tracks.items.len > 0 and t.tracks.items[0].clips.items.len > 0) {
+            app.selection = .{ .track = 0, .clip = 0 };
+        };
+        app.requestFrame();
+        while (true) {
+            var event: s.SDL_Event = undefined;
+            if (!s.SDL_WaitEventTimeout(&event, 10_000)) return error.FrameTimeout;
+            if (event.type == app.events.frame) {
+                app.engine.take(app, upload);
+                break;
+            }
+        }
+    }
+    _ = s.SDL_SetRenderScale(surface.renderer, density, density);
+    _ = app.bin.advance(draw.binRect(app), 0, true);
+    draw.draw(app, canvas.*);
+    if (output) |path| {
+        const shot = s.SDL_RenderReadPixels(surface.renderer, null) orelse return backend.fail();
+        defer s.SDL_DestroySurface(shot);
+        if (!s.SDL_SavePNG(shot, path.ptr)) return backend.fail();
+        std.debug.print("Captured {d}x{d}: {s}\n", .{ pw, ph, path });
+    } else _ = s.SDL_RenderPresent(surface.renderer);
+    return 0;
+}
+
+// --- Input -------------------------------------------------------------------
+
+/// Applies an accessibility action on the UI thread.
+fn actOn(app: *App, id: c_uint) void {
+    const ids = accessibility.ids;
+    switch (id) {
+        ids.code => app.openInEditor(),
+        ids.export_project => if (app.exporting) app.cancelExport() else app.startExport(),
+        ids.play => app.togglePlay(),
+        ids.add_video => app.addTrack(.video),
+        ids.add_audio => app.addTrack(.audio),
+        ids.new_project => app.showDialog(.create),
+        ids.open_project => app.showDialog(.open),
+        ids.import => app.showDialog(.import),
+        else => {
+            if (id >= ids.speed and id < ids.speed + app_mod.speeds.len) {
+                if (app.selection.track) |t| app.setSpeed(t, app_mod.speeds[id - ids.speed]);
+            } else if (id >= ids.media_item and id < ids.clip) {
+                app.bin.select(draw.binRect(app), id - ids.media_item);
+                app.selection = .{};
+                app.focus = .media;
+            } else if (id >= ids.clip) {
+                const track = (id - ids.clip) / 100;
+                const clip = (id - ids.clip) % 100;
+                app.selection = .{ .track = track, .clip = clip };
+                app.focus = .timeline;
+                if (app.timeline()) |t| app.seek(t.tracks.items[track].clips.items[clip].at);
+            }
+        },
+    }
+}
+
+fn controlAt(app: *const App, x: i32, y: i32) ?Control {
+    if (app.doc == null) {
+        for ([_]Control{ .new_project, .open_project }) |c| if (draw.controlRect(app, c).contains(x, y)) return c;
+        return null;
+    }
+    const candidates = [_]Control{ .code, if (app.exporting) .cancel_export else .export_project, .play, .add_video, .add_audio };
+    for (candidates) |c| if (draw.controlRect(app, c).contains(x, y)) return c;
+    return null;
+}
+
+fn activateControl(app: *App, control: Control) void {
+    switch (control) {
+        .code => app.openInEditor(),
+        .export_project => app.startExport(),
+        .cancel_export => app.cancelExport(),
+        .play => app.togglePlay(),
+        .add_video => app.addTrack(.video),
+        .add_audio => app.addTrack(.audio),
+        .new_project => app.showDialog(.create),
+        .open_project => app.showDialog(.open),
+    }
+}
+
+/// Track indexes in the order Up and Down move through them.
+fn trackOrder(app: *const App, buffer: []usize) []usize {
+    const t = app.timeline() orelse return buffer[0..0];
+    return tv.View.order(t.*, buffer);
+}
+
+fn key(app: *App, code: s.SDL_Keycode, mods: u16) bool {
+    const shift = mods & s.SDL_KMOD_SHIFT != 0;
+    const ctrl = mods & s.SDL_KMOD_CTRL != 0;
+    if (app.settings_open) {
+        switch (code) {
+            s.SDLK_ESCAPE => app.settings_open = false,
+            s.SDLK_RETURN, s.SDLK_KP_ENTER => app.saveEditorSettings(),
+            s.SDLK_BACKSPACE, s.SDLK_DELETE => app.editor_field.erase(code == s.SDLK_BACKSPACE),
+            s.SDLK_LEFT, s.SDLK_RIGHT => app.editor_field.step(code == s.SDLK_RIGHT, shift, ctrl),
+            s.SDLK_HOME, s.SDLK_END => app.editor_field.edge(code == s.SDLK_END, shift, true),
+            s.SDLK_A => if (ctrl) app.editor_field.selectAll(),
+            else => return false,
+        }
+        return true;
+    }
+    if (ctrl) switch (code) {
+        s.SDLK_N => app.showDialog(.create),
+        s.SDLK_O => app.showDialog(.open),
+        s.SDLK_I => if (app.doc != null) app.showDialog(.import),
+        s.SDLK_E => if (shift) app.openInEditor() else app.startExport(),
+        s.SDLK_COMMA => if (app.doc != null) app.openEditorSettings(),
+        s.SDLK_Z => {
+            if (app.doc) |*doc| {
+                const changed = (if (shift) doc.redo() else doc.undo()) catch false;
+                if (changed) app.projectChanged() else app.say(false, "Nothing to {s}", .{if (shift) "redo" else "undo"});
+            }
+        },
+        s.SDLK_Y => if (app.doc) |*doc| {
+            if (doc.redo() catch false) app.projectChanged();
+        },
+        else => return false,
+    } else if (app.doc == null) switch (code) {
+        s.SDLK_TAB, s.SDLK_LEFT, s.SDLK_RIGHT => app.welcome_focus = 1 - app.welcome_focus,
+        s.SDLK_RETURN, s.SDLK_SPACE => app.showDialog(if (app.welcome_focus == 0) .create else .open),
+        else => return false,
+    } else if (!keyInProject(app, code, shift)) return false;
+    app.keyboard_focus = true;
+    return true;
+}
+
+fn keyInProject(app: *App, code: s.SDL_Keycode, shift: bool) bool {
+    const fps: i64 = if (app.currentProject()) |p| p.rate.nominal() else 24;
+    switch (code) {
+        s.SDLK_TAB, s.SDLK_F6 => app.focus = app.focus.next(shift),
+        s.SDLK_SPACE => app.togglePlay(),
+        s.SDLK_K => app.engine.pause(),
+        s.SDLK_L => app.engine.play(app.playhead, 1),
+        s.SDLK_J => app.engine.play(app.playhead, -1),
+        s.SDLK_ESCAPE => {
+            if (app.exporting) app.cancelExport() else app.selection = .{};
+        },
+        s.SDLK_LEFTBRACKET, s.SDLK_RIGHTBRACKET => {
+            if (!shift) return false;
+            app.stepSpeed(code == s.SDLK_RIGHTBRACKET);
+        },
+        else => switch (app.focus) {
+            .media => switch (code) {
+                s.SDLK_UP => app.bin.key(draw.binRect(app), .up),
+                s.SDLK_DOWN => app.bin.key(draw.binRect(app), .down),
+                s.SDLK_PAGEUP => app.bin.key(draw.binRect(app), .page_up),
+                s.SDLK_PAGEDOWN => app.bin.key(draw.binRect(app), .page_down),
+                s.SDLK_HOME => app.bin.key(draw.binRect(app), .home),
+                s.SDLK_END => app.bin.key(draw.binRect(app), .end),
+                // Enter places the selected file at the playhead.
+                s.SDLK_RETURN, s.SDLK_KP_ENTER => if (app.bin.selected) |i| app.place(@intCast(i), app.playhead, app.selection.track),
+                else => return false,
+            },
+            .inspector => switch (code) {
+                s.SDLK_LEFT, s.SDLK_RIGHT => app.stepSpeed(code == s.SDLK_RIGHT),
+                else => return false,
+            },
+            .viewer, .timeline => switch (code) {
+                s.SDLK_LEFT, s.SDLK_RIGHT => {
+                    app.engine.pause();
+                    const step: i64 = if (shift) fps else 1;
+                    app.seek(app.playhead + if (code == s.SDLK_RIGHT) step else -step);
+                    app.view.follow(app.view_layout().timeline, app.playhead);
+                },
+                s.SDLK_HOME => app.seek(0),
+                s.SDLK_END => app.seek(app.duration()),
+                s.SDLK_UP, s.SDLK_DOWN => {
+                    var buffer: [64]usize = undefined;
+                    const order = trackOrder(app, &buffer);
+                    if (order.len == 0) return true;
+                    const current = for (order, 0..) |t, i| {
+                        if (app.selection.track == t) break i;
+                    } else null;
+                    const next = if (current) |c| (if (code == s.SDLK_UP) c -| 1 else @min(c + 1, order.len - 1)) else 0;
+                    app.selection = .{ .track = order[next] };
+                    // Select the clip under the playhead on the new track, if any.
+                    if (app.timeline()) |t| app.selection.clip = t.tracks.items[order[next]].clipAt(app.playhead);
+                },
+                s.SDLK_S => app.split(),
+                s.SDLK_DELETE, s.SDLK_BACKSPACE => app.deleteSelected(),
+                s.SDLK_EQUALS, s.SDLK_KP_PLUS => app.view.zoomAt(app.view_layout().timeline, app.view.xAt(app.view_layout().timeline, app.playhead), 1.5),
+                s.SDLK_MINUS, s.SDLK_KP_MINUS => app.view.zoomAt(app.view_layout().timeline, app.view.xAt(app.view_layout().timeline, app.playhead), 1.0 / 1.5),
+                else => return false,
+            },
+        },
+    }
+    return true;
+}
+
+fn press(app: *App, x: i32, y: i32, clicks: u8) void {
+    if (app.settings_open) return;
+    app.press = controlAt(app, x, y);
+    if (app.press != null or app.doc == null) return;
+    const l = app.view_layout();
+    if (l.regionAt(x, y)) |region| {
+        app.focus = region;
+        app.keyboard_focus = false;
+    }
+    if (draw.importRect(app).contains(x, y)) {
+        app.showDialog(.import);
+        return;
+    }
+    if (app.focus == .inspector) for (app_mod.speeds, 0..) |speed, i| {
+        if (app.selection.track != null and app.selection.clip == null and draw.speedRect(app, i).contains(x, y)) {
+            app.setSpeed(app.selection.track.?, speed);
+            return;
+        }
+    };
+    if (app.bin.hit(draw.binRect(app), x, y)) |i| {
+        app.bin.select(draw.binRect(app), i);
+        app.selection = .{};
+        if (clicks >= 2) app.place(@intCast(i), app.playhead, null) else app.drag = .{ .media_pending = .{ .media = @intCast(i), .x = x, .y = y } };
+        return;
+    }
+    const timeline = app.timeline() orelse return;
+    const r = l.timeline;
+    const hit = app.view.hit(r, timeline.*, x, y) orelse return;
+    switch (hit) {
+        .ruler => {
+            app.engine.pause();
+            app.drag = .scrub;
+            app.seek(app.view.frameAt(r, x));
+        },
+        .head => |t| app.selection = .{ .track = t },
+        .lane => |lane| {
+            app.selection = .{ .track = lane.track };
+            app.engine.pause();
+            app.seek(lane.frame);
+        },
+        .resize => |t| {
+            if (!app.beginDraft()) return;
+            app.drag = .{ .resize = .{ .track = t, .y = y, .height = timeline.tracks.items[t].height } };
+        },
+        .clip => |c| {
+            app.selection = .{ .track = c.track, .clip = c.clip };
+            if (!app.beginDraft()) return;
+            const clip = app.draft.?.tracks.items[c.track].clips.items[c.clip];
+            app.drag = switch (c.part) {
+                .body => .{ .move = .{ .track = c.track, .clip = c.clip, .grab = app.view.frameAt(r, x) - clip.at, .original = clip, .current_track = c.track } },
+                .start, .end => .{ .trim = .{ .track = c.track, .clip = c.clip, .start = c.part == .start, .original = clip } },
+            };
+        },
+    }
+}
+
+fn motion(app: *App, x: i32, y: i32) bool {
+    const r = app.view_layout().timeline;
+    switch (app.drag) {
+        .none => {
+            const over = app.bin.hit(draw.binRect(app), x, y);
+            const changed = !std.meta.eql(over, app.hover_clip);
+            app.hover_clip = over;
+            return changed;
+        },
+        .scrub => app.seek(app.view.frameAt(r, x)),
+        .media_pending => |m| if (@abs(x - m.x) + @abs(y - m.y) > 4) {
+            app.drag = .{ .media = .{ .media = m.media } };
+        },
+        .media => {},
+        .resize => |rs| {
+            var d = &(app.draft orelse return false);
+            d.tracks.items[rs.track].height = std.math.clamp(rs.height + y - rs.y, model.min_track_height, model.max_track_height);
+        },
+        .move => |*mv| {
+            var d = &(app.draft orelse return false);
+            const original = mv.original;
+            // Moving across tracks keeps the clip on tracks of the same kind.
+            const kind = d.tracks.items[mv.track].kind;
+            var target = mv.current_track;
+            if (app.view.hit(r, d.*, x, y)) |h| switch (h) {
+                .lane => |lane| if (d.tracks.items[lane.track].kind == kind) {
+                    target = lane.track;
+                },
+                .clip => |c| if (d.tracks.items[c.track].kind == kind) {
+                    target = c.track;
+                },
+                else => {},
+            };
+            var at = app.view.frameAt(r, x) - mv.grab;
+            const track = d.tracks.items[mv.current_track];
+            const length = track.length(original);
+            const start_snap = app.snap(r, at, mv.current_track, mv.clip);
+            const end_snap = app.snap(r, at + length, mv.current_track, mv.clip) - length;
+            at = if (@abs(start_snap - at) <= @abs(end_snap - at)) start_snap else end_snap;
+            var moved = d.tracks.items[mv.current_track].clips.items[mv.clip];
+            moved.at = @max(0, at);
+            if (target == mv.current_track) {
+                if (d.tracks.items[target].fits(moved, mv.clip)) d.tracks.items[target].clips.items[mv.clip] = moved;
+            } else if (d.tracks.items[target].fits(moved, null)) {
+                _ = d.tracks.items[mv.current_track].clips.orderedRemove(mv.clip);
+                d.tracks.items[target].clips.append(allocator, moved) catch return false;
+                d.tracks.items[target].sort();
+                mv.current_track = target;
+                mv.clip = for (d.tracks.items[target].clips.items, 0..) |c, i| {
+                    if (c.at == moved.at and c.media == moved.media) break i;
+                } else 0;
+                app.selection = .{ .track = target, .clip = mv.clip };
+            }
+            d.tracks.items[mv.current_track].sort();
+            mv.clip = for (d.tracks.items[mv.current_track].clips.items, 0..) |c, i| {
+                if (c.at == d.tracks.items[mv.current_track].clips.items[mv.clip].at and c.media == moved.media) break i;
+            } else mv.clip;
+            app.selection.clip = mv.clip;
+        },
+        .trim => |tr| {
+            var d = &(app.draft orelse return false);
+            const track = &d.tracks.items[tr.track];
+            var clip = tr.original;
+            const frame = app.snap(r, app.view.frameAt(r, x), tr.track, tr.clip);
+            if (tr.start) {
+                const delta = frame - tr.original.at;
+                clip.at = tr.original.at + delta;
+                clip.from = tr.original.from + @as(i64, @intFromFloat(@round(@as(f64, @floatFromInt(delta)) * track.speed)));
+                if (clip.from < 0 or clip.at < 0 or clip.from >= clip.to) return false;
+            } else {
+                clip.to = tr.original.from + @as(i64, @intFromFloat(@round(@as(f64, @floatFromInt(frame - tr.original.at)) * track.speed)));
+                if (clip.to <= clip.from) return false;
+                // Trimming out can't extend past the end of the source file.
+                if (app.currentProject()) |p| if (app.library.byPath(p.media[clip.media].path)) |info| {
+                    const limit = p.rate.frames(@as(f64, @floatFromInt(info.info.duration_us)) / 1e6);
+                    if (limit > 0) clip.to = @min(clip.to, limit);
+                };
+            }
+            if (track.fits(clip, tr.clip)) track.clips.items[tr.clip] = clip;
+        },
+    }
+    if (app.draft != null) app.pushSnapshot();
+    return true;
+}
+
+fn release(app: *App, x: i32, y: i32) void {
+    if (app.press) |pressed| {
+        app.press = null;
+        if (controlAt(app, x, y) == pressed) activateControl(app, pressed);
+        return;
+    }
+    const drag = app.drag;
+    app.drag = .none;
+    switch (drag) {
+        .media => |m| {
+            const r = app.view_layout().timeline;
+            const t = app.timeline() orelse return;
+            if (app.view.hit(r, t.*, x, y)) |h| switch (h) {
+                .lane => |lane| app.place(m.media, app.snap(r, lane.frame, null, null), lane.track),
+                .clip => |c| app.place(m.media, app.view.frameAt(r, x), c.track),
+                else => {},
+            };
+        },
+        .move => |mv| {
+            const unchanged = app.draft != null and std.meta.eql(app.draft.?.tracks.items[mv.current_track].clips.items[mv.clip], mv.original) and mv.current_track == mv.track;
+            app.endDraft(!unchanged);
+        },
+        .trim, .resize => app.endDraft(true),
+        else => {},
+    }
+}
+
+fn handle(app: *App, event: *s.SDL_Event) bool {
+    if (app.library.finish(s.SDL_GetRenderer(app.window.?).?, event) != null) return true;
+    if (event.type == app.events.dialog) {
+        app.dialogFinished(event);
+        return true;
+    }
+    if (event.type == app.events.frame) {
+        app.engine.take(app, upload);
+        return true;
+    }
+    if (event.type == app.events.exported) {
+        app.exportFinished(event);
+        return true;
+    }
+    if (event.type == app.events.wake) return true;
+    const renderer = s.SDL_GetRenderer(app.window.?).?;
+    switch (event.type) {
+        s.SDL_EVENT_KEY_DOWN => return key(app, event.key.key, event.key.mod),
+        s.SDL_EVENT_TEXT_INPUT => if (app.settings_open and event.text.text != null) {
+            app.editor_field.insert(std.mem.span(event.text.text)) catch {};
+            return true;
+        },
+        s.SDL_EVENT_MOUSE_BUTTON_DOWN => if (event.button.button == s.SDL_BUTTON_LEFT and s.SDL_ConvertEventToRenderCoordinates(renderer, event)) {
+            press(app, @intFromFloat(event.button.x), @intFromFloat(event.button.y), event.button.clicks);
+            return true;
+        },
+        s.SDL_EVENT_MOUSE_BUTTON_UP => if (event.button.button == s.SDL_BUTTON_LEFT and s.SDL_ConvertEventToRenderCoordinates(renderer, event)) {
+            release(app, @intFromFloat(event.button.x), @intFromFloat(event.button.y));
+            return true;
+        },
+        s.SDL_EVENT_MOUSE_MOTION => if (s.SDL_ConvertEventToRenderCoordinates(renderer, event)) {
+            return motion(app, @intFromFloat(event.motion.x), @intFromFloat(event.motion.y));
+        },
+        s.SDL_EVENT_MOUSE_WHEEL => if (app.doc != null and s.SDL_ConvertEventToRenderCoordinates(renderer, event)) {
+            const x: i32 = @intFromFloat(event.wheel.mouse_x);
+            const y: i32 = @intFromFloat(event.wheel.mouse_y);
+            const r = app.view_layout().timeline;
+            if (draw.binRect(app).contains(x, y)) {
+                app.bin.wheel(draw.binRect(app), event.wheel.y);
+            } else if (r.contains(x, y)) {
+                const mods = s.SDL_GetModState();
+                if (mods & s.SDL_KMOD_CTRL != 0) {
+                    app.view.zoomAt(r, x, if (event.wheel.y > 0) 1.25 else 0.8);
+                } else if (mods & s.SDL_KMOD_SHIFT != 0) {
+                    app.view.vscroll -= @intFromFloat(event.wheel.y * 30);
+                } else {
+                    app.view.scroll -= (event.wheel.y - event.wheel.x) * 40 / app.view.zoom;
+                }
+                if (app.timeline()) |t| app.view.clampScroll(r, t.*);
+            }
+            return true;
+        },
+        s.SDL_EVENT_DROP_FILE => if (event.drop.data) |data| {
+            const path = std.mem.span(data);
+            if (std.mem.endsWith(u8, path, project.extension)) app.openProject(path) else app.importFiles(&.{path});
+            return true;
+        },
+        s.SDL_EVENT_SYSTEM_THEME_CHANGED => {
+            app.theme = systemTheme();
+            return true;
+        },
+        s.SDL_EVENT_WINDOW_EXPOSED, s.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED, s.SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED, s.SDL_EVENT_WINDOW_FOCUS_GAINED, s.SDL_EVENT_WINDOW_FOCUS_LOST => return true,
+        else => {},
+    }
+    if (app.settings_open != s.SDL_TextInputActive(app.window.?)) {
+        if (app.settings_open) _ = s.SDL_StartTextInput(app.window.?) else _ = s.SDL_StopTextInput(app.window.?);
+    }
+    return false;
+}
+
 test {
     _ = layout;
-    _ = media;
+    _ = @import("media/library.zig");
     _ = @import("project/project.zig");
     _ = @import("timeline/model.zig");
     _ = @import("project/edit.zig");
@@ -660,22 +697,5 @@ test {
     _ = @import("project/document.zig");
     _ = @import("code_editor.zig");
     _ = @import("engine/playback.zig");
-}
-
-test "clip properties format the probe results" {
-    var path = "/media/Interview A.mp4".*;
-    var clip = media.Clip{ .id = 1, .path = path[0..path.len :0] };
-    clip.state = .ready;
-    clip.info = .{ .duration_us = 12_000_000, .has_video = 1, .has_audio = 1, .width = 1920, .height = 1080, .fps_num = 30000, .fps_den = 1001, .channels = 2, .sample_rate = 48000 };
-    @memcpy(clip.info.video_codec[0..4], "h264");
-    @memcpy(clip.info.audio_codec[0..3], "aac");
-    var props = Properties{};
-    props.fill(&clip);
-    const values = [_][]const u8{ "00:00:12:00", "1920 × 1080", "29.970 fps", "H.264", "AAC, Stereo, 48 kHz", "/media" };
-    try std.testing.expectEqual(values.len, props.count);
-    for (values, props.entries[0..props.count]) |want, entry| try std.testing.expectEqualStrings(want, entry.value);
-    clip.info.sample_rate = 44100;
-    @memcpy(clip.info.audio_codec[0..9], "pcm_s16le");
-    props.fill(&clip);
-    try std.testing.expectEqualStrings("PCM, Stereo, 44.1 kHz", props.entries[4].value);
+    _ = @import("ui/timeline_view.zig");
 }

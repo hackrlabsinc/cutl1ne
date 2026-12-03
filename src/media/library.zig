@@ -87,8 +87,12 @@ pub const Library = struct {
     }
 
     fn contains(self: *const Library, path: []const u8) bool {
-        for (self.clips.items) |clip| if (std.mem.eql(u8, clip.path, path)) return true;
-        return false;
+        return self.byPath(path) != null;
+    }
+
+    pub fn byPath(self: *const Library, path: []const u8) ?*const Clip {
+        for (self.clips.items) |*clip| if (std.mem.eql(u8, clip.path, path)) return clip;
+        return null;
     }
 
     /// Adds files to the library and starts reading them. Files already in the
@@ -169,6 +173,39 @@ pub const Library = struct {
         return null;
     }
 };
+
+/// Familiar names for common codecs; others keep FFmpeg's short name.
+pub fn codecName(id: []const u8) []const u8 {
+    const names = [_][2][]const u8{
+        .{ "h264", "H.264" },        .{ "hevc", "HEVC" },     .{ "av1", "AV1" },     .{ "vp8", "VP8" },
+        .{ "vp9", "VP9" },           .{ "prores", "ProRes" }, .{ "dnxhd", "DNxHD" }, .{ "mpeg2video", "MPEG-2" },
+        .{ "mjpeg", "Motion JPEG" }, .{ "aac", "AAC" },       .{ "mp3", "MP3" },     .{ "opus", "Opus" },
+        .{ "vorbis", "Vorbis" },     .{ "flac", "FLAC" },     .{ "ac3", "AC-3" },    .{ "eac3", "E-AC-3" },
+        .{ "alac", "ALAC" },
+    };
+    for (names) |pair| if (std.mem.eql(u8, id, pair[0])) return pair[1];
+    if (std.mem.startsWith(u8, id, "pcm_")) return "PCM";
+    return id;
+}
+
+/// "Stereo, 44.1 kHz" style audio summaries.
+pub fn audioSummary(buffer: []u8, info: *const Info) []const u8 {
+    const channels = switch (info.channels) {
+        1 => "Mono",
+        2 => "Stereo",
+        else => "Multichannel",
+    };
+    if (@mod(info.sample_rate, 1000) == 0) return std.fmt.bufPrint(buffer, "{s}, {s}, {d} kHz", .{ codecName(info.audioCodec()), channels, @divTrunc(info.sample_rate, 1000) }) catch "";
+    return std.fmt.bufPrint(buffer, "{s}, {s}, {d:.1} kHz", .{ codecName(info.audioCodec()), channels, @as(f64, @floatFromInt(info.sample_rate)) / 1000 }) catch "";
+}
+
+test "codec and audio summaries use familiar names" {
+    var info = Info{ .channels = 2, .sample_rate = 44100 };
+    @memcpy(info.audio_codec[0..9], "pcm_s16le");
+    var buffer: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("PCM, Stereo, 44.1 kHz", audioSummary(&buffer, &info));
+    try std.testing.expectEqualStrings("H.264", codecName("h264"));
+}
 
 /// "4:32" or "1:04:32", for lists.
 pub fn shortDuration(buffer: []u8, us: i64) [:0]const u8 {

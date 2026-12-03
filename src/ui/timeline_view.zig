@@ -1,0 +1,203 @@
+//! The timeline panel: geometry, hit testing, and drawing. Video tracks stack
+//! upward from V1, as later tracks cover earlier ones; audio tracks follow below.
+const std = @import("std");
+const ui = @import("chezui");
+const model = @import("../timeline/model.zig");
+const Rect = ui.Rect;
+
+pub const header_height = 40;
+pub const ruler_height = 26;
+pub const head_width = 92;
+/// Grab zone for trimming at each clip edge, and for resizing below each track.
+pub const edge = 6;
+pub const resize_zone = 5;
+
+pub const View = struct {
+    /// Pixels per frame.
+    zoom: f64 = 4,
+    /// The frame at the left edge of the lanes.
+    scroll: f64 = 0,
+    /// Vertical scroll of the track area, in pixels.
+    vscroll: i32 = 0,
+
+    pub fn lanes(r: Rect) Rect {
+        return .{ .x = r.x + 8 + head_width + 4, .y = r.y + header_height, .w = r.w - 16 - head_width - 4, .h = r.h - header_height - 8 };
+    }
+    pub fn ruler(r: Rect) Rect {
+        const l = lanes(r);
+        return .{ .x = l.x, .y = l.y, .w = l.w, .h = ruler_height };
+    }
+    /// The area tracks scroll within.
+    pub fn trackArea(r: Rect) Rect {
+        return .{ .x = r.x + 8, .y = r.y + header_height + ruler_height + 4, .w = r.w - 16, .h = r.h - header_height - ruler_height - 12 };
+    }
+
+    pub fn xAt(self: View, r: Rect, frame: i64) i32 {
+        return lanes(r).x + @as(i32, @intFromFloat(@round((@as(f64, @floatFromInt(frame)) - self.scroll) * self.zoom)));
+    }
+    pub fn frameAt(self: View, r: Rect, x: i32) i64 {
+        return @max(0, @as(i64, @intFromFloat(@round(@as(f64, @floatFromInt(x - lanes(r).x)) / self.zoom + self.scroll))));
+    }
+
+    /// Track indexes in display order: V(n)…V1, then A1…A(n).
+    pub fn order(timeline: model.Timeline, buffer: []usize) []usize {
+        var n: usize = 0;
+        var i = timeline.tracks.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (timeline.tracks.items[i].kind == .video and n < buffer.len) {
+                buffer[n] = i;
+                n += 1;
+            }
+        }
+        for (timeline.tracks.items, 0..) |track, j| if (track.kind == .audio and n < buffer.len) {
+            buffer[n] = j;
+            n += 1;
+        };
+        return buffer[0..n];
+    }
+
+    /// The row a track occupies: header and lane share it.
+    pub fn row(self: View, r: Rect, timeline: model.Timeline, track: usize) Rect {
+        var buffer: [64]usize = undefined;
+        const area = trackArea(r);
+        var y = area.y - self.vscroll;
+        for (order(timeline, &buffer)) |i| {
+            const h = timeline.tracks.items[i].height;
+            if (i == track) return .{ .x = area.x, .y = y, .w = area.w, .h = h };
+            y += h + 4;
+        }
+        return .{ .x = area.x, .y = y, .w = area.w, .h = 0 };
+    }
+
+    pub fn contentHeight(timeline: model.Timeline) i32 {
+        var h: i32 = 0;
+        for (timeline.tracks.items) |track| h += track.height + 4;
+        return h;
+    }
+
+    pub fn clampScroll(self: *View, r: Rect, timeline: model.Timeline) void {
+        self.vscroll = std.math.clamp(self.vscroll, 0, @max(0, contentHeight(timeline) - trackArea(r).h));
+        self.scroll = @max(0, self.scroll);
+    }
+
+    pub fn clipRect(self: View, r: Rect, timeline: model.Timeline, track: usize, clip: usize) Rect {
+        const t = timeline.tracks.items[track];
+        const c = t.clips.items[clip];
+        const lane = self.row(r, timeline, track);
+        const x0 = self.xAt(r, c.at);
+        const x1 = self.xAt(r, t.end(c));
+        return .{ .x = x0, .y = lane.y + 2, .w = @max(2, x1 - x0), .h = lane.h - 4 };
+    }
+
+    pub const Part = enum { body, start, end };
+    pub const Hit = union(enum) {
+        ruler,
+        head: usize,
+        resize: usize,
+        clip: struct { track: usize, clip: usize, part: Part },
+        lane: struct { track: usize, frame: i64 },
+    };
+
+    pub fn hit(self: View, r: Rect, timeline: model.Timeline, x: i32, y: i32) ?Hit {
+        if (ruler(r).contains(x, y)) return .ruler;
+        const area = trackArea(r);
+        if (!area.contains(x, y)) return null;
+        var buffer: [64]usize = undefined;
+        for (order(timeline, &buffer)) |i| {
+            const rr = self.row(r, timeline, i);
+            if (y >= rr.y + rr.h - resize_zone and y < rr.y + rr.h + 3 and x < lanes(r).x) return .{ .resize = i };
+            if (y < rr.y or y >= rr.y + rr.h) continue;
+            if (x < lanes(r).x) return .{ .head = i };
+            const track = timeline.tracks.items[i];
+            for (track.clips.items, 0..) |_, ci| {
+                const cr = self.clipRect(r, timeline, i, ci);
+                if (x < cr.x - 2 or x >= cr.x + cr.w + 2) continue;
+                // Narrow clips keep a body to grab between their edges.
+                const grip = @min(edge, @divTrunc(cr.w, 3));
+                const part: Part = if (x < cr.x + grip) .start else if (x >= cr.x + cr.w - grip) .end else .body;
+                return .{ .clip = .{ .track = i, .clip = ci, .part = part } };
+            }
+            return .{ .lane = .{ .track = i, .frame = self.frameAt(r, x) } };
+        }
+        return null;
+    }
+
+    /// Zooms by `factor`, keeping the frame under `x` in place.
+    pub fn zoomAt(self: *View, r: Rect, x: i32, factor: f64) void {
+        const anchor = @as(f64, @floatFromInt(x - lanes(r).x)) / self.zoom + self.scroll;
+        self.zoom = std.math.clamp(self.zoom * factor, 0.05, 40);
+        self.scroll = @max(0, anchor - @as(f64, @floatFromInt(x - lanes(r).x)) / self.zoom);
+    }
+
+    /// Scrolls just enough to keep `frame` inside the lanes.
+    pub fn follow(self: *View, r: Rect, frame: i64) void {
+        const visible = @as(f64, @floatFromInt(lanes(r).w)) / self.zoom;
+        const f: f64 = @floatFromInt(frame);
+        if (f < self.scroll) self.scroll = f;
+        if (f > self.scroll + visible * 0.9) self.scroll = f - visible * 0.9;
+    }
+
+    /// A ruler step in frames that keeps labels about 80 px apart.
+    pub fn rulerStep(self: View, rate: model.Rate) i64 {
+        const fps: i64 = rate.nominal();
+        const steps = [_]i64{ 1, 2, 5, 10, fps, fps * 2, fps * 5, fps * 10, fps * 30, fps * 60, fps * 300, fps * 600 };
+        for (steps) |step| if (@as(f64, @floatFromInt(step)) * self.zoom >= 80) return step;
+        return fps * 1800;
+    }
+};
+
+pub fn trackLabel(buffer: []u8, timeline: model.Timeline, track: usize) [:0]const u8 {
+    const kind = timeline.tracks.items[track].kind;
+    var n: usize = 0;
+    for (timeline.tracks.items[0 .. track + 1]) |t| n += @intFromBool(t.kind == kind);
+    return std.fmt.bufPrintSentinel(buffer, "{s}{d}", .{ if (kind == .video) "V" else "A", n }, 0) catch "?";
+}
+
+fn timelineOf(a: std.mem.Allocator) !model.Timeline {
+    var t = model.Timeline{};
+    var v1 = model.Track{ .kind = .video };
+    try v1.clips.append(a, .{ .media = 0, .at = 10, .from = 0, .to = 50 });
+    try t.tracks.append(a, v1);
+    try t.tracks.append(a, .{ .kind = .video, .height = 80 });
+    try t.tracks.append(a, .{ .kind = .audio });
+    return t;
+}
+
+test "tracks stack video upward and audio below, and hits find clips and edges" {
+    const a = std.testing.allocator;
+    var t = try timelineOf(a);
+    defer t.deinit(a);
+    var buffer: [8]usize = undefined;
+    try std.testing.expectEqualSlices(usize, &.{ 1, 0, 2 }, View.order(t, &buffer));
+    const r = Rect{ .x = 0, .y = 0, .w = 800, .h = 400 };
+    const view = View{};
+    const v2 = view.row(r, t, 1);
+    const v1 = view.row(r, t, 0);
+    try std.testing.expect(v2.y < v1.y and v2.h == 80 and v1.y == v2.y + 84);
+    const clip = view.clipRect(r, t, 0, 0);
+    try std.testing.expectEqual(@as(i32, 200), clip.w);
+    const mid = v1.y + 20;
+    try std.testing.expectEqual(View.Hit{ .clip = .{ .track = 0, .clip = 0, .part = .start } }, view.hit(r, t, clip.x + 1, mid).?);
+    try std.testing.expectEqual(View.Hit{ .clip = .{ .track = 0, .clip = 0, .part = .body } }, view.hit(r, t, clip.x + 80, mid).?);
+    try std.testing.expectEqual(View.Hit{ .clip = .{ .track = 0, .clip = 0, .part = .end } }, view.hit(r, t, clip.x + clip.w - 2, mid).?);
+    try std.testing.expectEqual(View.Hit{ .head = 0 }, view.hit(r, t, 20, mid).?);
+    try std.testing.expectEqual(View.Hit{ .resize = 0 }, view.hit(r, t, 20, v1.y + v1.h - 2).?);
+    try std.testing.expectEqual(View.Hit.ruler, view.hit(r, t, 300, View.ruler(r).y + 5).?);
+    const lane = view.hit(r, t, clip.x + clip.w + 40, mid).?;
+    try std.testing.expectEqual(@as(i64, 70), lane.lane.frame);
+    var label: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("A1", trackLabel(&label, t, 2));
+}
+
+test "zooming keeps the frame under the pointer in place" {
+    const r = Rect{ .x = 0, .y = 0, .w = 800, .h = 400 };
+    var view = View{ .zoom = 4, .scroll = 100 };
+    const x = View.lanes(r).x + 200;
+    const before = view.frameAt(r, x);
+    view.zoomAt(r, x, 2);
+    try std.testing.expectEqual(before, view.frameAt(r, x));
+    try std.testing.expectEqual(@as(i64, 10), view.rulerStep(.{ .num = 24, .den = 1 }));
+    view.zoom = 2;
+    try std.testing.expectEqual(@as(i64, 48), view.rulerStep(.{ .num = 24, .den = 1 }));
+}
