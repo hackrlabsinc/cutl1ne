@@ -6,6 +6,17 @@ Projects are `.c1` files written in [Luau](https://luau.org) with types. Edit a 
 
 ![The editor in the dark theme](design/previews/editor-dark-1x.png)
 
+## Platforms
+
+cutl1ne runs on Linux today. Windows and macOS builds are planned. SDL3, FFmpeg, and Luau already support both, so these Linux-specific parts need counterparts first:
+
+| Part | Linux today | Windows and macOS |
+| --- | --- | --- |
+| Accessibility | AT-SPI, in ChezUI | UI Automation and NSAccessibility, in ChezUI |
+| Opening a code editor | fork, `xdg-open`, and Linux terminals (`src/code_editor.zig`) | The system's default app or a terminal on each OS |
+| Opening `.c1` from file managers | A desktop entry and a MIME type (`data/`) | A registry file association, and a document type in the app bundle's `Info.plist` |
+| Packaging and checks | Nix flake, and the AT-SPI suite in `tests/` | Native builds and an accessibility suite on each OS |
+
 ## Requirements
 
 - Zig 0.17.0
@@ -36,6 +47,18 @@ From the repository root, these commands build against your `../chezui` checkout
 | `nix run .#fmt` / `.#fmt-check` | Format or check Zig and Nix files |
 | `nix run .#check` | Check formatting, run the tests, and render one frame headlessly |
 | `nix flake check` | Build and check the package in the Nix sandbox |
+
+### Checking on a desktop
+
+The automated suite runs on a virtual display, which has no file dialogs, drag and drop, file manager, or real screen. Check these by hand on each platform before a release:
+
+- **New project…**, **Open project…**, and **Import** open the system's file dialogs.
+- Dropping media files on the window imports them, and dropping a `.c1` file opens it.
+- Double-clicking a `.c1` file in the file manager opens it in cutl1ne.
+- **Edit as code** opens the project in your code editor, and saving there updates the editor.
+- Dragging clips and files, trimming, and scrubbing keep up with the pointer.
+- Playback has sound, and J plays backward.
+- **Cancel** stops an export.
 
 ## Projects
 
