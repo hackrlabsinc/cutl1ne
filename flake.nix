@@ -26,12 +26,14 @@
             pkgs.at-spi2-core
             pkgs.glib
           ];
+          media = pkgs.ffmpeg-headless;
           root = ''
             export PKG_CONFIG_PATH="${
               lib.makeSearchPath "lib/pkgconfig" (
                 map lib.getDev (
                   accessibility
                   ++ [
+                    media
                     pkgs.libffi
                     pkgs.pcre2
                   ]
@@ -85,7 +87,7 @@
               nixfmt
               pkgs.pkg-config
             ];
-            buildInputs = accessibility;
+            buildInputs = accessibility ++ [ media ];
             # build.zig.zon expects ChezUI beside the project.
             postUnpack = ''
               cp -r ${chezui} "$NIX_BUILD_TOP/chezui"
@@ -119,6 +121,7 @@
               export PATH="${
                 lib.makeBinPath [
                   pkgs.xdotool
+                  media
                   (pkgs.python3.withPackages (p: [
                     p.pyatspi
                     p.pygobject3
@@ -149,6 +152,7 @@
               pkgs.sdl3
               pkgs.sdl3-ttf
               pkgs.pkg-config
+              media
             ]
             ++ accessibility;
           };

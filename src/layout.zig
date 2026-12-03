@@ -82,6 +82,18 @@ pub fn fitFrame(area: Rect) Rect {
     return .{ .x = area.x + @divTrunc(area.w - w, 2), .y = area.y + @divTrunc(area.h - h, 2), .w = w, .h = h };
 }
 
+/// The largest rectangle with the given aspect ratio that fits `area`, centered.
+pub fn fitInside(area: Rect, width: i32, height: i32) Rect {
+    if (width <= 0 or height <= 0) return area;
+    var w = area.w;
+    var h = @divTrunc(area.w * height, width);
+    if (h > area.h) {
+        h = area.h;
+        w = @divTrunc(area.h * width, height);
+    }
+    return .{ .x = area.x + @divTrunc(area.w - w, 2), .y = area.y + @divTrunc(area.h - h, 2), .w = w, .h = h };
+}
+
 /// Formats frames as SMPTE timecode, HH:MM:SS:FF.
 pub fn timecode(buffer: []u8, frame: u64, fps: u32) [:0]const u8 {
     const seconds = frame / fps;
@@ -120,6 +132,8 @@ test "frames fit 16:9 and timecode counts frames" {
     const f = fitFrame(.{ .x = 0, .y = 0, .w = 400, .h = 400 });
     try std.testing.expectEqual(@as(i32, 225), f.h);
     try std.testing.expectEqual(@as(i32, 87), f.y);
+    const portrait = fitInside(.{ .x = 0, .y = 0, .w = 160, .h = 90 }, 1080, 1920);
+    try std.testing.expect(portrait.h == 90 and portrait.w == 50 and portrait.x == 55);
     var buffer: [16]u8 = undefined;
     try std.testing.expectEqualStrings("01:01:01:05", timecode(&buffer, (3661 * 24) + 5, 24));
 }

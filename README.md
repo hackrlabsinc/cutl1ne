@@ -2,7 +2,7 @@
 
 A native video editor for Linux, built in Zig on [ChezUI](https://github.com/hackrlabsinc/chezui). It renders with SDL3's GPU renderer and exposes its interface to assistive technology over AT-SPI.
 
-The editor is a skeleton for now: a window with the Media, Viewer, Inspector, and Timeline panels and keyboard navigation between them. Importing and editing media come next.
+Import video and audio files to see them in the Media panel with a poster frame and duration; the Inspector shows the selected file's properties. Placing clips on the timeline and playback come next.
 
 ![The editor in the dark theme](design/previews/editor-dark-1x.png)
 
@@ -10,6 +10,7 @@ The editor is a skeleton for now: a window with the Media, Viewer, Inspector, an
 
 - Zig 0.17.0
 - SDL 3.4 and SDL3_ttf development files
+- FFmpeg development files (libavformat, libavcodec, libavutil, libswscale)
 - On Linux, `pkg-config` and the GLib, ATK, and ATK bridge development files
 - A ChezUI checkout next to this one, at `../chezui`
 
@@ -38,8 +39,10 @@ From the repository root, these commands build against your `../chezui` checkout
 
 ## Using the editor
 
-Tab and Shift+Tab move between the panels, and so does F6. In the Timeline, ↑ and ↓ select a track. Clicking a panel focuses it.
+Tab and Shift+Tab move between the panels, and so does F6. In Media, ↑, ↓, Page Up, Page Down, Home, and End select a file; in the Timeline, ↑ and ↓ select a track. Clicking a panel focuses it.
+
+To import, drop files onto the window, click **Import**, or press Ctrl+I. Files named on the command line are imported at startup: `cutl1ne clip.mov audio.wav`. Files are read in the background with FFmpeg, so large files don't block the window.
 
 The editor follows the system's light or dark appearance. Set `CUTL1NE_FONT=/path/to/font.ttf` to replace the bundled Inter.
 
-Capture a frame with `nix run .#dev -- --capture out.png 2560 1600 dark 2`: width and height are output pixels, followed by the theme and the display scale.
+Capture a frame with `nix run .#dev -- --capture out.png 2560 1600 dark 2 [FILE...]`: width and height are output pixels, followed by the theme, the display scale, and files to import first. Set `CUTL1NE_REDUCED_MOTION=1` to turn off scrolling animations.

@@ -15,6 +15,11 @@ pub fn build(b: *std.Build) void {
     app.addImport("chezui", chezui.module("chezui"));
     app.addImport("chezui-sdl", chezui.module("chezui-sdl"));
     app.addImport("chezui-atspi", chezui.module("chezui-atspi"));
+    // FFmpeg reads media through a small C shim; see src/media/decode.h.
+    app.addCSourceFile(.{ .file = b.path("src/media/decode.c") });
+    app.addIncludePath(b.path("src/media"));
+    for ([_][]const u8{ "libavformat", "libavcodec", "libavutil", "libswscale" }) |library| app.linkSystemLibrary(library, .{ .use_pkg_config = .force });
+    app.link_libc = true;
 
     const exe = b.addExecutable(.{ .name = "cutl1ne", .root_module = app });
     b.installArtifact(exe);
