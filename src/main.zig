@@ -24,6 +24,7 @@ const usage =
     \\       cutl1ne new PROJECT.c1         Create a project
     \\       cutl1ne check PROJECT.c1       Report errors in a project
     \\       cutl1ne render PROJECT.c1      Export a project without the editor
+    \\       cutl1ne import PROJECT.c1 FILE...  Add media files to a project
     \\       cutl1ne --capture OUTPUT WIDTH HEIGHT [dark|light] [SCALE] [PROJECT.c1] [FRAME]
     \\
 ;
@@ -33,6 +34,7 @@ pub fn main(init: std.process.Init) !u8 {
     if (args.len >= 2 and std.mem.eql(u8, args[1], "new")) return cliNew(args);
     if (args.len >= 2 and std.mem.eql(u8, args[1], "check")) return cliCheck(args);
     if (args.len >= 2 and std.mem.eql(u8, args[1], "render")) return cliRender(args);
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "import")) return cliImport(args);
     const capture = args.len >= 2 and std.mem.eql(u8, args[1], "--capture");
     const smoke = args.len == 2 and std.mem.eql(u8, args[1], "--smoke");
     if ((capture and args.len < 5) or (!capture and !smoke and (args.len > 2 or (args.len == 2 and std.mem.startsWith(u8, args[1], "-"))))) {
@@ -78,6 +80,44 @@ fn cliCheck(args: []const [:0]const u8) u8 {
     const p = doc.current.?;
     var buffer: [16]u8 = undefined;
     std.debug.print("{s}: {d} media files, {d} tracks, {s} long.\n", .{ doc.fileName(), p.media.len, p.timeline.tracks.items.len, model.formatTime(&buffer, p.timeline.duration(), p.rate) });
+    return 0;
+}
+
+fn cliImport(args: []const [:0]const u8) u8 {
+    if (args.len < 4) {
+        std.debug.print("Usage: cutl1ne import PROJECT.c1 FILE...\n", .{});
+        return 2;
+    }
+    if (!s.SDL_Init(0)) return 1;
+    defer s.SDL_Quit();
+    var project_path: [std.c.PATH_MAX]u8 = undefined;
+    const resolved = std.c.realpath(args[2], &project_path) orelse {
+        std.debug.print("Couldn't find {s}.\n", .{args[2]});
+        return 1;
+    };
+    var doc = document.Document.open(allocator, std.mem.span(resolved)) catch {
+        std.debug.print("Couldn't read {s}.\n", .{args[2]});
+        return 1;
+    };
+    defer doc.deinit();
+    var paths: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (paths.items) |p| allocator.free(p);
+        paths.deinit(allocator);
+    }
+    for (args[3..]) |file| {
+        var buffer: [std.c.PATH_MAX]u8 = undefined;
+        const full = std.c.realpath(file, &buffer) orelse {
+            std.debug.print("Couldn't find {s}.\n", .{file});
+            return 1;
+        };
+        paths.append(allocator, allocator.dupe(u8, std.mem.span(full)) catch return 1) catch return 1;
+    }
+    const added = doc.addMedia(paths.items) catch |err| {
+        if (doc.problem) |problem| std.debug.print("{s}\n", .{problem}) else std.debug.print("Couldn't add the files: {t}\n", .{err});
+        return 1;
+    };
+    std.debug.print("Added {d} file{s} to {s}.\n", .{ added, if (added == 1) "" else "s", doc.fileName() });
     return 0;
 }
 
