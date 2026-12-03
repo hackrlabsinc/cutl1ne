@@ -370,15 +370,19 @@ fn drawTimeline(a: *const App, c: Canvas) void {
             const inner = lane_clip.clipTo(.{ .x = cr.x + 1, .y = cr.y, .w = @max(0, cr.w - 2), .h = cr.h });
             defer inner.unclip(lane_clip);
             var x = cr.x + 8;
-            if (track.kind == .video and cr.w > 90 and cr.h >= 30) {
+            const name = p.media[clip.media].name;
+            const thumb_h = cr.h - 8;
+            const thumb_w = @divTrunc(thumb_h * 16, 9);
+            // The poster only shows when the clip's name still fits beside it.
+            const room = cr.w - 4 - thumb_w - 6 - 8;
+            if (track.kind == .video and cr.h >= 30 and room >= c.measure(name)) {
                 if (a.library.byPath(p.media[clip.media].path)) |info| if (info.poster) |texture| {
-                    const th = cr.h - 8;
-                    const thumb = Rect{ .x = cr.x + 4, .y = cr.y + 4, .w = @divTrunc(th * 16, 9), .h = th };
+                    const thumb = Rect{ .x = cr.x + 4, .y = cr.y + 4, .w = thumb_w, .h = thumb_h };
                     inner.image(texture, layout.fitInside(thumb, info.info.poster_width, info.info.poster_height));
                     x = thumb.x + thumb.w + 6;
                 };
             }
-            inner.typeAt(x, cr.y + 4, p.media[clip.media].name, t.ink, 12, false);
+            inner.typeAt(x, cr.y + 4, name, t.ink, 12, false);
         }
     }
 
