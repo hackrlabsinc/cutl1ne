@@ -15,7 +15,7 @@ cutl1ne runs on Linux today. Windows and macOS builds are planned. SDL3, FFmpeg,
 | Accessibility | AT-SPI, in ChezUI | UI Automation and NSAccessibility, in ChezUI |
 | Opening a code editor | fork, `xdg-open`, and Linux terminals (`src/code_editor.zig`) | The system's default app or a terminal on each OS |
 | Opening `.c1` from file managers | A desktop entry and a MIME type (`data/`) | A registry file association, and a document type in the app bundle's `Info.plist` |
-| Packaging and checks | Nix flake, and the AT-SPI suite in `tests/` | Native builds and an accessibility suite on each OS |
+| Packaging and checks | Nix flake, and the AT-SPI suite in `tests/` | The Nix flake for development builds. Releases need a signed and notarized app bundle on macOS, and a signed installer on Windows. An accessibility suite on each OS |
 
 ## Requirements
 
