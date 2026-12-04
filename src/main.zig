@@ -217,9 +217,14 @@ fn runEditor(args: []const [:0]const u8, capture: bool, smoke: bool) !u8 {
         if (args.len >= 8) project_arg = args[7];
         if (args.len >= 9) capture_frame = try std.fmt.parseInt(i64, args[8], 10);
     }
-    const surface = try backend.Surface.init(.{ .title = "cutl1ne", .width = app.width, .height = app.height, .min_width = layout.min_width, .min_height = layout.min_height, .font_path = s.SDL_getenv("CUTL1NE_FONT") });
+    const surface = try backend.Surface.init(.{ .title = "cutl1ne", .width = app.width, .height = app.height, .min_width = layout.min_width, .min_height = layout.min_height, .font_path = s.SDL_getenv("CUTL1NE_FONT"), .titlebar = .integrated });
     defer surface.deinit();
     app.window = surface.window;
+    app.surface = surface;
+    // On macOS the traffic lights sit on the header's center line, and the header moves the window.
+    surface.placeWindowControls(16, @divTrunc(layout.header_height, 2));
+    if (surface.windowControls()) |bounds| app.window_controls.bounds = bounds;
+    surface.dragWith(&app, draggable);
     var canvas = surface.canvas();
     std.debug.print("Renderer: {s}, rounded shader: {}\n", .{ surface.rendererName(), surface.shader != null });
     app.theme = systemTheme();
@@ -238,6 +243,9 @@ fn runEditor(args: []const [:0]const u8, capture: bool, smoke: bool) !u8 {
     while (true) {
         const now = s.SDL_GetTicks();
         var animating = app.bin.advance(draw.binRect(&app), now - previous, app.reduced_motion);
+        const reveal = app.window_controls.reveal.value;
+        if (app.window_controls.advance(now - previous, app.reduced_motion)) animating = true;
+        if (reveal != app.window_controls.reveal.value) dirty = true;
         previous = now;
         if (app.tick(app.view_layout().timeline)) animating = true;
         if (app.exporting) animating = true;
@@ -367,6 +375,12 @@ fn actOn(app: *App, id: c_uint) void {
             }
         },
     }
+}
+
+/// Pressing the header's empty space moves the window, as a title bar would.
+fn draggable(context: *anyopaque, x: i32, y: i32) bool {
+    const app: *App = @ptrCast(@alignCast(context));
+    return y < layout.header_height and controlAt(app, x, y) == null;
 }
 
 fn controlAt(app: *const App, x: i32, y: i32) ?Control {
@@ -701,8 +715,12 @@ fn handle(app: *App, event: *s.SDL_Event) bool {
             return true;
         },
         s.SDL_EVENT_MOUSE_MOTION => if (s.SDL_ConvertEventToRenderCoordinates(renderer, event)) {
-            return motion(app, @intFromFloat(event.motion.x), @intFromFloat(event.motion.y));
+            const x: i32 = @intFromFloat(event.motion.x);
+            const y: i32 = @intFromFloat(event.motion.y);
+            const revealed = app.drag == .none and app.pointWindowControls(.{ x, y });
+            return motion(app, x, y) or revealed;
         },
+        s.SDL_EVENT_WINDOW_MOUSE_LEAVE => return app.pointWindowControls(null),
         s.SDL_EVENT_MOUSE_WHEEL => if (app.doc != null and s.SDL_ConvertEventToRenderCoordinates(renderer, event)) {
             const x: i32 = @intFromFloat(event.wheel.mouse_x);
             const y: i32 = @intFromFloat(event.wheel.mouse_y);

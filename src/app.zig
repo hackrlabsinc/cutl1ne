@@ -59,6 +59,9 @@ pub const App = struct {
     keyboard_focus: bool = false,
     reduced_motion: bool = false,
     window: ?*s.SDL_Window = null,
+    surface: ?backend.Surface = null,
+    /// The macOS traffic lights, revealed by hovering the wordmark.
+    window_controls: ui.WindowControls = .{},
     events: Events,
 
     doc: ?Document = null,
@@ -607,6 +610,21 @@ pub const App = struct {
         const added = doc.addMedia(paths) catch |err| return self.explain(err);
         self.projectChanged();
         if (added > 0) self.say(false, "Added {d} file{s} to {s}", .{ added, if (added == 1) "" else "s", doc.fileName() });
+    }
+
+    /// The wordmark's area, which reveals the window controls.
+    pub fn wordmark(_: *const App) Rect {
+        return .{ .x = 18, .y = 8, .w = 76, .h = 32 };
+    }
+
+    /// Shows or hides the window controls when the pointer moves near them or away.
+    pub fn pointWindowControls(self: *App, x: ?[2]i32) bool {
+        const changed = if (x) |p| self.window_controls.point(self.wordmark(), p[0], p[1]) else self.window_controls.leave();
+        if (!changed) return false;
+        const surface = self.surface orelse return true;
+        if (surface.windowControls()) |bounds| self.window_controls.bounds = bounds;
+        surface.showWindowControls(self.window_controls.hovered, self.reduced_motion);
+        return true;
     }
 
     pub fn viewerFrame(self: *const App) Rect {

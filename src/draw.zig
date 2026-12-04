@@ -122,11 +122,13 @@ fn drawWelcome(a: *const App, c: Canvas) void {
 fn drawHeader(a: *const App, c: Canvas) void {
     const t = a.theme;
     const doc = &a.doc.?;
-    c.typeAt(18, 13, "cutl1ne", t.ink, 17, false);
+    // On macOS the wordmark and project name slide aside for the traffic lights.
+    const shift = a.window_controls.shift(18, 16);
+    c.typeAt(18 + shift, 13, "cutl1ne", t.ink, 17, false);
     const name = if (doc.current) |p| p.name else doc.fileName();
-    c.text(112, 15, name, t.muted);
+    c.text(112 + shift, 15, name, t.muted);
     if (a.statusText()) |text| {
-        const x = 112 + c.measure(name) + 24;
+        const x = 112 + shift + c.measure(name) + 24;
         const right = controlRect(a, .code).x - 16;
         var buffer: [256]u8 = undefined;
         const is_error = doc.problem != null or a.status_error;
