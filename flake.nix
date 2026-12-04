@@ -14,7 +14,7 @@
     let
       each =
         f:
-        nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ] (
+        nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ] (
           system: f nixpkgs.legacyPackages.${system}
         );
       config =
@@ -22,7 +22,9 @@
         let
           inherit (pkgs) lib zig nixfmt;
           flags = "-Dsdl-include=${pkgs.sdl3.dev}/include -Dsdl-lib=${lib.getLib pkgs.sdl3}/lib -Dttf-prefix=${pkgs.sdl3-ttf}";
-          accessibility = [
+          inherit (pkgs.stdenv.hostPlatform) isLinux;
+          # AT-SPI publishes the accessibility tree on Linux; other platforms don't have a bridge yet.
+          accessibility = lib.optionals isLinux [
             pkgs.at-spi2-core
             pkgs.glib
           ];
@@ -109,6 +111,8 @@
             checkPhase = verify;
             installPhase = ''
               test -x $out/bin/cutl1ne
+            ''
+            + lib.optionalString isLinux ''
               test -f $out/share/applications/cutl1ne.desktop
               test -f $out/share/mime/packages/cutl1ne-project.xml
             '';
@@ -130,6 +134,8 @@
             fmt = task "fmt" ''zig fmt build.zig build.zig.zon src && exec nixfmt flake.nix "$@"'';
             fmt-check = task "fmt-check" ''zig fmt --check build.zig build.zig.zon src && exec nixfmt --check flake.nix "$@"'';
             check = task "check" verify;
+          }
+          // lib.optionalAttrs isLinux {
             test-atspi = task "test-atspi" ''
               zig build ${flags}
               export PATH="${

@@ -35,8 +35,15 @@ pub fn command(saved: ?[]const u8) []const u8 {
         const v = std.mem.span(value);
         if (v.len > 0) return v;
     };
-    return "xdg-open";
+    return default_opener;
 }
+
+/// Opens a file with the desktop's default application for it. macOS has no
+/// type registered for .c1 files, so `-t` picks the default text editor.
+const default_opener = switch (@import("builtin").os.tag) {
+    .macos => "open -t",
+    else => "xdg-open",
+};
 
 /// The program name of a command, such as "nvim" for "nvim -O".
 pub fn program(cmd: []const u8) []const u8 {
