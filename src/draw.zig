@@ -18,6 +18,9 @@ const Region = layout.Region;
 
 // --- Geometry ----------------------------------------------------------------
 
+/// Wide enough for "+ Audio track" with the same side padding as the header's buttons.
+const track_button_width = 126;
+
 pub fn controlRect(a: *const App, control: Control) Rect {
     const l = a.view_layout();
     return switch (control) {
@@ -28,8 +31,8 @@ pub fn controlRect(a: *const App, control: Control) Rect {
             const v = l.viewer;
             break :blk .{ .x = v.x + 12, .y = v.y + v.h - 46, .w = 40, .h = 36 };
         },
-        .add_video => .{ .x = l.timeline.x + l.timeline.w - 8 - 96 - 8 - 96, .y = l.timeline.y + 6, .w = 96, .h = 28 },
-        .add_audio => .{ .x = l.timeline.x + l.timeline.w - 8 - 96, .y = l.timeline.y + 6, .w = 96, .h = 28 },
+        .add_video => .{ .x = l.timeline.x + l.timeline.w - 8 - track_button_width - 8 - track_button_width, .y = l.timeline.y + 6, .w = track_button_width, .h = 28 },
+        .add_audio => .{ .x = l.timeline.x + l.timeline.w - 8 - track_button_width, .y = l.timeline.y + 6, .w = track_button_width, .h = 28 },
         .new_project => welcomeButton(a, 0),
         .open_project => welcomeButton(a, 1),
     };
