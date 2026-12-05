@@ -82,7 +82,7 @@ pub const App = struct {
 
     doc: ?Document = null,
     library: media.Library,
-    bin: ui.ListBox = .{ .name = "Media files", .row_height = 56 },
+    bin: ui.ListBox = .{ .name = "Media files", .list = .{ .item_height = 56, .padding = 4 } },
     engine: *Engine,
     /// The newest rendered frame, shown in the viewer.
     texture: ?*s.SDL_Texture = null,
@@ -102,7 +102,7 @@ pub const App = struct {
     /// New project, Open project, or the recent projects list.
     welcome_focus: usize = 0,
     recent: Recent = .{ .allocator = allocator },
-    recent_list: ui.ListBox = .{ .name = "Recent projects", .row_height = 48 },
+    recent_list: ui.ListBox = .{ .name = "Recent projects", .list = .{ .item_height = 48, .padding = 4 } },
     hover_recent: ?usize = null,
     pressed_recent: ?usize = null,
 
@@ -149,7 +149,7 @@ pub const App = struct {
         self.selection = .{};
         self.playhead = 0;
         self.view = .{};
-        self.bin = .{ .name = "Media files", .row_height = 56 };
+        self.bin = .{ .name = "Media files", .list = .{ .item_height = 56, .padding = 4 } };
         self.focus = .media;
         if (self.window) |w| {
             var title: [300]u8 = undefined;

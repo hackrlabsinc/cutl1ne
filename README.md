@@ -110,4 +110,4 @@ Later video tracks cover earlier ones: V2 plays over V1. Tab, Shift+Tab, and F6 
 
 The editor follows the system's light or dark appearance. Set `CUTL1NE_FONT=/path/to/font.ttf` to replace the bundled Inter.
 
-Capture a frame with `nix run .#dev -- --capture out.png 2560 1600 dark 2 [PROJECT.c1] [FRAME]`: width and height are output pixels, followed by the theme, the display scale, a project to open, and the frame to show. Set `CUTL1NE_REDUCED_MOTION=1` to turn off scrolling animations.
+Capture a frame with `nix run .#dev -- --capture out.png 2560 1600 dark 2 [PROJECT.c1] [FRAME]`: width and height are output pixels, followed by the theme, the display scale, a project to open, and the frame to show. Set `CUTL1NE_REDUCED_MOTION=1` to turn off scrolling animations, or `CUTL1NE_TRACE_INPUT=1` to print each frame's timing and how far it trails the newest pointer motion.

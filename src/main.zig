@@ -246,6 +246,12 @@ fn runEditor(args: []const [:0]const u8, capture: bool, smoke: bool) !u8 {
     var dirty = true;
     var previous = s.SDL_GetTicks();
     var checked_file: u64 = 0;
+    // Prints how far each presented frame trails the newest pointer motion in it,
+    // and where the frame's time went.
+    const trace_input = s.SDL_getenv("CUTL1NE_TRACE_INPUT") != null;
+    var newest_motion_ns: u64 = 0;
+    var traced_events: u32 = 0;
+    var handle_ns: u64 = 0;
     while (true) {
         const now = s.SDL_GetTicks();
         var animating = app.bin.advance(draw.binRect(&app), now - previous, app.reduced_motion);
@@ -284,9 +290,20 @@ fn runEditor(args: []const [:0]const u8, capture: bool, smoke: bool) !u8 {
                 app.requestFrame();
             }
             _ = s.SDL_SetRenderScale(surface.renderer, canvas.density, canvas.density);
+            const draw_start = s.SDL_GetTicksNS();
             draw.draw(&app, canvas);
+            const present_start = s.SDL_GetTicksNS();
             _ = s.SDL_RenderPresent(surface.renderer);
+            const sync_start = s.SDL_GetTicksNS();
             acc.sync(&app, s.SDL_GetWindowFlags(surface.window) & s.SDL_WINDOW_INPUT_FOCUS != 0);
+            if (trace_input) {
+                const end = s.SDL_GetTicksNS();
+                std.debug.print("frame handle-us {d} draw-us {d} present-us {d} sync-us {d}\n", .{ handle_ns / 1000, (present_start - draw_start) / 1000, (sync_start - present_start) / 1000, (end - sync_start) / 1000 });
+                if (newest_motion_ns != 0) std.debug.print("input-lag-us {d} events {d}\n", .{ (end - newest_motion_ns) / 1000, traced_events });
+                newest_motion_ns = 0;
+                traced_events = 0;
+                handle_ns = 0;
+            }
             dirty = false;
         }
         var event: s.SDL_Event = undefined;
@@ -295,11 +312,15 @@ fn runEditor(args: []const [:0]const u8, capture: bool, smoke: bool) !u8 {
         if (!s.SDL_WaitEventTimeout(&event, wait)) continue;
         // Presenting waits for the display, so handle everything queued first:
         // one frame then covers all the pointer motion since the last one.
+        const handle_start = s.SDL_GetTicksNS();
         while (true) {
+            if (event.type == s.SDL_EVENT_MOUSE_MOTION) newest_motion_ns = event.motion.timestamp;
+            traced_events += 1;
             dirty = handle(&app, &event) or dirty;
             if (event.type == s.SDL_EVENT_QUIT) return 0;
             if (!s.SDL_PollEvent(&event)) break;
         }
+        handle_ns += s.SDL_GetTicksNS() - handle_start;
         for (accessibility.pending.items) |id| actOn(&app, id);
         if (accessibility.pending.items.len > 0) dirty = true;
         accessibility.pending.clearRetainingCapacity();

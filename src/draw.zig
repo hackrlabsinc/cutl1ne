@@ -50,7 +50,7 @@ const welcome_above_list = 40 + 32 + 28;
 fn welcomeTop(a: *const App) i32 {
     const count = a.recent.paths.items.len;
     if (count == 0) return @divTrunc(a.height, 2) + 20;
-    const list = @as(i32, @intCast(count)) * a.recent_list.row_height + 2 * a.recent_list.padding;
+    const list = a.recent_list.list.contentHeight(welcome_width);
     const total = welcome_above_buttons + welcome_above_list + list;
     return @max(32, @divTrunc(a.height - total, 2)) + welcome_above_buttons;
 }
@@ -62,7 +62,7 @@ pub fn welcomeButton(a: *const App, i: usize) Rect {
 
 pub fn recentRect(a: *const App) Rect {
     const y = welcomeTop(a) + welcome_above_list;
-    const list = @as(i32, @intCast(a.recent.paths.items.len)) * a.recent_list.row_height + 2 * a.recent_list.padding;
+    const list = a.recent_list.list.contentHeight(welcome_width);
     return .{ .x = @divTrunc(a.width - welcome_width, 2), .y = y, .w = welcome_width, .h = @max(0, @min(list, a.height - 24 - y)) };
 }
 
