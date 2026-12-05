@@ -14,6 +14,10 @@ pub const resize_zone = 5;
 /// The height of a lane showing one clip property under an expanded track.
 pub const property_height = 40;
 const property_gap = 2;
+/// The rows above the video tracks and below the audio tracks that hold the
+/// buttons adding a track of each kind.
+pub const add_row = 36;
+pub const add_button_width = 126;
 
 pub const View = struct {
     /// Pixels per frame.
@@ -65,13 +69,22 @@ pub const View = struct {
     pub fn row(self: View, r: Rect, timeline: model.Timeline, track: usize) Rect {
         var buffer: [64]usize = undefined;
         const area = trackArea(r);
-        var y = area.y - self.vscroll;
+        var y = area.y - self.vscroll + add_row;
         for (order(timeline, &buffer)) |i| {
             const t = timeline.tracks.items[i];
             if (i == track) return .{ .x = area.x, .y = y, .w = area.w, .h = t.height };
             y += block(t) + 4;
         }
         return .{ .x = area.x, .y = y, .w = area.w, .h = 0 };
+    }
+
+    /// The button adding a video track, above the top one, or an audio track,
+    /// below the bottom one.
+    pub fn addRect(self: View, r: Rect, timeline: model.Timeline, kind: model.Kind) Rect {
+        const area = trackArea(r);
+        const top = area.y - self.vscroll;
+        const y = if (kind == .video) top + 2 else top + contentHeight(timeline) - add_row + 4;
+        return .{ .x = area.x, .y = y, .w = add_button_width, .h = 28 };
     }
 
     /// A track's whole height: its row, and its property lanes when expanded.
@@ -122,7 +135,7 @@ pub const View = struct {
     }
 
     pub fn contentHeight(timeline: model.Timeline) i32 {
-        var h: i32 = 0;
+        var h: i32 = 2 * add_row;
         for (timeline.tracks.items) |track| h += block(track) + 4;
         return h;
     }
@@ -255,6 +268,12 @@ test "tracks stack video upward and audio below, and hits find clips and edges" 
     const v2 = view.row(r, t, 1);
     const v1 = view.row(r, t, 0);
     try std.testing.expect(v2.y < v1.y and v2.h == 80 and v1.y == v2.y + 84);
+    // The buttons adding tracks sit above the top video track and below the bottom audio track.
+    const a1 = view.row(r, t, 2);
+    const add_video = view.addRect(r, t, .video);
+    const add_audio = view.addRect(r, t, .audio);
+    try std.testing.expect(add_video.y + add_video.h < v2.y);
+    try std.testing.expect(add_audio.y > a1.y + a1.h and add_audio.y + add_audio.h <= View.trackArea(r).y + View.contentHeight(t));
     const clip = view.clipRect(r, t, 0, 0);
     try std.testing.expectEqual(@as(i32, 200), clip.w);
     const mid = v1.y + 20;

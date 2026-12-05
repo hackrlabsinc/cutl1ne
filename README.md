@@ -99,7 +99,7 @@ On macOS, use Command (⌘) in place of Ctrl for the shortcuts below, except Ctr
 | Cut | S cuts the clips under the playhead, on the selected track or on every track |
 | Move and trim | Drag a clip, or drag its edges; clips snap to the playhead and to other clips |
 | Delete | Delete removes the selected clip |
-| Tracks | **Video track** and **Audio track** in the Timeline add tracks; drag the grip under a track's name to resize it; ↑ and ↓ select tracks. Right-click a track's name, or press Shift+F10, for **Delete track**; Delete also removes a selected track and its clips |
+| Tracks | **Video track**, above the top video track, and **Audio track**, below the bottom audio track, add tracks; drag the grip under a track's name to resize it; ↑ and ↓ select tracks. Right-click a track's name, or press Shift+F10, for **Delete track**; Delete also removes a selected track and its clips |
 | Speed | Shift+[ and Shift+] slow down or speed up the selected track, or choose a speed in the Inspector. Audio keeps its pitch |
 | Clip properties | The arrow beside a track's name shows a lane for each property of its clips: volume, or opacity and brightness. Click a lane to add a point, drag points to change them, and double-click or right-click a point to remove it. The Inspector's sliders set the selected clip's properties at the playhead; with the Inspector focused, ↑ and ↓ choose a property and ← and → change it |
 | Zoom | Ctrl+scroll, or + and − |

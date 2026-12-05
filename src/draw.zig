@@ -19,9 +19,6 @@ const Region = layout.Region;
 
 // --- Geometry ----------------------------------------------------------------
 
-/// Wide enough for the plus icon and "Audio track" with the same side padding as the header's buttons.
-const track_button_width = 126;
-
 pub fn controlRect(a: *const App, control: Control) Rect {
     const l = a.view_layout();
     return switch (control) {
@@ -29,11 +26,22 @@ pub fn controlRect(a: *const App, control: Control) Rect {
         .cancel_export => .{ .x = l.header.w - 8 - 80, .y = 9, .w = 80, .h = 30 },
         .code => .{ .x = l.header.w - 8 - 96 - 8 - 132, .y = 9, .w = 132, .h = 30 },
         .play, .play_backward, .jump_back, .jump_forward, .speed => transportRect(l.viewer, control),
-        .add_video => .{ .x = l.timeline.x + l.timeline.w - 8 - track_button_width - 8 - track_button_width, .y = l.timeline.y + 6, .w = track_button_width, .h = 28 },
-        .add_audio => .{ .x = l.timeline.x + l.timeline.w - 8 - track_button_width, .y = l.timeline.y + 6, .w = track_button_width, .h = 28 },
+        .add_video, .add_audio => addTrackRect(a, if (control == .add_video) .video else .audio),
         .new_project => welcomeButton(a, 0),
         .open_project => welcomeButton(a, 1),
     };
+}
+
+/// The part of a button adding a track that can be clicked: it scrolls with
+/// the tracks, and only what's inside the track area shows.
+fn addTrackRect(a: *const App, kind: model.Kind) Rect {
+    const timeline = a.timeline() orelse return .{ .x = 0, .y = 0, .w = 0, .h = 0 };
+    const r = a.view_layout().timeline;
+    const shown = a.view.addRect(r, timeline.*, kind);
+    const area = tv.View.trackArea(r);
+    const top = @max(shown.y, area.y);
+    const bottom = @min(shown.y + shown.h, area.y + area.h);
+    return .{ .x = shown.x, .y = top, .w = shown.w, .h = @max(0, bottom - top) };
 }
 
 const welcome_button_width = 200;
@@ -493,11 +501,6 @@ fn drawTimeline(a: *const App, c: Canvas) void {
     const p = a.currentProject() orelse return;
     const timeline = a.timeline() orelse return;
     const view = a.view;
-    // Screen readers hear "Add video track" and "Add audio track"; see accessibility.zig.
-    const plus = ui.Icon.lucide.plus;
-    (ui.Button{ .label = "Video track", .icon = plus, .secondary = true, .down = a.press == .add_video }).draw(c, controlRect(a, .add_video), t, false);
-    (ui.Button{ .label = "Audio track", .icon = plus, .secondary = true, .down = a.press == .add_audio }).draw(c, controlRect(a, .add_audio), t, false);
-
     // Ruler.
     const ruler = tv.View.ruler(r);
     const step = view.rulerStep(p.rate);
@@ -576,6 +579,10 @@ fn drawTimeline(a: *const App, c: Canvas) void {
         }
     }
     for (tv.View.order(timeline.*, &order_buffer)) |ti| drawProperties(a, tracks_clip, r, timeline, ti, area);
+    // Screen readers hear "Add video track" and "Add audio track"; see accessibility.zig.
+    const plus = ui.Icon.lucide.plus;
+    (ui.Button{ .label = "Video track", .icon = plus, .secondary = true, .down = a.press == .add_video }).draw(tracks_clip, view.addRect(r, timeline.*, .video), t, false);
+    (ui.Button{ .label = "Audio track", .icon = plus, .secondary = true, .down = a.press == .add_audio }).draw(tracks_clip, view.addRect(r, timeline.*, .audio), t, false);
 
     // Playhead.
     const x = view.xAt(r, a.playhead);
