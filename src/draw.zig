@@ -629,49 +629,35 @@ fn drawProperties(a: *const App, c: Canvas, r: Rect, timeline: *const model.Time
     }
 }
 
-/// A clip's curve in a property lane: a tinted area under a line, drawn as
-/// narrow columns in two batches, with a dot at each point. A curve without
-/// points shows its default value, dimmer.
+/// A clip's curve in a property lane: a tinted area under an anti-aliased
+/// line, with a dot at each point. The curve is straight between points, so
+/// the line runs from the clip's visible start through each point to its
+/// visible end. A curve without points shows its default value, dimmer.
 fn drawCurve(a: *const App, c: Canvas, r: Rect, lane: Rect, visible: Rect, track: model.Track, clip: model.Clip, property: model.Property, ti: usize, ci: usize) void {
     const t = a.theme;
     const cr = a.view.clipRect(r, a.timeline().?.*, ti, ci);
-    const x0 = @max(cr.x, visible.x);
-    const x1 = @min(cr.x + cr.w, visible.x + visible.w);
+    const x0: f32 = @floatFromInt(@max(cr.x, visible.x));
+    const x1: f32 = @floatFromInt(@min(cr.x + cr.w, visible.x + visible.w));
     if (x1 <= x0) return;
     const curve = clip.curves.getPtrConst(property);
     const color = kindColor(track.kind);
-    const line_color = ui.blend(color, 0xffffff, if (curve.len == 0) 0.2 else 0.55);
-    const step = 2;
-    const bottom = lane.y + lane.h - 3;
-    var fill: [1024]s.SDL_FRect = undefined;
-    var line: [1024]s.SDL_FRect = undefined;
+    const default = property.default();
+    var line: [model.Curve.capacity + 2][2]f32 = undefined;
     var n: usize = 0;
-    var previous: ?i32 = null;
-    var area = c;
-    area.opacity *= 0.3;
-    var x = x0;
-    while (x < x1) : (x += step) {
-        // A full batch is drawn, and the curve carries on in the next.
-        if (n == fill.len) {
-            area.color(color);
-            _ = s.SDL_RenderFillRects(c.renderer, &fill, @intCast(n));
-            c.color(line_color);
-            _ = s.SDL_RenderFillRects(c.renderer, &line, @intCast(n));
-            n = 0;
-        }
-        const frame = @as(f64, @floatFromInt(clip.from)) + @as(f64, @floatFromInt(x - a.view.xAt(r, clip.at))) / a.view.zoom * track.speed;
-        const y = tv.View.curveY(lane, property, curve.at(frame, property.default()));
-        fill[n] = c.rect(.{ .x = x, .y = y, .w = step, .h = @max(0, bottom - y) });
-        // Each column of the line reaches the last one's height, so steep slopes stay joined.
-        const from = previous orelse y;
-        line[n] = c.rect(.{ .x = x, .y = @min(from, y) - 1, .w = step, .h = @as(i32, @intCast(@abs(from - y))) + 2 });
-        previous = y;
+    line[n] = .{ x0, tv.View.curveHeight(lane, property, curve.at(a.view.sourceFrameAt(r, track, clip, x0), default)) };
+    n += 1;
+    for (curve.slice()) |point| {
+        const x = a.view.sourceX(r, track, clip, @floatFromInt(point.frame));
+        if (x <= x0 or x >= x1) continue;
+        line[n] = .{ x, tv.View.curveHeight(lane, property, point.value) };
         n += 1;
     }
-    area.color(color);
-    _ = s.SDL_RenderFillRects(c.renderer, &fill, @intCast(n));
-    c.color(line_color);
-    _ = s.SDL_RenderFillRects(c.renderer, &line, @intCast(n));
+    line[n] = .{ x1, tv.View.curveHeight(lane, property, curve.at(a.view.sourceFrameAt(r, track, clip, x1), default)) };
+    n += 1;
+    var area = c;
+    area.opacity *= 0.3;
+    area.fillUnder(line[0..n], @floatFromInt(lane.y + lane.h - 3), color);
+    c.polyline(line[0..n], 1.5, ui.blend(color, 0xffffff, if (curve.len == 0) 0.2 else 0.55));
     const dragged: ?usize = if (a.drag == .point and a.drag.point.track == ti and a.drag.point.clip == ci and a.drag.point.property == property) a.drag.point.index else null;
     for (curve.slice(), 0..) |point, i| {
         const px = a.view.pointX(r, track, clip, @floatFromInt(point.frame));

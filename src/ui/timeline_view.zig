@@ -107,10 +107,15 @@ pub const View = struct {
 
     /// Where `value` of `property` sits in a lane: the bottom is the lowest value.
     pub fn curveY(lane: Rect, property: model.Property, value: f32) i32 {
+        return @intFromFloat(@round(curveHeight(lane, property, value)));
+    }
+
+    /// `curveY` between pixels, for drawing smooth lines.
+    pub fn curveHeight(lane: Rect, property: model.Property, value: f32) f32 {
         const range = property.range();
         const t = (value - range[0]) / (range[1] - range[0]);
         const inner: f32 = @floatFromInt(lane.h - 8);
-        return lane.y + 4 + @as(i32, @intFromFloat(@round((1 - t) * inner)));
+        return @as(f32, @floatFromInt(lane.y + 4)) + (1 - t) * inner;
     }
 
     /// The value of `property` at height `y` in a lane, within its range.
@@ -125,6 +130,18 @@ pub const View = struct {
     pub fn pointX(self: View, r: Rect, track: model.Track, clip: model.Clip, frame: f64) i32 {
         const at = @as(f64, @floatFromInt(clip.at)) + (frame - @as(f64, @floatFromInt(clip.from))) / track.speed;
         return lanes(r).x + @as(i32, @intFromFloat(@round((at - self.scroll) * self.zoom)));
+    }
+
+    /// `pointX` between pixels, for drawing smooth lines.
+    pub fn sourceX(self: View, r: Rect, track: model.Track, clip: model.Clip, frame: f64) f32 {
+        const at = @as(f64, @floatFromInt(clip.at)) + (frame - @as(f64, @floatFromInt(clip.from))) / track.speed;
+        return @floatCast(@as(f64, @floatFromInt(lanes(r).x)) + (at - self.scroll) * self.zoom);
+    }
+
+    /// The clip source frame at `x`, between frames, for drawing smooth lines.
+    pub fn sourceFrameAt(self: View, r: Rect, track: model.Track, clip: model.Clip, x: f32) f64 {
+        const at = @as(f64, x - @as(f32, @floatFromInt(lanes(r).x))) / self.zoom + self.scroll;
+        return @as(f64, @floatFromInt(clip.from)) + (at - @as(f64, @floatFromInt(clip.at))) * track.speed;
     }
 
     /// The clip source frame under `x` on a track, for placing curve points.
