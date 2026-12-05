@@ -1,9 +1,12 @@
-//! Pointer cursors for the timeline's edges: a bracket with arrows for trimming
-//! a clip's start or end, and the system's vertical resize cursor for tracks.
+//! Pointer cursors: a bracket with arrows for trimming a clip's start or end, and
+//! the system's resize and move cursors for tracks and panels.
+const std = @import("std");
 const ui = @import("chezui");
 const backend = @import("chezui-sdl");
 const s = backend.c;
-const Edge = @import("../app.zig").Edge;
+
+/// What the pointer is over or dragging.
+pub const Shape = enum { default, trim_start, trim_end, rows, columns, move };
 
 /// "]" with arrows both ways: trims a clip's end. Flipped, it trims a start.
 const trim_end = ui.CursorShape{
@@ -23,32 +26,26 @@ const trim_end = ui.CursorShape{
 };
 
 pub const Cursors = struct {
-    trim_start: ?*s.SDL_Cursor,
-    trim_end: ?*s.SDL_Cursor,
-    resize: ?*s.SDL_Cursor,
+    /// One cursor per shape; null shows the default.
+    cursors: [std.enums.values(Shape).len]?*s.SDL_Cursor,
     shown: ?*s.SDL_Cursor = null,
 
     pub fn init() Cursors {
-        return .{
-            .trim_start = backend.cursor(trim_end.flipped()) catch null,
-            .trim_end = backend.cursor(trim_end) catch null,
-            .resize = s.SDL_CreateSystemCursor(s.SDL_SYSTEM_CURSOR_NS_RESIZE),
-        };
+        var result = Cursors{ .cursors = @splat(null) };
+        result.cursors[@backingInt(Shape.trim_start)] = backend.cursor(trim_end.flipped()) catch null;
+        result.cursors[@backingInt(Shape.trim_end)] = backend.cursor(trim_end) catch null;
+        result.cursors[@backingInt(Shape.rows)] = s.SDL_CreateSystemCursor(s.SDL_SYSTEM_CURSOR_NS_RESIZE);
+        result.cursors[@backingInt(Shape.columns)] = s.SDL_CreateSystemCursor(s.SDL_SYSTEM_CURSOR_EW_RESIZE);
+        result.cursors[@backingInt(Shape.move)] = s.SDL_CreateSystemCursor(s.SDL_SYSTEM_CURSOR_MOVE);
+        return result;
     }
 
     pub fn deinit(self: Cursors) void {
-        for ([_]?*s.SDL_Cursor{ self.trim_start, self.trim_end, self.resize }) |cursor| {
-            if (cursor) |c| s.SDL_DestroyCursor(c);
-        }
+        for (self.cursors) |cursor| if (cursor) |c| s.SDL_DestroyCursor(c);
     }
 
-    /// Shows the cursor for `edge`, or the default one.
-    pub fn show(self: *Cursors, edge: ?Edge) void {
-        const wanted = if (edge) |e| switch (e) {
-            .trim => |t| if (t.start) self.trim_start else self.trim_end,
-            .resize => self.resize,
-        } else null;
-        const cursor = wanted orelse s.SDL_GetDefaultCursor();
+    pub fn show(self: *Cursors, shape: Shape) void {
+        const cursor = self.cursors[@backingInt(shape)] orelse s.SDL_GetDefaultCursor();
         if (cursor == self.shown) return;
         if (s.SDL_SetCursor(cursor)) self.shown = cursor;
     }

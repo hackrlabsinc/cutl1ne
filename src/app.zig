@@ -14,6 +14,8 @@ const compose = @import("render/compose.zig");
 const Engine = @import("engine/playback.zig").Engine;
 const View = @import("ui/timeline_view.zig").View;
 const code_editor = @import("code_editor.zig");
+const user_files = @import("user_files.zig");
+const cursors = @import("ui/cursors.zig");
 const Recent = @import("project/recent.zig").Recent;
 const shortcut = @import("shortcut.zig");
 const Rect = ui.Rect;
@@ -38,6 +40,10 @@ pub const Drag = union(enum) {
     move: struct { track: usize, clip: usize, grab: i64, original: model.Clip, current_track: usize },
     trim: struct { track: usize, clip: usize, start: bool, original: model.Clip },
     resize: struct { track: usize, y: i32, height: i32 },
+    /// A panel picked up by its title, which moves once the pointer travels.
+    panel: struct { panel: ui.Dock.Panel, x: i32, y: i32, moving: bool },
+    /// The gap between two panels, resizing them.
+    divider: ui.Dock.Divider,
 };
 
 pub const Edge = union(enum) {
@@ -99,6 +105,14 @@ pub const App = struct {
     hover_clip: ?usize = null,
     /// The timeline edge under the pointer: a clip's trim handle or a track's resize grip.
     hover_edge: ?Edge = null,
+    /// How the panels are arranged; see layout.zig.
+    dock: ui.Dock = layout.dock(null),
+    /// Where the arrangement is saved, or null to keep it for this run only.
+    dock_file: ?[:0]u8 = null,
+    /// The gap between panels under the pointer.
+    hover_divider: ?ui.Dock.Divider = null,
+    /// Where a moved panel would land if dropped now.
+    dock_drop: ?ui.Dock.Drop = null,
     /// New project, Open project, or the recent projects list.
     welcome_focus: usize = 0,
     recent: Recent = .{ .allocator = allocator },
@@ -131,6 +145,7 @@ pub const App = struct {
         if (self.draft) |*d| d.deinit(allocator);
         if (self.doc) |*d| d.deinit();
         self.recent.deinit();
+        if (self.dock_file) |file| allocator.free(file);
         if (self.texture) |t| s.SDL_DestroyTexture(t);
         self.library.deinit();
     }
@@ -695,7 +710,70 @@ pub const App = struct {
     }
 
     pub fn view_layout(self: *const App) layout.Layout {
-        return layout.Layout.of(self.width, self.height);
+        return layout.Layout.of(self.width, self.height, &self.dock);
+    }
+
+    // --- Panels --------------------------------------------------------------
+
+    /// Restores the saved arrangement. With `remember`, changes are saved too.
+    pub fn loadDock(self: *App, remember: bool) void {
+        const file = user_files.path(allocator, "layout") orelse return;
+        const saved = user_files.read(allocator, file);
+        defer if (saved) |text| allocator.free(text);
+        self.dock = layout.dock(saved);
+        if (remember) self.dock_file = file else allocator.free(file);
+    }
+
+    /// After panels move or resize: the timeline view stays in bounds, the viewer
+    /// renders at its new size, and the arrangement is saved.
+    pub fn panelsChanged(self: *App) void {
+        self.clampTimelineView();
+        self.requestFrame();
+        self.saveDock();
+    }
+
+    pub fn saveDock(self: *const App) void {
+        const file = self.dock_file orelse return;
+        var buffer: [256]u8 = undefined;
+        user_files.write(file, self.dock.format(&buffer) catch return);
+    }
+
+    pub fn dockArea(self: *const App) ui.Rect {
+        return layout.dockArea(self.width, self.height);
+    }
+
+    /// The panel whose title, which picks the panel up, is at (x, y).
+    pub fn titleAt(self: *const App, x: i32, y: i32) ?Region {
+        const l = self.view_layout();
+        for (std.enums.values(Region)) |region| if (layout.titleRect(l.rect(region)).contains(x, y)) return region;
+        return null;
+    }
+
+    /// The panel being moved, whose grip stays shown.
+    pub fn heldPanel(self: *const App) ?ui.Dock.Panel {
+        return if (self.drag == .panel) self.drag.panel.panel else null;
+    }
+
+    /// Docks the focused panel along an edge of the window, as dragging it there would.
+    pub fn dockFocused(self: *App, side: ui.Dock.Side) void {
+        self.dock.move(self.dockArea(), layout.panel(self.focus), .{ .target = null, .side = side });
+        self.panelsChanged();
+    }
+
+    /// The pointer's shape for what it's dragging, or else what it's over.
+    pub fn pointerShape(self: *const App) cursors.Shape {
+        const divider: ?ui.Dock.Divider = switch (self.drag) {
+            .divider => |d| d,
+            .none => self.hover_divider,
+            else => null,
+        };
+        if (divider) |d| return if (self.dock.axis(d) == .row) .columns else .rows;
+        if (self.drag == .panel or (self.drag == .none and self.dock.hovered != null)) return .move;
+        const edge = self.activeEdge() orelse return .default;
+        return switch (edge) {
+            .trim => |trim| if (trim.start) .trim_start else .trim_end,
+            .resize => .rows,
+        };
     }
 };
 

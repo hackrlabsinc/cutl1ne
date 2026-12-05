@@ -1,6 +1,7 @@
 //! Window layout and keyboard regions for the editor. Pure geometry, no SDL.
 const std = @import("std");
-const Rect = @import("chezui").Rect;
+const ui = @import("chezui");
+const Rect = ui.Rect;
 
 /// The editor's panels, in keyboard order.
 pub const Region = enum {
@@ -33,6 +34,43 @@ pub const min_height = 600;
 /// Header, ruler and four 40 px track rows, plus bottom padding.
 pub const timeline_min_height = 40 + 28 + 4 * 40 + 8;
 
+/// The starting arrangement: Media, Viewer, and Inspector side by side above the
+/// Timeline, sized as the editor's fixed layout was at its default 1280 × 800.
+/// Panels are numbered as `Region` orders them.
+pub const default_dock = "c0.630(r0.224(0,r0.709(1,2)),3)";
+
+/// A dock in the default arrangement, or in `saved` when it holds a valid one,
+/// with each panel's minimum size.
+pub fn dock(saved: ?[]const u8) ui.Dock {
+    const panels = std.enums.values(Region).len;
+    var result = (if (saved) |text| ui.Dock.parse(std.mem.trim(u8, text, " \r\n"), panels) catch null else null) orelse
+        (ui.Dock.parse(default_dock, panels) catch unreachable);
+    result.gap = gap;
+    result.min[@backingInt(Region.media)] = .{ 200, 160 };
+    result.min[@backingInt(Region.viewer)] = .{ 320, 200 };
+    result.min[@backingInt(Region.inspector)] = .{ 220, 160 };
+    result.min[@backingInt(Region.timeline)] = .{ 400, timeline_min_height };
+    return result;
+}
+
+pub fn panel(region: Region) ui.Dock.Panel {
+    return @backingInt(region);
+}
+
+/// Where the panels go: the window below the header, inside its margin.
+pub fn dockArea(width: i32, height: i32) Rect {
+    const w = @max(width, min_width);
+    const h = @max(height, min_height);
+    return .{ .x = gap, .y = header_height, .w = w - 2 * gap, .h = h - header_height - gap };
+}
+
+/// The part of a panel that picks it up to move it: its title, and the grip that
+/// slides in beside it.
+pub fn titleRect(r: Rect) Rect {
+    // Narrow enough to stay clear of buttons at the right of a panel's header.
+    return .{ .x = r.x, .y = r.y, .w = @min(@max(0, r.w - 100), 100), .h = 36 };
+}
+
 pub const Layout = struct {
     header: Rect,
     media: Rect,
@@ -40,22 +78,15 @@ pub const Layout = struct {
     inspector: Rect,
     timeline: Rect,
 
-    pub fn of(width: i32, height: i32) Layout {
-        const w = @max(width, min_width);
-        const h = @max(height, min_height);
-        // The timeline takes about a third of the window, and always fits four tracks.
-        const timeline_h = std.math.clamp(@divTrunc(h * 34, 100), timeline_min_height, 340);
-        const top = header_height;
-        const middle_h = h - top - timeline_h - 2 * gap;
-        const side_w = std.math.clamp(@divTrunc(w * 22, 100), 240, 300);
-        const media = Rect{ .x = gap, .y = top, .w = side_w, .h = middle_h };
-        const inspector = Rect{ .x = w - gap - side_w, .y = top, .w = side_w, .h = middle_h };
+    /// Panels where `panels` draws them, including partway through a move.
+    pub fn of(width: i32, height: i32, panels: *const ui.Dock) Layout {
+        const frames = panels.frames(dockArea(width, height));
         return .{
-            .header = .{ .x = 0, .y = 0, .w = w, .h = header_height },
-            .media = media,
-            .inspector = inspector,
-            .viewer = .{ .x = media.x + media.w + gap, .y = top, .w = inspector.x - gap - (media.x + media.w + gap), .h = middle_h },
-            .timeline = .{ .x = gap, .y = top + middle_h + gap, .w = w - 2 * gap, .h = timeline_h },
+            .header = .{ .x = 0, .y = 0, .w = @max(width, min_width), .h = header_height },
+            .media = frames[panel(.media)],
+            .viewer = frames[panel(.viewer)],
+            .inspector = frames[panel(.inspector)],
+            .timeline = frames[panel(.timeline)],
         };
     }
 
@@ -105,8 +136,9 @@ fn disjoint(a: Rect, b: Rect) bool {
 }
 
 test "panels tile the window without overlapping at the minimum and a large size" {
+    const panels = dock(null);
     for ([_][2]i32{ .{ min_width, min_height }, .{ 2560, 1440 }, .{ 400, 300 } }) |size| {
-        const l = Layout.of(size[0], size[1]);
+        const l = Layout.of(size[0], size[1], &panels);
         const regions = std.enums.values(Region);
         for (regions, 0..) |a, i| {
             const r = l.rect(a);
@@ -123,9 +155,29 @@ test "Tab order wraps both ways and points resolve to panels" {
     try std.testing.expectEqual(Region.viewer, Region.media.next(false));
     try std.testing.expectEqual(Region.media, Region.timeline.next(false));
     try std.testing.expectEqual(Region.timeline, Region.media.next(true));
-    const l = Layout.of(1280, 800);
+    const panels = dock(null);
+    const l = Layout.of(1280, 800, &panels);
     try std.testing.expectEqual(Region.inspector, l.regionAt(l.inspector.x + 1, l.inspector.y + 1).?);
     try std.testing.expect(l.regionAt(l.media.x + l.media.w + 1, l.media.y) == null);
+}
+
+test "the default arrangement matches the earlier fixed layout at 1280 × 800" {
+    const panels = dock(null);
+    const l = Layout.of(1280, 800, &panels);
+    try std.testing.expectEqual(Rect{ .x = 8, .y = 48, .w = 281, .h = 464 }, l.media);
+    try std.testing.expectEqual(Rect{ .x = 297, .y = 48, .w = 686, .h = 464 }, l.viewer);
+    try std.testing.expectEqual(Rect{ .x = 991, .y = 48, .w = 281, .h = 464 }, l.inspector);
+    try std.testing.expectEqual(Rect{ .x = 8, .y = 520, .w = 1264, .h = 272 }, l.timeline);
+}
+
+test "a saved arrangement is used only when it holds every panel" {
+    var buffer: [64]u8 = undefined;
+    const saved = dock("r0.300(3,c0.500(r0.500(0,2),1))\n");
+    try std.testing.expectEqualStrings("r0.300(3,c0.500(r0.500(0,2),1))", try saved.format(&buffer));
+    try std.testing.expectEqual(@as(i32, timeline_min_height), saved.min[panel(.timeline)][1]);
+    for ([_][]const u8{ "r0.5(0,1)", "garbage" }) |bad| {
+        try std.testing.expectEqualStrings(default_dock, try dock(bad).format(&buffer));
+    }
 }
 
 test "frames fit 16:9 and timecode counts frames" {

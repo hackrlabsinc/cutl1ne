@@ -2,6 +2,7 @@
 //! in SDL's per-user folder for cutl1ne, such as `~/.local/share/cutl1ne/recent`.
 const std = @import("std");
 const s = @import("chezui-sdl").c;
+const user_files = @import("../user_files.zig");
 
 pub const limit = 16;
 
@@ -15,13 +16,10 @@ pub const Recent = struct {
     /// `remember` false the list is shown but projects opened aren't added to it.
     pub fn load(allocator: std.mem.Allocator, remember: bool) Recent {
         var self = Recent{ .allocator = allocator };
-        const dir = s.SDL_GetPrefPath("", "cutl1ne") orelse return self;
-        defer s.SDL_free(dir);
-        const file = std.fmt.allocPrintSentinel(allocator, "{s}recent", .{std.mem.span(dir)}, 0) catch return self;
-        var size: usize = 0;
-        if (s.SDL_LoadFile(file.ptr, &size)) |data| {
-            defer s.SDL_free(data);
-            self.parse(@as([*]const u8, @ptrCast(data))[0..size], exists);
+        const file = user_files.path(allocator, "recent") orelse return self;
+        if (user_files.read(allocator, file)) |text| {
+            defer allocator.free(text);
+            self.parse(text, exists);
         }
         if (remember) self.file = file else allocator.free(file);
         return self;
@@ -76,8 +74,7 @@ pub const Recent = struct {
         var text: std.Io.Writer.Allocating = .init(self.allocator);
         defer text.deinit();
         for (self.paths.items) |path| text.writer.print("{s}\n", .{path}) catch return;
-        const data = text.written();
-        _ = s.SDL_SaveFile(file.ptr, data.ptr, data.len);
+        user_files.write(file, text.written());
     }
 };
 

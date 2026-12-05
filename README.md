@@ -106,6 +106,8 @@ On macOS, use Command (⌘) in place of Ctrl for the shortcuts below, except Ctr
 
 Later video tracks cover earlier ones: V2 plays over V1. Tab, Shift+Tab, and F6 move between panels.
 
+Arrange the panels as you like. Drag a panel by its title to move it: drop it on a side of another panel to split that panel, on its middle to swap the two, or near an edge of the window to run it along that edge. Drag the gaps between panels to resize them. Alt+Shift and an arrow key moves the focused panel to that edge of the window. The arrangement is kept for next time.
+
 **Edit as code** opens the project with the command saved by Ctrl+, (in `~/.config/cutl1ne/editor`), otherwise `$VISUAL`, `$EDITOR`, or the desktop's default application. Terminal editors such as `nvim` open in `$TERMINAL`, or the first installed of foot, Ghostty, kitty, Alacritty, WezTerm, GNOME Terminal, Konsole, and xterm.
 
 The editor follows the system's light or dark appearance. Set `CUTL1NE_FONT=/path/to/font.ttf` to replace the bundled Inter.

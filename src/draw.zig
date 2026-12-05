@@ -97,12 +97,20 @@ pub fn draw(a: *const App, c: Canvas) void {
     if (a.doc == null) return drawWelcome(a, c);
     drawHeader(a, c);
     const l = a.view_layout();
+    const moving: ?ui.Dock.Panel = if (a.drag == .panel and a.drag.panel.moving) a.drag.panel.panel else null;
     for (std.enums.values(Region)) |region| {
         const r = l.rect(region);
-        if (a.keyboard_focus and a.focus == region) c.rounded(.{ .x = r.x - 2, .y = r.y - 2, .w = r.w + 4, .h = r.h + 4 }, 12, t.ring);
-        c.rounded(r, 10, t.panel);
-        c.text(r.x + 14, r.y + 11, region.title(), if (a.focus == region) t.ink else t.muted);
-        const clipped = c.clipTo(r);
+        const p = layout.panel(region);
+        // The panel being moved fades back, so the drop area reads above it.
+        var panel = c;
+        if (moving == p) panel.opacity *= 0.45;
+        if (a.keyboard_focus and a.focus == region) panel.rounded(.{ .x = r.x - 2, .y = r.y - 2, .w = r.w + 4, .h = r.h + 4 }, ui.Dock.radius + 2, t.ring);
+        panel.rounded(r, ui.Dock.radius, t.panel);
+        // The grip slides in before the title, which moves aside for it.
+        a.dock.drawGrip(panel, p, r.x + 12, r.y + 10, t);
+        const hovered = a.dock.hovered == p or moving == p;
+        panel.text(r.x + 14 + a.dock.titleShift(p), r.y + 11, region.title(), if (a.focus == region or hovered) t.ink else t.muted);
+        const clipped = panel.clipTo(r);
         defer clipped.unclip(c);
         switch (region) {
             .media => drawMedia(a, clipped),
@@ -111,6 +119,10 @@ pub fn draw(a: *const App, c: Canvas) void {
             .timeline => drawTimeline(a, clipped),
         }
     }
+    const area = a.dockArea();
+    const divider: ?ui.Dock.Divider = if (a.drag == .divider) a.drag.divider else if (a.drag == .none) a.hover_divider else null;
+    if (divider) |d| ui.Dock.drawDivider(c, a.dock.dividerRect(a.dock.rects(area), d), a.dock.axis(d), t);
+    if (moving != null) if (a.dock_drop) |drop| ui.Dock.drawDrop(c, a.dock.previewRect(area, drop), t);
     if (a.drag == .media) drawMediaGhost(a, c);
     if (a.settings_open) drawSettings(a, c);
 }

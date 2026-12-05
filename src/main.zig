@@ -233,8 +233,10 @@ fn runEditor(args: []const [:0]const u8, capture: bool, smoke: bool) !u8 {
     if (capture and args.len >= 6) app.theme = if (std.mem.eql(u8, args[5], "light")) ui.Theme.light else ui.Theme.dark;
     const reduced = s.SDL_getenv("CUTL1NE_REDUCED_MOTION");
     app.reduced_motion = reduced != null and std.mem.eql(u8, std.mem.span(reduced), "1");
-    // Captures and smoke tests show the list but don't add to it.
+    // Captures and smoke tests show the list but don't add to it, and use the
+    // default panel arrangement so they look the same everywhere.
     app.loadRecent(!(capture or smoke));
+    if (!(capture or smoke)) app.loadDock(true);
     if (project_arg) |path| app.openProject(path);
 
     if (smoke or capture) return renderOnce(&app, surface, &canvas, density, capture_frame, if (capture) args[2] else null);
@@ -256,6 +258,7 @@ fn runEditor(args: []const [:0]const u8, capture: bool, smoke: bool) !u8 {
         const now = s.SDL_GetTicks();
         var animating = app.bin.advance(draw.binRect(&app), now - previous, app.reduced_motion);
         if (app.recent_list.advance(draw.recentRect(&app), now - previous, app.reduced_motion)) animating = true;
+        if (app.dock.advance(app.heldPanel(), now - previous, app.reduced_motion)) animating = true;
         const reveal = app.window_controls.reveal.value;
         if (app.window_controls.advance(now - previous, app.reduced_motion)) animating = true;
         if (reveal != app.window_controls.reveal.value) dirty = true;
@@ -329,7 +332,7 @@ fn runEditor(args: []const [:0]const u8, capture: bool, smoke: bool) !u8 {
             accessibility.pending_value = null;
             dirty = true;
         }
-        cursors.show(app.activeEdge());
+        cursors.show(app.pointerShape());
     }
 }
 
@@ -449,6 +452,19 @@ fn key(app: *App, code: s.SDL_Keycode, mods: u16) bool {
     const shift = mods & s.SDL_KMOD_SHIFT != 0;
     const ctrl = mods & s.SDL_KMOD_CTRL != 0;
     const command = mods & shortcut.modifier != 0;
+    // Alt+Shift and an arrow docks the focused panel along that edge of the window.
+    if (mods & s.SDL_KMOD_ALT != 0 and shift and app.doc != null and !app.settings_open) {
+        const side: ui.Dock.Side = switch (code) {
+            s.SDLK_LEFT => .left,
+            s.SDLK_RIGHT => .right,
+            s.SDLK_UP => .top,
+            s.SDLK_DOWN => .bottom,
+            else => return false,
+        };
+        app.dockFocused(side);
+        app.keyboard_focus = true;
+        return true;
+    }
     if (app.settings_open) {
         switch (code) {
             s.SDLK_ESCAPE => app.settings_open = false,
@@ -603,6 +619,15 @@ fn press(app: *App, x: i32, y: i32, clicks: u8) void {
         app.showDialog(.import);
         return;
     }
+    // The gaps between panels resize them; titles pick panels up to move them.
+    if (app.dock.dividerAt(app.dockArea(), x, y)) |divider| {
+        app.drag = .{ .divider = divider };
+        return;
+    }
+    if (app.titleAt(x, y)) |region| {
+        app.drag = .{ .panel = .{ .panel = layout.panel(region), .x = x, .y = y, .moving = false } };
+        return;
+    }
     if (app.focus == .inspector) for (app_mod.speeds, 0..) |speed, i| {
         if (app.selection.track != null and app.selection.clip == null and draw.speedRect(app, i).contains(x, y)) {
             app.setSpeed(app.selection.track.?, speed);
@@ -672,12 +697,25 @@ fn motion(app: *App, x: i32, y: i32) bool {
             }
             const over = app.bin.hit(draw.binRect(app), x, y);
             const edge = edgeAt(app, x, y);
-            const changed = !std.meta.eql(over, app.hover_clip) or !std.meta.eql(edge, app.hover_edge);
+            const divider = app.dock.dividerAt(app.dockArea(), x, y);
+            const title = if (divider == null) app.titleAt(x, y) else null;
+            const titled = app.dock.hoverTitle(if (title) |region| layout.panel(region) else null);
+            const changed = titled or !std.meta.eql(over, app.hover_clip) or !std.meta.eql(edge, app.hover_edge) or !std.meta.eql(divider, app.hover_divider);
             app.hover_clip = over;
             app.hover_edge = edge;
+            app.hover_divider = divider;
             return changed;
         },
         .scrub => app.seek(app.view.frameAt(r, x)),
+        .panel => |*held| {
+            if (!held.moving and @abs(x - held.x) + @abs(y - held.y) > 4) held.moving = true;
+            if (!held.moving) return false;
+            const drop = app.dock.dropAt(app.dockArea(), held.panel, x, y);
+            const changed = !std.meta.eql(drop, app.dock_drop);
+            app.dock_drop = drop;
+            return changed;
+        },
+        .divider => |divider| app.dock.resize(app.dockArea(), divider, x, y),
         .media_pending => |m| if (@abs(x - m.x) + @abs(y - m.y) > 4) {
             app.drag = .{ .media = .{ .media = m.media } };
         },
@@ -782,6 +820,12 @@ fn release(app: *App, x: i32, y: i32) void {
             app.endDraft(!unchanged);
         },
         .trim, .resize => app.endDraft(true),
+        .panel => |held| {
+            if (held.moving) if (app.dock_drop) |drop| app.dock.move(app.dockArea(), held.panel, drop);
+            app.dock_drop = null;
+            app.panelsChanged();
+        },
+        .divider => app.panelsChanged(),
         else => {},
     }
 }
