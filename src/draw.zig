@@ -506,7 +506,6 @@ fn drawTimeline(a: *const App, c: Canvas) void {
             if (cr.x > lanes.x + lanes.w or cr.x + cr.w < lanes.x) continue;
             const fill = if (track.kind == .video) ui.blend(t.panel, 0x5b7fb8, 0.42) else ui.blend(t.panel, 0x4f9a6c, 0.42);
             const chosen = a.selection.track == ti and a.selection.clip == ci;
-            if (chosen) lane_clip.rounded(.{ .x = cr.x - 2, .y = cr.y - 2, .w = cr.w + 4, .h = cr.h + 4 }, 7, t.ink);
             lane_clip.rounded(cr, 5, fill);
             const inner = lane_clip.clipTo(.{ .x = cr.x + 1, .y = cr.y, .w = @max(0, cr.w - 2), .h = cr.h });
             var x = cr.x + 8;
@@ -524,6 +523,8 @@ fn drawTimeline(a: *const App, c: Canvas) void {
             }
             inner.typeAt(x, cr.y + 4, name, t.ink, 12, false);
             inner.unclip(lane_clip);
+            // Inside the clip's edge, so a clip at the lane's start isn't cut off.
+            if (chosen) lane_clip.outline(cr, 5, 2, t.ink);
             if (a.activeEdge()) |edge| switch (edge) {
                 .trim => |e| if (e.track == ti and e.clip == ci) drawTrimEdge(lane_clip, cr, e.start),
                 .resize => {},
