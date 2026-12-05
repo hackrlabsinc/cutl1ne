@@ -640,8 +640,18 @@ fn drawCurve(a: *const App, c: Canvas, r: Rect, lane: Rect, visible: Rect, track
     var line: [1024]s.SDL_FRect = undefined;
     var n: usize = 0;
     var previous: ?i32 = null;
+    var area = c;
+    area.opacity *= 0.3;
     var x = x0;
-    while (x < x1 and n < fill.len) : (x += step) {
+    while (x < x1) : (x += step) {
+        // A full batch is drawn, and the curve carries on in the next.
+        if (n == fill.len) {
+            area.color(color);
+            _ = s.SDL_RenderFillRects(c.renderer, &fill, @intCast(n));
+            c.color(line_color);
+            _ = s.SDL_RenderFillRects(c.renderer, &line, @intCast(n));
+            n = 0;
+        }
         const frame = @as(f64, @floatFromInt(clip.from)) + @as(f64, @floatFromInt(x - a.view.xAt(r, clip.at))) / a.view.zoom * track.speed;
         const y = tv.View.curveY(lane, property, curve.at(frame, property.default()));
         fill[n] = c.rect(.{ .x = x, .y = y, .w = step, .h = @max(0, bottom - y) });
@@ -651,8 +661,6 @@ fn drawCurve(a: *const App, c: Canvas, r: Rect, lane: Rect, visible: Rect, track
         previous = y;
         n += 1;
     }
-    var area = c;
-    area.opacity *= 0.3;
     area.color(color);
     _ = s.SDL_RenderFillRects(c.renderer, &fill, @intCast(n));
     c.color(line_color);
@@ -719,7 +727,13 @@ fn drawWaveform(a: *const App, c: Canvas, area: Rect, visible: Rect, track_index
     var columns: [2048]s.SDL_FRect = undefined;
     var n: usize = 0;
     var x = x0;
-    while (x < x1 and n < columns.len) : (x += step) {
+    c.color(color);
+    while (x < x1) : (x += step) {
+        // A full batch is drawn, and the waveform carries on in the next.
+        if (n == columns.len) {
+            _ = s.SDL_RenderFillRects(c.renderer, &columns, @intCast(n));
+            n = 0;
+        }
         const from = source_start + @as(f64, @floatFromInt(x - clip_x)) * seconds_per_pixel;
         // The clip's volume shapes the waveform, so fades show on the clip itself.
         const gain = clip.value(.volume, from * fps);
@@ -729,7 +743,6 @@ fn drawWaveform(a: *const App, c: Canvas, area: Rect, visible: Rect, track_index
         columns[n] = c.rect(.{ .x = x, .y = @as(i32, @intFromFloat(@round(middle))) - half, .w = step - 1, .h = 2 * half });
         n += 1;
     }
-    c.color(color);
     _ = s.SDL_RenderFillRects(c.renderer, &columns, @intCast(n));
 }
 
