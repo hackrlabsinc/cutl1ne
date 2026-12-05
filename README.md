@@ -98,7 +98,7 @@ On macOS, use Command (⌘) in place of Ctrl for the shortcuts below, except Ctr
 | Cut | S cuts the clips under the playhead, on the selected track or on every track |
 | Move and trim | Drag a clip, or drag its edges; clips snap to the playhead and to other clips |
 | Delete | Delete removes the selected clip |
-| Tracks | **+ Video track** and **+ Audio track** add tracks; drag the grip under a track's name to resize it; ↑ and ↓ select tracks |
+| Tracks | **Video track** and **Audio track** in the Timeline add tracks; drag the grip under a track's name to resize it; ↑ and ↓ select tracks |
 | Speed | Shift+[ and Shift+] slow down or speed up the selected track, or choose a speed in the Inspector. Audio keeps its pitch |
 | Zoom | Ctrl+scroll, or + and − |
 | Export | **Export** or Ctrl+E |

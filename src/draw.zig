@@ -18,7 +18,7 @@ const Region = layout.Region;
 
 // --- Geometry ----------------------------------------------------------------
 
-/// Wide enough for "+ Audio track" with the same side padding as the header's buttons.
+/// Wide enough for the plus icon and "Audio track" with the same side padding as the header's buttons.
 const track_button_width = 126;
 
 pub fn controlRect(a: *const App, control: Control) Rect {
@@ -288,18 +288,9 @@ fn drawViewer(a: *const App, c: Canvas) void {
     if (a.duration() == 0) c.center(frame, "Drag media onto the timeline", 0x8c8c8c);
     const play = controlRect(a, .play);
     ui.raisedFace(c, play, 8, if (a.press == .play) t.panel else t.raised, t, 1.5);
-    const cx = play.x + @divTrunc(play.w, 2);
-    const cy = play.y + @divTrunc(play.h, 2);
-    if (a.engine.playing) {
-        c.rounded(.{ .x = cx - 6, .y = cy - 7, .w = 4, .h = 14 }, 1, t.ink);
-        c.rounded(.{ .x = cx + 2, .y = cy - 7, .w = 4, .h = 14 }, 1, t.ink);
-    } else for (0..12) |i| {
-        // A right-pointing triangle, drawn as rows.
-        const n: i32 = @intCast(i);
-        const half = if (n < 6) n else 11 - n;
-        c.fill(.{ .x = cx - 4, .y = cy - 6 + n, .w = half + 1, .h = 1 }, t.ink);
-        c.fill(.{ .x = cx - 4 + half, .y = cy - 6 + n, .w = half + 1, .h = 1 }, t.ink);
-    }
+    const glyph = if (a.engine.playing) ui.Icon.lucide.pause else ui.Icon.lucide.play;
+    const size = 18;
+    c.icon(glyph, .{ .x = play.x + @divTrunc(play.w - size, 2), .y = play.y + @divTrunc(play.h - size, 2), .w = size, .h = size }, t.ink);
     var a_buffer: [16]u8 = undefined;
     var b_buffer: [16]u8 = undefined;
     var line: [48]u8 = undefined;
@@ -412,8 +403,10 @@ fn drawTimeline(a: *const App, c: Canvas) void {
     const p = a.currentProject() orelse return;
     const timeline = a.timeline() orelse return;
     const view = a.view;
-    button(c, controlRect(a, .add_video), "+ Video track", t, false, a.press == .add_video);
-    button(c, controlRect(a, .add_audio), "+ Audio track", t, false, a.press == .add_audio);
+    // Screen readers hear "Add video track" and "Add audio track"; see accessibility.zig.
+    const plus = ui.Icon.lucide.plus;
+    (ui.Button{ .label = "Video track", .icon = plus, .secondary = true, .down = a.press == .add_video }).draw(c, controlRect(a, .add_video), t, false);
+    (ui.Button{ .label = "Audio track", .icon = plus, .secondary = true, .down = a.press == .add_audio }).draw(c, controlRect(a, .add_audio), t, false);
 
     // Ruler.
     const ruler = tv.View.ruler(r);
