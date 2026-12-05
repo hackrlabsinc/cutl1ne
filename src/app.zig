@@ -372,6 +372,12 @@ pub const App = struct {
 
     fn commit(self: *App, next: *model.Timeline) void {
         defer next.deinit(allocator);
+        // The project file can't hold overlapping clips; writing them would leave
+        // a project that won't open, so the change is refused instead.
+        if (next.overlap()) |o| {
+            var label: [8]u8 = undefined;
+            return self.say(true, "That change would overlap clips on {s}, so it wasn't made", .{timeline_view.trackLabel(&label, next.*, o.track)});
+        }
         self.doc.?.setTimeline(next.*) catch |err| return self.explain(err);
         self.projectChanged();
     }

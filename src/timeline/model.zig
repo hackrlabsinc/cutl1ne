@@ -141,13 +141,23 @@ pub const Track = struct {
         return true;
     }
 
-    /// Changes the track's speed, keeping each clip's place relative to the
-    /// track's start so the track as a whole plays faster or slower.
+    /// Changes the track's speed, so the track as a whole plays faster or slower.
+    /// Clips are laid out again from the first: each starts after the one before
+    /// it ends at the new speed, by their gap scaled to match. Clips that touched
+    /// still touch, and rounding can never make them overlap.
     pub fn setSpeed(self: *Track, speed: f64) void {
         const ratio = self.speed / speed;
-        if (self.clips.items.len > 0) {
-            const origin = self.clips.items[0].at;
-            for (self.clips.items) |*clip| clip.at = origin + @as(i64, @intFromFloat(@round(@as(f64, @floatFromInt(clip.at - origin)) * ratio)));
+        const faster = Track{ .kind = self.kind, .speed = speed };
+        var old_end: ?i64 = null;
+        var new_end: i64 = 0;
+        for (self.clips.items) |*clip| {
+            const was_end = self.end(clip.*);
+            if (old_end) |previous| {
+                const gap = clip.at - previous;
+                clip.at = new_end + @as(i64, @intFromFloat(@round(@as(f64, @floatFromInt(gap)) * ratio)));
+            }
+            old_end = was_end;
+            new_end = faster.end(clip.*);
         }
         self.speed = speed;
     }
@@ -180,6 +190,15 @@ pub const Timeline = struct {
             last = @max(last, track.end(clip));
         };
         return last;
+    }
+
+    /// The first clip that overlaps another on its track, if any: a timeline the
+    /// project file would reject.
+    pub fn overlap(self: Timeline) ?struct { track: usize, clip: usize } {
+        for (self.tracks.items, 0..) |track, ti| for (track.clips.items, 0..) |clip, ci| {
+            if (!track.fits(clip, ci)) return .{ .track = ti, .clip = ci };
+        };
+        return null;
     }
 
     /// Splits every clip under `t`, on all tracks or only `only`. Returns how many were split.
@@ -273,6 +292,31 @@ test "splitting and speed keep clips exact" {
     try std.testing.expectEqual(@as(i64, 248), track.sourceFrame(1, 100));
     try std.testing.expect(!track.fits(.{ .media = 0, .at = 60, .from = 0, .to = 48 }, null));
     try std.testing.expect(track.fits(.{ .media = 0, .at = 168, .from = 0, .to = 48 }, null));
+}
+
+test "changing speed keeps touching clips touching, never overlapping" {
+    const a = std.testing.allocator;
+    // Three touching clips, then one after a gap: the clips that made a
+    // project at 0.75× unreadable.
+    var track = Track{ .kind = .video };
+    defer track.clips.deinit(a);
+    try track.clips.append(a, .{ .media = 0, .at = 0, .from = 0, .to = 350 });
+    try track.clips.append(a, .{ .media = 0, .at = 350, .from = 350, .to = 1483 });
+    try track.clips.append(a, .{ .media = 0, .at = 1483, .from = 1531, .to = 1854 });
+    try track.clips.append(a, .{ .media = 0, .at = 1900, .from = 1900, .to = 1950 });
+    for ([_]f64{ 0.75, 1.25, 0.3, 2, 1 }) |speed| {
+        track.setSpeed(speed);
+        // A timeline that borrows the track, to check it as the file would.
+        var timeline = Timeline{};
+        defer timeline.tracks.deinit(a);
+        try timeline.tracks.append(a, track);
+        try std.testing.expect(timeline.overlap() == null);
+        try std.testing.expectEqual(track.end(track.clips.items[0]), track.clips.items[1].at);
+        try std.testing.expectEqual(track.end(track.clips.items[1]), track.clips.items[2].at);
+        try std.testing.expect(track.clips.items[3].at > track.end(track.clips.items[2]));
+    }
+    // Back at 1×, everything is where it started.
+    try std.testing.expectEqual(@as(i64, 1900), track.clips.items[3].at);
 }
 
 test "the timeline writes as a Luau table literal" {
