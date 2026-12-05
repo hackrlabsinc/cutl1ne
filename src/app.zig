@@ -184,6 +184,8 @@ pub const App = struct {
     inspector_property: usize = 0,
     /// The track whose property-lanes button is under the pointer.
     hover_expand: ?usize = null,
+    /// The button adding a track under the pointer.
+    hover_add: ?model.Kind = null,
     /// The gap between panels under the pointer.
     hover_divider: ?ui.Dock.Divider = null,
     /// Where a moved panel would land if dropped now.

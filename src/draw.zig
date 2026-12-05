@@ -580,9 +580,14 @@ fn drawTimeline(a: *const App, c: Canvas) void {
     }
     for (tv.View.order(timeline.*, &order_buffer)) |ti| drawProperties(a, tracks_clip, r, timeline, ti, area);
     // Screen readers hear "Add video track" and "Add audio track"; see accessibility.zig.
-    const plus = ui.Icon.lucide.plus;
-    (ui.Button{ .label = "Video track", .icon = plus, .secondary = true, .down = a.press == .add_video }).draw(tracks_clip, view.addRect(r, timeline.*, .video), t, false);
-    (ui.Button{ .label = "Audio track", .icon = plus, .secondary = true, .down = a.press == .add_audio }).draw(tracks_clip, view.addRect(r, timeline.*, .audio), t, false);
+    for ([_]model.Kind{ .video, .audio }) |kind| {
+        const label = if (kind == .video) "Video track" else "Audio track";
+        const pressed = a.press == (if (kind == .video) Control.add_video else Control.add_audio);
+        const hover: f32 = if (pressed) 1 else if (a.hover_add == kind) 0.7 else 0;
+        (ui.Button{ .label = label, .icon = ui.Icon.lucide.plus, .subdued = true }).drawQuiet(tracks_clip, view.addRect(r, timeline.*, kind), t, hover);
+    }
+    // Shows when the tracks don't all fit, so a row cut off at the edge reads as scrollable.
+    (ui.ScrollIndicator{ .content = tv.View.contentHeight(timeline.*), .offset = @floatFromInt(view.vscroll) }).draw(tracks_clip, area, t);
 
     // Playhead.
     const x = view.xAt(r, a.playhead);

@@ -829,7 +829,14 @@ fn motion(app: *App, x: i32, y: i32) bool {
             const expand: ?usize = if (app.timeline()) |t| (if (app.view.hit(app.view_layout().timeline, t.*, x, y)) |h| (if (h == .expand) h.expand else null) else null) else null;
             const expand_changed = !std.meta.eql(expand, app.hover_expand);
             app.hover_expand = expand;
-            const changed = expand_changed or titled or !std.meta.eql(over, app.hover_clip) or !std.meta.eql(edge, app.hover_edge) or !std.meta.eql(divider, app.hover_divider);
+            const add: ?model.Kind = if (controlAt(app, x, y)) |control| switch (control) {
+                .add_video => .video,
+                .add_audio => .audio,
+                else => null,
+            } else null;
+            const add_changed = add != app.hover_add;
+            app.hover_add = add;
+            const changed = expand_changed or add_changed or titled or !std.meta.eql(over, app.hover_clip) or !std.meta.eql(edge, app.hover_edge) or !std.meta.eql(divider, app.hover_divider);
             app.hover_clip = over;
             app.hover_edge = edge;
             app.hover_divider = divider;

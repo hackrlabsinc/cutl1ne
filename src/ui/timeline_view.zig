@@ -16,8 +16,8 @@ pub const property_height = 40;
 const property_gap = 2;
 /// The rows above the video tracks and below the audio tracks that hold the
 /// buttons adding a track of each kind.
-pub const add_row = 36;
-pub const add_button_width = 126;
+pub const add_row = 32;
+pub const add_button_width = 120;
 
 pub const View = struct {
     /// Pixels per frame.
@@ -83,8 +83,8 @@ pub const View = struct {
     pub fn addRect(self: View, r: Rect, timeline: model.Timeline, kind: model.Kind) Rect {
         const area = trackArea(r);
         const top = area.y - self.vscroll;
-        const y = if (kind == .video) top + 2 else top + contentHeight(timeline) - add_row + 4;
-        return .{ .x = area.x, .y = y, .w = add_button_width, .h = 28 };
+        const y = if (kind == .video) top + 2 else top + contentHeight(timeline) - add_row + 2;
+        return .{ .x = area.x, .y = y, .w = add_button_width, .h = 26 };
     }
 
     /// A track's whole height: its row, and its property lanes when expanded.
