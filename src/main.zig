@@ -510,6 +510,7 @@ fn keyInProject(app: *App, code: s.SDL_Keycode, shift: bool) bool {
         s.SDLK_K => app.engine.pause(),
         s.SDLK_L => app.engine.play(app.playhead, 1),
         s.SDLK_J => app.engine.play(app.playhead, -1),
+        s.SDLK_S => app.split(),
         s.SDLK_ESCAPE => {
             if (app.exporting) app.cancelExport() else app.selection = .{};
         },
@@ -554,7 +555,6 @@ fn keyInProject(app: *App, code: s.SDL_Keycode, shift: bool) bool {
                     // Select the clip under the playhead on the new track, if any.
                     if (app.timeline()) |t| app.selection.clip = t.tracks.items[order[next]].clipAt(app.playhead);
                 },
-                s.SDLK_S => app.split(),
                 s.SDLK_DELETE, s.SDLK_BACKSPACE => app.deleteSelected(),
                 s.SDLK_EQUALS, s.SDLK_KP_PLUS => app.zoomTimeline(app.view.xAt(app.view_layout().timeline, app.playhead), 1.5),
                 s.SDLK_MINUS, s.SDLK_KP_MINUS => app.zoomTimeline(app.view.xAt(app.view_layout().timeline, app.playhead), 1.0 / 1.5),
