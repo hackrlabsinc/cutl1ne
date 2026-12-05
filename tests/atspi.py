@@ -126,6 +126,28 @@ time.sleep(0.3)
 wait(lambda: playhead().currentValue == paused, "Space pauses")
 assert not state(find(panel("Viewer"), "Play"), spi.STATE_CHECKED)
 
+# Transport: jumps stop at the ends; Play backwards plays toward the start; the speed menu sets the speed.
+# Opening a menu rebuilds the tree, so panels are looked up again each time.
+playhead().currentValue = 48
+wait(lambda: playhead().currentValue == 48, "seek to two seconds")
+act(find(panel("Viewer"), "Jump back 5 seconds"))
+wait(lambda: playhead().currentValue == 0, "Jump back stops at the start")
+act(find(panel("Viewer"), "Jump forward 5 seconds"))
+wait(lambda: playhead().currentValue == 72, "Jump forward stops at the end")
+act(find(panel("Viewer"), "Play backwards"))
+wait(lambda: state(find(panel("Viewer"), "Play backwards"), spi.STATE_CHECKED), "Play backwards reports that it's playing")
+wait(lambda: playhead().currentValue < 60, "Play backwards plays toward the start")
+act(find(panel("Viewer"), "Play backwards"))
+wait(lambda: not state(find(panel("Viewer"), "Play backwards"), spi.STATE_CHECKED), "and pauses when pressed again")
+act(find(panel("Viewer"), "Playback speed, 1×"))
+speeds = wait(lambda: find(window, "Playback speed"), "the speed button opens the speeds")
+assert [item.name for item in speeds] == ["0.25×", "0.5×", "1×", "1.5×", "2×", "4×"]
+act(find(speeds, "2×"))
+wait(lambda: find(panel("Viewer"), "Playback speed, 2×") is not None, "choosing 2× sets the speed")
+act(find(panel("Viewer"), "Playback speed, 2×"))
+act(wait(lambda: find(find(window, "Playback speed") or [], "1×"), "the speeds open again"))
+wait(lambda: find(panel("Viewer"), "Playback speed, 1×") is not None, "and 1× sets it back")
+
 # Cutting: S cuts every track at the playhead; Delete removes the selected clip; undo and redo follow.
 playhead().currentValue = 36
 wait(lambda: playhead().currentValue == 36, "seek to the middle")

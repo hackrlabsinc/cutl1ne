@@ -27,10 +27,7 @@ pub fn controlRect(a: *const App, control: Control) Rect {
         .export_project => .{ .x = l.header.w - 8 - 96, .y = 9, .w = 96, .h = 30 },
         .cancel_export => .{ .x = l.header.w - 8 - 80, .y = 9, .w = 80, .h = 30 },
         .code => .{ .x = l.header.w - 8 - 96 - 8 - 132, .y = 9, .w = 132, .h = 30 },
-        .play => blk: {
-            const v = l.viewer;
-            break :blk .{ .x = v.x + 12, .y = v.y + v.h - 46, .w = 40, .h = 36 };
-        },
+        .play, .play_backward, .jump_back, .jump_forward, .speed => transportRect(l.viewer, control),
         .add_video => .{ .x = l.timeline.x + l.timeline.w - 8 - track_button_width - 8 - track_button_width, .y = l.timeline.y + 6, .w = track_button_width, .h = 28 },
         .add_audio => .{ .x = l.timeline.x + l.timeline.w - 8 - track_button_width, .y = l.timeline.y + 6, .w = track_button_width, .h = 28 },
         .new_project => welcomeButton(a, 0),
@@ -124,7 +121,7 @@ pub fn draw(a: *const App, c: Canvas) void {
     if (divider) |d| ui.Dock.drawDivider(c, a.dock.dividerRect(a.dock.rects(area), d), a.dock.axis(d), t);
     if (moving != null) if (a.dock_drop) |drop| ui.Dock.drawDrop(c, a.dock.previewRect(area, drop), t);
     if (a.drag == .media) drawMediaGhost(a, c);
-    a.track_menu.draw(c, a.viewport(), t);
+    a.menu.draw(c, a.viewport(), t);
     if (a.settings_open) drawSettings(a, c);
 }
 
@@ -290,6 +287,25 @@ fn drawMedia(a: *const App, c: Canvas) void {
     a.bin.drawScrollbar(list, body, t);
 }
 
+/// The viewer's transport bar along its bottom: jump back, play backwards, play,
+/// and jump forward, centered under the picture, with the speed at the right.
+fn transportRect(v: Rect, control: Control) Rect {
+    const y = v.y + v.h - 46;
+    const h = 36;
+    // The two play buttons sit either side of the center.
+    const center = v.x + @divTrunc(v.w, 2);
+    return switch (control) {
+        .jump_back => .{ .x = center - 4 - 40 - 8 - jump_width, .y = y, .w = jump_width, .h = h },
+        .play_backward => .{ .x = center - 4 - 40, .y = y, .w = 40, .h = h },
+        .play => .{ .x = center + 4, .y = y, .w = 40, .h = h },
+        .jump_forward => .{ .x = center + 4 + 40 + 8, .y = y, .w = jump_width, .h = h },
+        .speed => .{ .x = v.x + v.w - 12 - 76, .y = y, .w = 76, .h = h },
+        else => unreachable,
+    };
+}
+
+const jump_width = 64;
+
 fn drawViewer(a: *const App, c: Canvas) void {
     const t = a.theme;
     const p = a.currentProject() orelse return;
@@ -299,16 +315,37 @@ fn drawViewer(a: *const App, c: Canvas) void {
         c.image(texture, layout.fitInside(frame, @intCast(p.width), @intCast(p.height)));
     }
     if (a.duration() == 0) c.center(frame, "Drag media onto the timeline", 0x8c8c8c);
-    const play = controlRect(a, .play);
-    ui.raisedFace(c, play, 8, if (a.press == .play) t.panel else t.raised, t, 1.5);
-    const glyph = if (a.engine.playing) ui.Icon.lucide.pause else ui.Icon.lucide.play;
-    const size = 18;
-    c.icon(glyph, .{ .x = play.x + @divTrunc(play.w - size, 2), .y = play.y + @divTrunc(play.h - size, 2), .w = size, .h = size }, t.ink);
+    // Each play button shows pause while it's the one playing.
+    const forward = a.engine.playing and a.engine.direction > 0;
+    const backward = a.engine.playing and a.engine.direction < 0;
+    const lucide = ui.Icon.lucide;
+    const buttons = [_]ui.Button{
+        .{ .label = "Jump back", .icon = lucide.rotate_ccw, .secondary = true },
+        .{ .label = "Play backwards", .icon = if (backward) lucide.pause else lucide.play.mirrored(), .label_hidden = true, .secondary = true },
+        .{ .label = "Play", .icon = if (forward) lucide.pause else lucide.play, .label_hidden = true, .secondary = true },
+        .{ .label = "Jump forward", .icon = lucide.rotate_cw, .secondary = true },
+        .{ .label = app_mod.speed_labels[a.transport_speed], .icon = lucide.gauge, .secondary = true },
+    };
+    const controls = [_]Control{ .jump_back, .play_backward, .play, .jump_forward, .speed };
+    for (buttons, controls) |template, control| {
+        var b = template;
+        b.down = a.press == control;
+        // The jump buttons show how far they go.
+        if (control == .jump_back or control == .jump_forward) b.label = a.jumpShort();
+        b.draw(c, controlRect(a, control), t, false);
+    }
+
+    // The time sits at the left, shortened when the bar is narrow.
+    const v = a.view_layout().viewer;
+    const room = controlRect(a, .jump_back).x - (v.x + 14) - 12;
     var a_buffer: [16]u8 = undefined;
     var b_buffer: [16]u8 = undefined;
     var line: [48]u8 = undefined;
-    const label = std.fmt.bufPrintSentinel(&line, "{s}  /  {s}", .{ model.formatTime(&a_buffer, a.playhead, p.rate), model.formatTime(&b_buffer, a.duration(), p.rate) }, 0) catch "";
-    c.text(play.x + play.w + 14, play.y + 8, label, t.ink);
+    const now = model.formatTime(&a_buffer, a.playhead, p.rate);
+    const full = std.fmt.bufPrintSentinel(&line, "{s} / {s}", .{ now, model.formatTime(&b_buffer, a.duration(), p.rate) }, 0) catch "";
+    // Decided with the widest digits, so the label doesn't flip as the time changes.
+    const label = if (c.measure("88:88:88:88 / 88:88:88:88") <= room) full else if (c.measure("88:88:88:88") <= room) now else "";
+    c.text(v.x + 14, controlRect(a, .play).y + 8, label, t.ink);
 }
 
 /// What the Inspector shows: a title, label and value pairs, and for a selected

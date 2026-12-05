@@ -24,6 +24,10 @@ pub const ids = struct {
     pub const new_project = 26;
     pub const open_project = 27;
     pub const import = 29;
+    pub const play_backward = 30;
+    pub const jump_back = 31;
+    pub const jump_forward = 32;
+    pub const speed_menu = 33;
     pub const speed = 40; // 40–48
     pub const menu_item = 50; // 50–59, the open menu's items
     pub const recent = 60; // 60–75, one per recent project
@@ -137,7 +141,17 @@ pub const Accessibility = struct {
             access.chez_description(n, describeMedia(app, m.path, &d));
         }
 
-        _ = b.node(panels[1], .{ .name = "Play", .role = .toggle_button, .disabled = false, .focused = false, .pressed = app.engine.playing }, ids.play);
+        const forward = app.engine.playing and app.engine.direction > 0;
+        const backward = app.engine.playing and app.engine.direction < 0;
+        var jump_back: [48]u8 = undefined;
+        var jump_forward: [48]u8 = undefined;
+        var speed_name: [32]u8 = undefined;
+        const jump = app_mod.jumps[app.jump].label;
+        _ = b.node(panels[1], .{ .name = std.fmt.bufPrintSentinel(&jump_back, "Jump back {s}", .{jump}, 0) catch "Jump back", .role = .button, .disabled = false, .focused = false }, ids.jump_back);
+        _ = b.node(panels[1], .{ .name = "Play backwards", .role = .toggle_button, .disabled = false, .focused = false, .pressed = backward }, ids.play_backward);
+        _ = b.node(panels[1], .{ .name = "Play", .role = .toggle_button, .disabled = false, .focused = false, .pressed = forward }, ids.play);
+        _ = b.node(panels[1], .{ .name = std.fmt.bufPrintSentinel(&jump_forward, "Jump forward {s}", .{jump}, 0) catch "Jump forward", .role = .button, .disabled = false, .focused = false }, ids.jump_forward);
+        _ = b.node(panels[1], .{ .name = std.fmt.bufPrintSentinel(&speed_name, "Playback speed, {s}", .{app_mod.speed_labels[app.transport_speed]}, 0) catch "Playback speed", .role = .button, .disabled = false, .focused = false }, ids.speed_menu);
         const duration: f64 = @floatFromInt(@max(app.duration(), 1));
         _ = b.node(panels[1], .{ .name = "Playhead", .role = .slider, .disabled = false, .focused = kb and app.focus == .viewer, .range = .{ .min = 0, .max = duration, .value = @floatFromInt(app.playhead) }, .increment = 1 }, ids.playhead);
 
@@ -177,10 +191,10 @@ pub const Accessibility = struct {
             }
         }
         if (app.menuOpen()) {
-            const menu = b.node(w, .{ .name = "Track menu", .role = .menu, .disabled = false, .focused = false }, 0);
+            const menu = b.node(w, .{ .name = app.menuName(), .role = .menu, .disabled = false, .focused = false }, 0);
             if (rebuild) self.top.append(std.heap.c_allocator, menu) catch {};
-            for (app.track_menu.labels, 0..) |label, i| {
-                _ = b.node(menu, .{ .name = label, .role = .menu_item, .disabled = false, .focused = app.track_menu.active == i }, @intCast(ids.menu_item + i));
+            for (app.menu.labels, 0..) |label, i| {
+                _ = b.node(menu, .{ .name = label, .role = .menu_item, .disabled = false, .focused = app.menu.active == i }, @intCast(ids.menu_item + i));
             }
         }
     }

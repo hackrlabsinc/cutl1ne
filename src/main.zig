@@ -236,7 +236,10 @@ fn runEditor(args: []const [:0]const u8, capture: bool, smoke: bool) !u8 {
     // Captures and smoke tests show the list but don't add to it, and use the
     // default panel arrangement so they look the same everywhere.
     app.loadRecent(!(capture or smoke));
-    if (!(capture or smoke)) app.loadDock(true);
+    if (!(capture or smoke)) {
+        app.loadDock(true);
+        app.loadPlayback(true);
+    }
     if (project_arg) |path| app.openProject(path);
 
     if (smoke or capture) return renderOnce(&app, surface, &canvas, density, capture_frame, if (capture) args[2] else null);
@@ -387,7 +390,11 @@ fn actOn(app: *App, id: c_uint) void {
     switch (id) {
         ids.code => app.openInEditor(),
         ids.export_project => if (app.exporting) app.cancelExport() else app.startExport(),
-        ids.play => app.togglePlay(),
+        ids.play => app.playForward(),
+        ids.play_backward => app.playBackward(),
+        ids.jump_back => app.jumpBy(false),
+        ids.jump_forward => app.jumpBy(true),
+        ids.speed_menu => activateControl(app, .speed),
         ids.add_video => app.addTrack(.video),
         ids.add_audio => app.addTrack(.audio),
         ids.new_project => app.showDialog(.create),
@@ -425,7 +432,7 @@ fn controlAt(app: *const App, x: i32, y: i32) ?Control {
         for ([_]Control{ .new_project, .open_project }) |c| if (draw.controlRect(app, c).contains(x, y)) return c;
         return null;
     }
-    const candidates = [_]Control{ .code, if (app.exporting) .cancel_export else .export_project, .play, .add_video, .add_audio };
+    const candidates = [_]Control{ .code, if (app.exporting) .cancel_export else .export_project, .play, .play_backward, .jump_back, .jump_forward, .speed, .add_video, .add_audio };
     for (candidates) |c| if (draw.controlRect(app, c).contains(x, y)) return c;
     return null;
 }
@@ -435,7 +442,14 @@ fn activateControl(app: *App, control: Control) void {
         .code => app.openInEditor(),
         .export_project => app.startExport(),
         .cancel_export => app.cancelExport(),
-        .play => app.togglePlay(),
+        .play => app.playForward(),
+        .play_backward => app.playBackward(),
+        .jump_back => app.jumpBy(false),
+        .jump_forward => app.jumpBy(true),
+        .speed => {
+            const r = draw.controlRect(app, .speed);
+            app.openSpeedMenu(r.x, r.y + r.h);
+        },
         .add_video => app.addTrack(.video),
         .add_audio => app.addTrack(.audio),
         .new_project => app.showDialog(.create),
@@ -456,8 +470,8 @@ fn key(app: *App, code: s.SDL_Keycode, mods: u16) bool {
     // An open menu takes the keyboard until it closes.
     if (app.menuOpen()) {
         switch (code) {
-            s.SDLK_UP, s.SDLK_DOWN => app.track_menu.move(code == s.SDLK_DOWN),
-            s.SDLK_RETURN, s.SDLK_KP_ENTER, s.SDLK_SPACE => app.chooseMenu(app.track_menu.active),
+            s.SDLK_UP, s.SDLK_DOWN => app.menu.move(code == s.SDLK_DOWN),
+            s.SDLK_RETURN, s.SDLK_KP_ENTER, s.SDLK_SPACE => app.chooseMenu(app.menu.active),
             else => app.closeMenu(),
         }
         app.keyboard_focus = true;
@@ -466,6 +480,11 @@ fn key(app: *App, code: s.SDL_Keycode, mods: u16) bool {
     if (app.doc != null and (code == s.SDLK_APPLICATION or (code == s.SDLK_F10 and shift))) {
         if (!openMenuFromKeyboard(app)) return false;
         app.keyboard_focus = true;
+        return true;
+    }
+    // Alt and Left or Right jumps back or forward, as the jump buttons do.
+    if (mods & s.SDL_KMOD_ALT != 0 and !shift and app.doc != null and !app.settings_open and (code == s.SDLK_LEFT or code == s.SDLK_RIGHT)) {
+        app.jumpBy(code == s.SDLK_RIGHT);
         return true;
     }
     // Alt+Shift and an arrow docks the focused panel along that edge of the window.
@@ -561,8 +580,8 @@ fn keyInProject(app: *App, code: s.SDL_Keycode, shift: bool) bool {
         s.SDLK_TAB, s.SDLK_F6 => app.focus = app.focus.next(shift),
         s.SDLK_SPACE => app.togglePlay(),
         s.SDLK_K => app.engine.pause(),
-        s.SDLK_L => app.engine.play(app.playhead, 1),
-        s.SDLK_J => app.engine.play(app.playhead, -1),
+        s.SDLK_L => app.shuttle(true),
+        s.SDLK_J => app.shuttle(false),
         s.SDLK_S => app.split(),
         s.SDLK_ESCAPE => {
             if (app.exporting) app.cancelExport() else app.selection = .{};
@@ -696,13 +715,24 @@ fn press(app: *App, x: i32, y: i32, clicks: u8) void {
 fn rightPress(app: *App, x: i32, y: i32) void {
     if (app.settings_open or app.doc == null) return;
     app.closeMenu();
+    // Right-clicking a jump button sets how far both jump.
+    if (controlAt(app, x, y)) |control| if (control == .jump_back or control == .jump_forward) {
+        app.openJumpMenu(x, y);
+        return;
+    };
     const timeline = app.timeline() orelse return;
     const hit = app.view.hit(app.view_layout().timeline, timeline.*, x, y) orelse return;
     if (hit == .head) app.openTrackMenu(hit.head, x, y);
 }
 
-/// Shift+F10 or the Menu key opens the selected track's menu beside its header.
+/// Shift+F10 or the Menu key opens a menu: in the Viewer, how far the jump
+/// buttons go; in the Timeline, the selected track's menu beside its header.
 fn openMenuFromKeyboard(app: *App) bool {
+    if (app.focus == .viewer) {
+        const r = draw.controlRect(app, .jump_back);
+        app.openJumpMenu(r.x, r.y + r.h);
+        return true;
+    }
     const track = app.selection.track orelse return false;
     if (app.selection.clip != null) return false;
     const timeline = app.timeline() orelse return false;
@@ -737,8 +767,8 @@ fn motion(app: *App, x: i32, y: i32) bool {
             }
             if (app.menuOpen()) {
                 const item = app.menuItemAt(x, y) orelse return false;
-                const changed = item != app.track_menu.active;
-                app.track_menu.active = item;
+                const changed = item != app.menu.active;
+                app.menu.active = item;
                 return changed;
             }
             const over = app.bin.hit(draw.binRect(app), x, y);
@@ -977,6 +1007,7 @@ test {
     _ = @import("render/compose.zig");
     _ = @import("project/document.zig");
     _ = @import("project/recent.zig");
+    _ = app_mod;
     _ = draw;
     _ = @import("code_editor.zig");
     _ = @import("engine/playback.zig");

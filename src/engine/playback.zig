@@ -47,7 +47,7 @@ pub const Engine = struct {
     start_t: i64 = 0,
     start_ns: u64 = 0,
     rate: f64 = 24,
-    /// Playback speed: negative plays in reverse, as J does; video only.
+    /// Playback speed: negative plays in reverse, as J does, without sound.
     direction: f64 = 1,
 
     pub fn create(allocator: std.mem.Allocator, event: u32) !*Engine {
@@ -192,8 +192,9 @@ pub const Engine = struct {
         _ = s.SDL_PutAudioStreamData(audio, out.ptr, @intCast(out.len * 4));
     }
 
-    /// Starts playing from timeline frame `t`. A negative `direction` plays
-    /// backwards, without sound.
+    /// Starts playing from timeline frame `t` at speed `direction`: 2 plays twice as
+    /// fast, and a negative speed plays backwards, without sound. Forward speeds
+    /// other than 1 keep their sound, its pitch shifted as tape's would be.
     pub fn play(self: *Engine, t: i64, direction: f64) void {
         self.playing = true;
         self.start_t = t;
@@ -204,7 +205,11 @@ pub const Engine = struct {
             self.audio_at = @as(f64, @floatFromInt(t)) / self.rate;
             s.SDL_UnlockMutex(self.audio_mutex);
             _ = s.SDL_ClearAudioStream(a);
-            if (direction == 1) _ = s.SDL_ResumeAudioStreamDevice(a) else _ = s.SDL_PauseAudioStreamDevice(a);
+            if (direction > 0) {
+                // The stream draws audio at this ratio, so `audio_at` keeps pace with the picture.
+                _ = s.SDL_SetAudioStreamFrequencyRatio(a, @floatCast(direction));
+                _ = s.SDL_ResumeAudioStreamDevice(a);
+            } else _ = s.SDL_PauseAudioStreamDevice(a);
         }
     }
 

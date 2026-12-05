@@ -94,7 +94,7 @@ On macOS, use Command (⌘) in place of Ctrl for the shortcuts below, except Ctr
 | Import | Drop files on the window, click **Import**, or press Ctrl+I |
 | Place a clip | Drag a file onto a track, double-click it, or press Enter in Media. Video goes on a video track, with its sound on an audio track |
 | Scrub | Click or drag on the ruler; ← and → step a frame, Shift steps a second; Home and End |
-| Play | Space plays and pauses; J, K, and L play backward, pause, and play forward |
+| Play | The buttons under the Viewer play backward or forward, jump back or forward, and set the playback speed. Right-click a jump button, or press Shift+F10 in the Viewer, to choose how far it jumps; Alt+← and Alt+→ jump too. Space plays and pauses; J, K, and L play backward, pause, and play forward, and pressing J or L again plays faster |
 | Cut | S cuts the clips under the playhead, on the selected track or on every track |
 | Move and trim | Drag a clip, or drag its edges; clips snap to the playhead and to other clips |
 | Delete | Delete removes the selected clip |

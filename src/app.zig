@@ -27,6 +27,48 @@ pub const allocator = std.heap.c_allocator;
 /// What a track's menu offers, in order; see `chooseMenu`.
 const track_actions = [_][:0]const u8{"Delete track"};
 
+/// What the open menu acts on.
+pub const MenuFor = union(enum) { track: usize, speed, jump };
+
+/// Playback speeds offered by the speed button, in both directions.
+pub const transport_speeds = [_]f64{ 0.25, 0.5, 1, 1.5, 2, 4 };
+pub const speed_labels = [_][:0]const u8{ "0.25×", "0.5×", "1×", "1.5×", "2×", "4×" };
+
+/// How far the jump buttons can move the playhead. `seconds` of 0 is one frame.
+pub const Jump = struct { label: [:0]const u8, short: [:0]const u8, seconds: i64 };
+pub const jumps = [_]Jump{
+    .{ .label = "1 frame", .short = "1f", .seconds = 0 },
+    .{ .label = "1 second", .short = "1s", .seconds = 1 },
+    .{ .label = "5 seconds", .short = "5s", .seconds = 5 },
+    .{ .label = "10 seconds", .short = "10s", .seconds = 10 },
+    .{ .label = "30 seconds", .short = "30s", .seconds = 30 },
+    .{ .label = "1 minute", .short = "1m", .seconds = 60 },
+};
+const jump_labels = blk: {
+    var labels: [jumps.len][:0]const u8 = undefined;
+    for (jumps, 0..) |j, i| labels[i] = j.label;
+    break :blk labels;
+};
+
+/// Reads a saved jump setting, such as `jump = 5s`.
+fn parseJump(text: []const u8) ?usize {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        var parts = std.mem.splitScalar(u8, line, '=');
+        const key = std.mem.trim(u8, parts.next() orelse continue, " \t\r");
+        const value = std.mem.trim(u8, parts.next() orelse continue, " \t\r");
+        if (!std.mem.eql(u8, key, "jump")) continue;
+        for (jumps, 0..) |j, i| if (std.mem.eql(u8, j.short, value)) return i;
+    }
+    return null;
+}
+
+test "the saved jump setting reads back, and unknown values are ignored" {
+    try std.testing.expectEqual(@as(?usize, 3), parseJump("jump = 10s\n"));
+    try std.testing.expectEqual(@as(?usize, 0), parseJump("other = 1\njump=1f"));
+    try std.testing.expect(parseJump("jump = 7s") == null);
+}
+
 /// Track speeds offered by Shift+[ and Shift+], and by the Inspector.
 pub const speeds = [_]f64{ 0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4 };
 
@@ -65,7 +107,7 @@ pub const Edge = union(enum) {
 };
 
 /// Buttons and other click targets outside the panels' own content.
-pub const Control = enum { code, export_project, play, add_video, add_audio, new_project, open_project, cancel_export };
+pub const Control = enum { code, export_project, play, play_backward, jump_back, jump_forward, speed, add_video, add_audio, new_project, open_project, cancel_export };
 
 pub const Events = struct {
     /// File dialog results carry a list of paths and what to do with them.
@@ -117,9 +159,15 @@ pub const App = struct {
     hover_divider: ?ui.Dock.Divider = null,
     /// Where a moved panel would land if dropped now.
     dock_drop: ?ui.Dock.Drop = null,
-    /// The menu a track's header opens on right-click, and the track it's for.
-    track_menu: ui.Menu = .{ .labels = &track_actions },
-    menu_track: ?usize = null,
+    /// The open menu, and what it's for.
+    menu: ui.Menu = .{ .labels = &track_actions },
+    menu_for: ?MenuFor = null,
+    /// Playback speed, as an index into `transport_speeds`.
+    transport_speed: usize = 2,
+    /// How far the jump buttons move the playhead, as an index into `jumps`.
+    jump: usize = 2,
+    /// Where the jump setting is saved, or null to keep it for this run only.
+    playback_file: ?[:0]u8 = null,
     /// New project, Open project, or the recent projects list.
     welcome_focus: usize = 0,
     recent: Recent = .{ .allocator = allocator },
@@ -153,6 +201,7 @@ pub const App = struct {
         if (self.doc) |*d| d.deinit();
         self.recent.deinit();
         if (self.dock_file) |file| allocator.free(file);
+        if (self.playback_file) |file| allocator.free(file);
         if (self.texture) |t| s.SDL_DestroyTexture(t);
         self.library.deinit();
     }
@@ -435,37 +484,68 @@ pub const App = struct {
         if (clips == 0) self.say(false, "Deleted {s}", .{name}) else self.say(false, "Deleted {s} and its {d} clip{s}", .{ name, clips, if (clips == 1) "" else "s" });
     }
 
-    // --- Track menu ----------------------------------------------------------
+    // --- Menus ---------------------------------------------------------------
 
     pub fn menuOpen(self: *const App) bool {
-        return self.track_menu.anchor != null;
+        return self.menu.anchor != null;
+    }
+
+    /// Opens a menu of `labels` at (x, y), with `current` highlighted.
+    fn openMenu(self: *App, purpose: MenuFor, labels: []const [:0]const u8, current: usize, x: i32, y: i32) void {
+        self.menu.labels = labels;
+        self.menu_for = purpose;
+        // The menu covers what was hovered, so nothing beneath it stays highlighted.
+        self.hover_edge = null;
+        self.hover_divider = null;
+        _ = self.dock.hoverTitle(null);
+        ui.ContextMenu.open(&self.menu, x, y);
+        self.menu.active = current;
     }
 
     /// Opens the track menu for `track` at (x, y), selecting the track.
     pub fn openTrackMenu(self: *App, track: usize, x: i32, y: i32) void {
         self.selection = .{ .track = track };
         self.focus = .timeline;
-        self.menu_track = track;
-        // The menu covers what was hovered, so nothing beneath it stays highlighted.
-        self.hover_edge = null;
-        self.hover_divider = null;
-        _ = self.dock.hoverTitle(null);
-        ui.ContextMenu.open(&self.track_menu, x, y);
+        self.openMenu(.{ .track = track }, &track_actions, 0, x, y);
+    }
+
+    /// The playback speeds, opened from the speed button.
+    pub fn openSpeedMenu(self: *App, x: i32, y: i32) void {
+        self.openMenu(.speed, &speed_labels, self.transport_speed, x, y);
+    }
+
+    /// How far the jump buttons move, opened by right-clicking them.
+    pub fn openJumpMenu(self: *App, x: i32, y: i32) void {
+        self.openMenu(.jump, &jump_labels, self.jump, x, y);
     }
 
     pub fn closeMenu(self: *App) void {
-        self.track_menu.anchor = null;
-        self.menu_track = null;
+        self.menu.anchor = null;
+        self.menu_for = null;
     }
 
-    /// Runs track menu item `i` and closes the menu.
+    /// Runs menu item `i` and closes the menu.
     pub fn chooseMenu(self: *App, i: usize) void {
-        const track = self.menu_track orelse return self.closeMenu();
+        const purpose = self.menu_for orelse return self.closeMenu();
         self.closeMenu();
-        switch (i) {
-            0 => self.deleteTrack(track),
-            else => {},
+        switch (purpose) {
+            .track => |track| if (i == 0) self.deleteTrack(track),
+            .speed => self.setTransportSpeed(i),
+            .jump => if (i < jumps.len) {
+                self.jump = i;
+                self.savePlayback();
+            },
         }
+    }
+
+    /// What the open menu is called, for screen readers.
+    pub fn menuName(self: *const App) [:0]const u8 {
+        const purpose = self.menu_for orelse return "Menu";
+        return switch (purpose) {
+            .track => "Track menu",
+            .speed => "Playback speed",
+            .jump => "Jump by",
+        };
     }
 
     /// The whole window, which menus stay inside.
@@ -473,11 +553,75 @@ pub const App = struct {
         return .{ .x = 0, .y = 0, .w = self.width, .h = self.height };
     }
 
-    /// The track menu item at (x, y), when the menu is open.
+    /// The menu item at (x, y), when a menu is open.
     pub fn menuItemAt(self: *const App, x: i32, y: i32) ?usize {
         if (!self.menuOpen()) return null;
-        for (0..self.track_menu.labels.len) |i| if (self.track_menu.row(self.viewport(), i).contains(x, y)) return i;
+        for (0..self.menu.labels.len) |i| if (self.menu.row(self.viewport(), i).contains(x, y)) return i;
         return null;
+    }
+
+    // --- Transport -----------------------------------------------------------
+
+    fn playbackSpeed(self: *const App) f64 {
+        return transport_speeds[self.transport_speed];
+    }
+
+    /// Plays forward at the playback speed, or pauses if already playing forward.
+    pub fn playForward(self: *App) void {
+        if (self.engine.playing and self.engine.direction > 0) return self.engine.pause();
+        if (self.playhead >= self.duration()) self.playhead = 0;
+        self.engine.play(self.playhead, self.playbackSpeed());
+    }
+
+    /// Plays backwards at the playback speed, or pauses if already playing backwards.
+    pub fn playBackward(self: *App) void {
+        if (self.engine.playing and self.engine.direction < 0) return self.engine.pause();
+        if (self.playhead <= 0) self.playhead = self.duration();
+        self.engine.play(self.playhead, -self.playbackSpeed());
+    }
+
+    pub fn setTransportSpeed(self: *App, i: usize) void {
+        if (i >= transport_speeds.len) return;
+        self.transport_speed = i;
+        // Playback carries on, in the same direction, at the new speed.
+        if (self.engine.playing) self.engine.play(self.playhead, std.math.sign(self.engine.direction) * self.playbackSpeed());
+        self.say(false, "Playback speed {s}", .{speed_labels[i]});
+    }
+
+    /// The jump distance in frames: one frame, or a number of seconds.
+    pub fn jumpFrames(self: *const App) i64 {
+        const seconds = jumps[self.jump].seconds;
+        if (seconds == 0) return 1;
+        const fps: i64 = if (self.currentProject()) |p| p.rate.nominal() else 24;
+        return seconds * fps;
+    }
+
+    /// Moves the playhead back or forward by the jump distance. Playback carries on.
+    pub fn jumpBy(self: *App, forward: bool) void {
+        const step = self.jumpFrames();
+        self.seek(std.math.clamp(self.playhead + if (forward) step else -step, 0, self.duration()));
+        self.view.follow(self.view_layout().timeline, self.playhead);
+    }
+
+    /// The jump distance as the buttons show it, such as "5s".
+    pub fn jumpShort(self: *const App) [:0]const u8 {
+        return jumps[self.jump].short;
+    }
+
+    /// Restores the saved jump distance. With `remember`, changes are saved too.
+    pub fn loadPlayback(self: *App, remember: bool) void {
+        const file = user_files.path(allocator, "playback") orelse return;
+        if (user_files.read(allocator, file)) |text| {
+            defer allocator.free(text);
+            self.jump = parseJump(text) orelse self.jump;
+        }
+        if (remember) self.playback_file = file else allocator.free(file);
+    }
+
+    fn savePlayback(self: *const App) void {
+        const file = self.playback_file orelse return;
+        var buffer: [32]u8 = undefined;
+        user_files.write(file, std.fmt.bufPrint(&buffer, "jump = {s}\n", .{jumps[self.jump].short}) catch return);
     }
 
     pub fn addTrack(self: *App, kind: model.Kind) void {
@@ -572,11 +716,17 @@ pub const App = struct {
 
     // --- Playback ------------------------------------------------------------
 
+    /// Pauses, or plays forward at the playback speed.
     pub fn togglePlay(self: *App) void {
-        if (self.engine.playing) self.engine.pause() else {
-            if (self.playhead >= self.duration()) self.playhead = 0;
-            self.engine.play(self.playhead, 1);
-        }
+        if (self.engine.playing) self.engine.pause() else self.playForward();
+    }
+
+    /// J and L: play in a direction, and each further press there goes a speed faster.
+    pub fn shuttle(self: *App, forward: bool) void {
+        const same = self.engine.playing and (self.engine.direction > 0) == forward;
+        if (same and self.transport_speed + 1 < transport_speeds.len) return self.setTransportSpeed(self.transport_speed + 1);
+        if (same) return;
+        if (forward) self.playForward() else self.playBackward();
     }
 
     pub fn seek(self: *App, frame: i64) void {
