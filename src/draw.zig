@@ -7,6 +7,7 @@ const s = backend.c;
 const Canvas = backend.Canvas;
 const layout = @import("layout.zig");
 const media = @import("media/library.zig");
+const filmstrip = @import("media/filmstrip.zig");
 const model = @import("timeline/model.zig");
 const tv = @import("ui/timeline_view.zig");
 const shortcut = @import("shortcut.zig");
@@ -92,6 +93,7 @@ pub fn draw(a: *const App, c: Canvas) void {
     c.color(t.background);
     _ = s.SDL_RenderClear(c.renderer);
     if (a.doc == null) return drawWelcome(a, c);
+    if (a.filmstrip) |strip| strip.beginFrame();
     drawHeader(a, c);
     const l = a.view_layout();
     const moving: ?ui.Dock.Panel = if (a.drag == .panel and a.drag.panel.moving) a.drag.panel.panel else null;
@@ -508,20 +510,18 @@ fn drawTimeline(a: *const App, c: Canvas) void {
             const chosen = a.selection.track == ti and a.selection.clip == ci;
             lane_clip.rounded(cr, 5, fill);
             const inner = lane_clip.clipTo(.{ .x = cr.x + 1, .y = cr.y, .w = @max(0, cr.w - 2), .h = cr.h });
-            var x = cr.x + 8;
             const name = p.media[clip.media].name;
-            const thumb_h = cr.h - 8;
-            const thumb_w = @divTrunc(thumb_h * 16, 9);
-            // The poster only shows when the clip's name still fits beside it.
-            const room = cr.w - 4 - thumb_w - 6 - 8;
-            if (track.kind == .video and cr.h >= 30 and room >= c.measure(name)) {
-                if (a.library.byPath(p.media[clip.media].path)) |info| if (info.poster) |texture| {
-                    const thumb = Rect{ .x = cr.x + 4, .y = cr.y + 4, .w = thumb_w, .h = thumb_h };
-                    inner.image(texture, layout.fitInside(thumb, info.info.poster_width, info.info.poster_height));
-                    x = thumb.x + thumb.w + 6;
-                };
-            }
-            inner.typeAt(x, cr.y + 4, name, t.ink, 12, false);
+            const file = a.library.byPath(p.media[clip.media].path);
+            const strip = track.kind == .video and cr.h >= 24 and file != null and file.?.info.has_video != 0;
+            if (strip) {
+                drawFilmstrip(a, inner, .{ .x = cr.x + 2, .y = cr.y + 2, .w = cr.w - 4, .h = cr.h - 4 }, lanes, ti, ci, file.?, p.rate);
+                // A dark label keeps the name readable over the pictures.
+                const label_w = @divTrunc(c.measure(name) * 12, 14) + 12;
+                var shade = inner;
+                shade.opacity *= 0.6;
+                shade.rounded(.{ .x = cr.x + 5, .y = cr.y + 5, .w = label_w, .h = 18 }, 4, 0x000000);
+                inner.typeAt(cr.x + 11, cr.y + 6, name, 0xffffff, 12, false);
+            } else inner.typeAt(cr.x + 8, cr.y + 4, name, t.ink, 12, false);
             inner.unclip(lane_clip);
             // Inside the clip's edge, so a clip at the lane's start isn't cut off.
             if (chosen) lane_clip.outline(cr, 5, 2, t.ink);
@@ -538,6 +538,33 @@ fn drawTimeline(a: *const App, c: Canvas) void {
     if (x >= lanes.x and x <= lanes.x + lanes.w) {
         c.rounded(.{ .x = x - 5, .y = ruler.y + 14, .w = 11, .h = 10 }, 3, t.ink);
         c.fill(.{ .x = x, .y = ruler.y + 20, .w = 1, .h = area.y + area.h - ruler.y - 20 }, t.ink);
+    }
+}
+
+/// Fills a video clip's `area` with frames of its file: each tile shows the frame
+/// under it. Only tiles inside `visible` are drawn; until a tile's frame is
+/// decoded, the file's poster stands in.
+fn drawFilmstrip(a: *const App, c: Canvas, area: Rect, visible: Rect, track_index: usize, clip_index: usize, file: *const media.Clip, rate: model.Rate) void {
+    const timeline = a.timeline() orelse return;
+    const track = timeline.tracks.items[track_index];
+    const clip = track.clips.items[clip_index];
+    const info = file.info;
+    const aspect: f32 = if (info.width > 0 and info.height > 0) @as(f32, @floatFromInt(info.width)) / @as(f32, @floatFromInt(info.height)) else 16.0 / 9.0;
+    const tile_w: i32 = @max(16, @as(i32, @intFromFloat(@round(@as(f32, @floatFromInt(area.h)) * aspect))));
+    const thumb_w: u32 = @intFromFloat(std.math.clamp(@round(@as(f32, filmstrip.height) * aspect), 16, 320));
+    const r = a.view_layout().timeline;
+    const frames_per_tile = @as(f64, @floatFromInt(tile_w)) / a.view.zoom * track.speed;
+    const first: i32 = @max(0, @divFloor(visible.x - area.x, tile_w));
+    const last: i32 = @divFloor(@min(visible.x + visible.w, area.x + area.w) - area.x, tile_w);
+    var j = first;
+    while (j <= last) : (j += 1) {
+        const tile = Rect{ .x = area.x + j * tile_w, .y = area.y, .w = tile_w, .h = area.h };
+        // The frame under the tile's middle, or under what's left of it at the clip's end.
+        const middle = @min(tile.x + @divTrunc(tile_w, 2), area.x + area.w - 1);
+        const at = std.math.clamp(a.view.frameAt(r, middle), clip.at, track.end(clip) - 1);
+        const frame = filmstrip.snap(track.sourceFrame(clip_index, at), frames_per_tile);
+        const texture = if (a.filmstrip) |strip| strip.get(.{ .media = file.id, .frame = frame }, file.path, rate.seconds(frame), thumb_w) else null;
+        if (texture orelse file.poster) |picture| c.image(picture, tile);
     }
 }
 
