@@ -21,6 +21,8 @@ const Waveforms = @import("media/waveform.zig").Waveforms;
 const cursors = @import("ui/cursors.zig");
 const Recent = @import("project/recent.zig").Recent;
 const shortcut = @import("shortcut.zig");
+const settings_mod = @import("settings.zig");
+pub const Settings = settings_mod.Settings;
 const Rect = ui.Rect;
 const Region = layout.Region;
 
@@ -217,6 +219,10 @@ pub const App = struct {
 
     settings_open: bool = false,
     editor_field: ui.Input(512) = .{},
+    /// Preferences across projects; see settings.zig.
+    settings: Settings = .{ .allocator = allocator },
+    /// Where settings are saved, or null to keep them for this run only.
+    settings_file: ?[:0]u8 = null,
 
     pub fn init(events: Events, engine: *Engine) App {
         return .{ .events = events, .engine = engine, .library = media.Library.init(allocator), .filmstrip = Filmstrip.create(allocator) catch null, .waveforms = Waveforms.create(allocator) catch null };
@@ -233,6 +239,8 @@ pub const App = struct {
         self.recent.deinit();
         if (self.dock_file) |file| allocator.free(file);
         if (self.playback_file) |file| allocator.free(file);
+        if (self.settings_file) |file| allocator.free(file);
+        self.settings.deinit();
         if (self.texture) |t| s.SDL_DestroyTexture(t);
         self.library.deinit();
         if (self.filmstrip) |filmstrip| filmstrip.destroy();
@@ -281,7 +289,10 @@ pub const App = struct {
     pub fn createProject(self: *App, path: []const u8) void {
         var with_extension: [1024]u8 = undefined;
         const target = if (std.mem.endsWith(u8, path, project.extension)) path else std.fmt.bufPrint(&with_extension, "{s}{s}", .{ path, project.extension }) catch path;
-        document.create(allocator, target) catch {
+        const name = std.fs.path.stem(target);
+        const export_path = self.settings.exportPath(allocator, name) catch return;
+        defer allocator.free(export_path);
+        document.create(allocator, target, self.settings.projectDefaults(export_path)) catch {
             self.say(true, "Couldn't create {s}; it may already exist", .{target});
             return;
         };
@@ -991,10 +1002,46 @@ pub const App = struct {
         return @as(f32, @floatFromInt(self.progress.done.load(.monotonic))) / @as(f32, @floatFromInt(total));
     }
 
+    // --- Settings ------------------------------------------------------------
+
+    /// Reads the settings file. With `remember`, changes are saved to it.
+    pub fn loadSettings(self: *App, remember: bool) void {
+        const file = user_files.path(allocator, "settings") orelse return;
+        const saved = user_files.read(allocator, file);
+        defer if (saved) |text| allocator.free(text);
+        self.settings.deinit();
+        self.settings = Settings.parse(allocator, saved orelse "");
+        // The editor command used to have a file of its own.
+        if (self.settings.editor.len == 0) if (legacyEditor()) |legacy| {
+            defer s.SDL_free(@constCast(legacy.ptr));
+            self.settings.setText(&self.settings.editor, std.mem.trim(u8, legacy, " \t\r\n")) catch {};
+        };
+        if (remember) self.settings_file = file else allocator.free(file);
+        self.applyAppearance();
+    }
+
+    /// Writes the settings, after any change to them.
+    pub fn saveSettings(self: *const App) void {
+        const file = self.settings_file orelse return;
+        const text = self.settings.serialize() catch return;
+        defer allocator.free(text);
+        user_files.write(file, text);
+    }
+
+    /// Sets the theme from the appearance setting, following the system's when asked.
+    pub fn applyAppearance(self: *App) void {
+        self.theme = switch (self.settings.appearance) {
+            .system => systemTheme(),
+            .dark => ui.Theme.dark,
+            .light => ui.Theme.light,
+        };
+    }
+
     // --- Code editor ---------------------------------------------------------
 
-    /// The editor command saved in the settings, if any. The caller frees it with `SDL_free`.
-    pub fn savedEditor() ?[]const u8 {
+    /// The editor command from before settings had a file, if any. The caller
+    /// frees it with `SDL_free`.
+    fn legacyEditor() ?[]const u8 {
         var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
         const path = code_editor.settingsPath(&path_buffer) orelse return null;
         var size: usize = 0;
@@ -1004,9 +1051,7 @@ pub const App = struct {
 
     pub fn openInEditor(self: *App) void {
         const doc = &(self.doc orelse return);
-        const saved = savedEditor();
-        defer if (saved) |text| s.SDL_free(@constCast(text.ptr));
-        const cmd = code_editor.command(saved);
+        const cmd = code_editor.command(self.settings.editor);
         const path_env = if (std.c.getenv("PATH")) |p| std.mem.span(p) else "";
         const line = code_editor.shellCommand(allocator, cmd, doc.path, code_editor.terminal(path_env)) catch |err| {
             if (err == error.NoTerminal) return self.say(true, "{s} runs in a terminal, but none was found; set $TERMINAL", .{code_editor.program(cmd)});
@@ -1018,21 +1063,15 @@ pub const App = struct {
     }
 
     pub fn openEditorSettings(self: *App) void {
-        const saved = savedEditor();
-        defer if (saved) |text| s.SDL_free(@constCast(text.ptr));
-        self.editor_field = ui.Input(512).init(code_editor.command(saved)) catch .{};
+        self.editor_field = ui.Input(512).init(code_editor.command(self.settings.editor)) catch .{};
         self.editor_field.selectAll();
         self.settings_open = true;
     }
 
     pub fn saveEditorSettings(self: *App) void {
-        var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
-        const path = code_editor.settingsPath(&path_buffer) orelse return;
-        const dir = std.fs.path.dirname(path) orelse return;
-        var dir_buffer: [std.fs.max_path_bytes]u8 = undefined;
-        _ = s.SDL_CreateDirectory((std.fmt.bufPrintSentinel(&dir_buffer, "{s}", .{dir}, 0) catch return).ptr);
         const text = self.editor_field.value();
-        if (!s.SDL_SaveFile(path.ptr, text.ptr, text.len)) return self.say(true, "Couldn't save the editor setting", .{});
+        self.settings.setText(&self.settings.editor, std.mem.trim(u8, text, " ")) catch return;
+        self.saveSettings();
         self.settings_open = false;
         self.say(false, "Code editor set to {s}", .{code_editor.program(text)});
     }
@@ -1237,4 +1276,8 @@ pub fn exportSettings(o: project.Export) !compose.ExportSettings {
         },
         .quality = o.quality,
     };
+}
+
+pub fn systemTheme() ui.Theme {
+    return if (s.SDL_GetSystemTheme() == s.SDL_SYSTEM_THEME_LIGHT) ui.Theme.light else ui.Theme.dark;
 }

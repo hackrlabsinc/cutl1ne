@@ -13,6 +13,8 @@ const tv = @import("ui/timeline_view.zig");
 const draw = @import("draw.zig");
 const app_mod = @import("app.zig");
 const accessibility = @import("accessibility.zig");
+const Settings = @import("settings.zig").Settings;
+const keymap = @import("keymap.zig");
 const shortcut = @import("shortcut.zig");
 const Cursors = @import("ui/cursors.zig").Cursors;
 const App = app_mod.App;
@@ -55,7 +57,12 @@ fn cliNew(args: []const [:0]const u8) u8 {
     }
     if (!s.SDL_Init(0)) return 1;
     defer s.SDL_Quit();
-    document.create(allocator, args[2]) catch {
+    // New projects start from the defaults in Settings.
+    var settings = Settings.load(allocator);
+    defer settings.deinit();
+    const export_path = settings.exportPath(allocator, std.fs.path.stem(args[2])) catch return 1;
+    defer allocator.free(export_path);
+    document.create(allocator, args[2], settings.projectDefaults(export_path)) catch {
         std.debug.print("Couldn't create {s}; it may already exist.\n", .{args[2]});
         return 1;
     };
@@ -178,10 +185,6 @@ fn cliRender(args: []const [:0]const u8) u8 {
 
 // --- Editor ------------------------------------------------------------------
 
-fn systemTheme() ui.Theme {
-    return if (s.SDL_GetSystemTheme() == s.SDL_SYSTEM_THEME_LIGHT) ui.Theme.light else ui.Theme.dark;
-}
-
 fn upload(app: *App, frame: @import("engine/playback.zig").Frame) void {
     const renderer = s.SDL_GetRenderer(app.window.?) orelse return;
     if (app.texture == null or app.texture_size[0] != frame.width or app.texture_size[1] != frame.height) {
@@ -229,7 +232,7 @@ fn runEditor(args: []const [:0]const u8, capture: bool, smoke: bool) !u8 {
     surface.dragWith(&app, draggable);
     var canvas = surface.canvas();
     std.debug.print("Renderer: {s}, rounded shader: {}\n", .{ surface.rendererName(), surface.shader != null });
-    app.theme = systemTheme();
+    app.applyAppearance();
     if (capture and args.len >= 6) app.theme = if (std.mem.eql(u8, args[5], "light")) ui.Theme.light else ui.Theme.dark;
     const reduced = s.SDL_getenv("CUTL1NE_REDUCED_MOTION");
     app.reduced_motion = reduced != null and std.mem.eql(u8, std.mem.span(reduced), "1");
@@ -237,6 +240,7 @@ fn runEditor(args: []const [:0]const u8, capture: bool, smoke: bool) !u8 {
     // default panel arrangement so they look the same everywhere.
     app.loadRecent(!(capture or smoke));
     if (!(capture or smoke)) {
+        app.loadSettings(true);
         app.loadDock(true);
         app.loadPlayback(true);
     }
@@ -494,24 +498,6 @@ fn key(app: *App, code: s.SDL_Keycode, mods: u16) bool {
         app.keyboard_focus = true;
         return true;
     }
-    // Alt and Left or Right jumps back or forward, as the jump buttons do.
-    if (mods & s.SDL_KMOD_ALT != 0 and !shift and app.doc != null and !app.settings_open and (code == s.SDLK_LEFT or code == s.SDLK_RIGHT)) {
-        app.jumpBy(code == s.SDLK_RIGHT);
-        return true;
-    }
-    // Alt+Shift and an arrow docks the focused panel along that edge of the window.
-    if (mods & s.SDL_KMOD_ALT != 0 and shift and app.doc != null and !app.settings_open) {
-        const side: ui.Dock.Side = switch (code) {
-            s.SDLK_LEFT => .left,
-            s.SDLK_RIGHT => .right,
-            s.SDLK_UP => .top,
-            s.SDLK_DOWN => .bottom,
-            else => return false,
-        };
-        app.dockFocused(side);
-        app.keyboard_focus = true;
-        return true;
-    }
     if (app.settings_open) {
         switch (code) {
             s.SDLK_ESCAPE => app.settings_open = false,
@@ -524,23 +510,15 @@ fn key(app: *App, code: s.SDL_Keycode, mods: u16) bool {
         }
         return true;
     }
-    if (command) switch (code) {
-        s.SDLK_N => app.showDialog(.create),
-        s.SDLK_O => app.showDialog(.open),
-        s.SDLK_I => if (app.doc != null) app.showDialog(.import),
-        s.SDLK_E => if (shift) app.openInEditor() else app.startExport(),
-        s.SDLK_COMMA => if (app.doc != null) app.openEditorSettings(),
-        s.SDLK_Z => {
-            if (app.doc) |*doc| {
-                const changed = (if (shift) doc.redo() else doc.undo()) catch false;
-                if (changed) app.projectChanged() else app.say(false, "Nothing to {s}", .{if (shift) "redo" else "undo"});
-            }
-        },
-        s.SDLK_Y => if (app.doc) |*doc| {
-            if (doc.redo() catch false) app.projectChanged();
-        },
-        else => return false,
-    } else if (app.doc == null) {
+    // Shortcuts people can change come first; see keymap.zig.
+    if (app.settings.keymap.action(keymap.Binding.of(code, mods))) |action| {
+        if (runAction(app, action)) {
+            app.keyboard_focus = true;
+            return true;
+        }
+    }
+    if (command) return false;
+    if (app.doc == null) {
         if (!keyOnWelcome(app, code, shift)) return false;
     } else if (!keyInProject(app, code, shift)) return false;
     app.keyboard_focus = true;
@@ -586,21 +564,57 @@ fn keyOnWelcome(app: *App, code: s.SDL_Keycode, shift: bool) bool {
     return true;
 }
 
+/// Runs a shortcut's action. Returns false when it doesn't apply now, such as
+/// Cut without a project, so the key can do something else.
+fn runAction(app: *App, action: keymap.Action) bool {
+    const project_open = app.doc != null;
+    switch (action) {
+        .new_project => app.showDialog(.create),
+        .open_project => app.showDialog(.open),
+        .settings => app.openEditorSettings(),
+        else => if (!project_open) return false,
+    }
+    switch (action) {
+        .new_project, .open_project, .settings => {},
+        .import => app.showDialog(.import),
+        .export_panel => app.startExport(),
+        .edit_as_code => app.openInEditor(),
+        .undo, .redo => {
+            const doc = &app.doc.?;
+            const redo = action == .redo;
+            const changed = (if (redo) doc.redo() else doc.undo()) catch false;
+            if (changed) app.projectChanged() else app.say(false, "Nothing to {s}", .{if (redo) "redo" else "undo"});
+        },
+        .cut => app.split(),
+        // Delete acts on the timeline's selection, where the selection shows.
+        .delete => {
+            if (app.focus != .timeline and app.focus != .viewer) return false;
+            app.deleteSelected();
+        },
+        .play_pause => app.togglePlay(),
+        .play_backward => app.shuttle(false),
+        .pause => app.engine.pause(),
+        .play_forward => app.shuttle(true),
+        .jump_back, .jump_forward => app.jumpBy(action == .jump_forward),
+        .track_slower, .track_faster => app.stepSpeed(action == .track_faster),
+        .zoom_in, .zoom_out => {
+            if (app.focus != .timeline and app.focus != .viewer) return false;
+            app.zoomTimeline(app.view.xAt(app.view_layout().timeline, app.playhead), if (action == .zoom_in) 1.5 else 1.0 / 1.5);
+        },
+        .dock_left => app.dockFocused(.left),
+        .dock_right => app.dockFocused(.right),
+        .dock_top => app.dockFocused(.top),
+        .dock_bottom => app.dockFocused(.bottom),
+    }
+    return true;
+}
+
 fn keyInProject(app: *App, code: s.SDL_Keycode, shift: bool) bool {
     const fps: i64 = if (app.currentProject()) |p| p.rate.nominal() else 24;
     switch (code) {
         s.SDLK_TAB, s.SDLK_F6 => app.focus = app.focus.next(shift),
-        s.SDLK_SPACE => app.togglePlay(),
-        s.SDLK_K => app.engine.pause(),
-        s.SDLK_L => app.shuttle(true),
-        s.SDLK_J => app.shuttle(false),
-        s.SDLK_S => app.split(),
         s.SDLK_ESCAPE => {
             if (app.exporting) app.cancelExport() else app.selection = .{};
-        },
-        s.SDLK_LEFTBRACKET, s.SDLK_RIGHTBRACKET => {
-            if (!shift) return false;
-            app.stepSpeed(code == s.SDLK_RIGHTBRACKET);
         },
         else => switch (app.focus) {
             .media => switch (code) {
@@ -645,9 +659,6 @@ fn keyInProject(app: *App, code: s.SDL_Keycode, shift: bool) bool {
                     // Select the clip under the playhead on the new track, if any.
                     app.selection.clip = t.tracks.items[next].clipAt(app.playhead);
                 },
-                s.SDLK_DELETE, s.SDLK_BACKSPACE => app.deleteSelected(),
-                s.SDLK_EQUALS, s.SDLK_KP_PLUS => app.zoomTimeline(app.view.xAt(app.view_layout().timeline, app.playhead), 1.5),
-                s.SDLK_MINUS, s.SDLK_KP_MINUS => app.zoomTimeline(app.view.xAt(app.view_layout().timeline, app.playhead), 1.0 / 1.5),
                 else => return false,
             },
         },
@@ -1051,7 +1062,7 @@ fn handle(app: *App, event: *s.SDL_Event) bool {
             return true;
         },
         s.SDL_EVENT_SYSTEM_THEME_CHANGED => {
-            app.theme = systemTheme();
+            app.applyAppearance();
             return true;
         },
         s.SDL_EVENT_WINDOW_EXPOSED, s.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED, s.SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED, s.SDL_EVENT_WINDOW_FOCUS_GAINED, s.SDL_EVENT_WINDOW_FOCUS_LOST => return true,
@@ -1081,4 +1092,6 @@ test {
     _ = @import("engine/playback.zig");
     _ = @import("ui/timeline_view.zig");
     _ = @import("accessibility.zig");
+    _ = @import("keymap.zig");
+    _ = @import("settings.zig");
 }

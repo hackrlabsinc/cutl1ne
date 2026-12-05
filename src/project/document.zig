@@ -187,7 +187,7 @@ fn exists(path: [:0]const u8) bool {
 
 /// Creates a project at `path` (ending in `.c1`) with editor support files beside
 /// it: luau-lsp type definitions and settings. Existing support files are kept.
-pub fn create(allocator: std.mem.Allocator, path: []const u8) Error!void {
+pub fn create(allocator: std.mem.Allocator, path: []const u8, defaults: project.Defaults) Error!void {
     const dir = std.fs.path.dirname(path) orelse ".";
     const name = std.fs.path.stem(path);
     const dir_z = try allocator.dupeSentinel(u8, dir, 0);
@@ -196,7 +196,7 @@ pub fn create(allocator: std.mem.Allocator, path: []const u8) Error!void {
     const vscode = try std.fs.path.joinZ(allocator, &.{ dir, ".vscode" });
     defer allocator.free(vscode);
     _ = s.SDL_CreateDirectory(vscode.ptr);
-    const main = try std.fmt.allocPrint(allocator, project.template, .{ name, name });
+    const main = project.newFile(allocator, name, defaults) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.WriteFailed;
     defer allocator.free(main);
     const target = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(target);
@@ -221,14 +221,19 @@ test "a new project opens, records edits, and undoes them" {
     const dir = try std.fmt.bufPrint(&dir_buffer, "{s}/cutl1ne-doc-{d}", .{ tmp, std.c.getpid() });
     const path = try std.fmt.allocPrint(a, "{s}/Interview cut.c1", .{dir});
     defer a.free(path);
-    try create(a, path);
-    try std.testing.expectError(error.WriteFailed, create(a, path));
+    try create(a, path, .{ .width = 1280, .height = 720, .rate = .{ .num = 30000, .den = 1001 }, .export_path = "Exports/cut.mov", .video = .prores, .quality = 10 });
+    try std.testing.expectError(error.WriteFailed, create(a, path, .{}));
 
     var doc = try Document.open(a, path);
     defer doc.deinit();
     try std.testing.expect(doc.problem == null);
     try std.testing.expectEqualStrings("Interview cut", doc.current.?.name);
     try std.testing.expect(doc.timelineEditable());
+    // It starts with the defaults it was given.
+    const current = doc.current.?;
+    try std.testing.expect(current.width == 1280 and current.height == 720 and current.rate.num == 30000 and current.rate.den == 1001);
+    try std.testing.expect(current.output.video == .prores and current.output.quality == 10);
+    try std.testing.expect(std.mem.endsWith(u8, current.output.path, "/Exports/cut.mov"));
 
     const inside = try std.fmt.allocPrint(a, "{s}/media/Room Tone.wav", .{dir});
     defer a.free(inside);

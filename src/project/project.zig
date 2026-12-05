@@ -451,27 +451,51 @@ fn names(comptime E: type) []const u8 {
     return text;
 }
 
-pub const template =
-    "--!strict\n" ++
-    "-- A cutl1ne project. Edit it here or in cutl1ne; each picks up the other's changes.\n" ++
-    "-- Paths are relative to this folder.\n" ++
-    "\n" ++
-    "return cutl1ne.project({{\n" ++
-    "\tname = \"{s}\",\n" ++
-    "\twidth = 1920,\n" ++
-    "\theight = 1080,\n" ++
-    "\tfps = 24,\n" ++
-    "\tmedia = {{}},\n" ++
-    "\ttimeline = {{\n" ++
-    "\t\tvideo = {{\n" ++
-    "\t\t\t{{ clips = {{}} }},\n" ++
-    "\t\t}},\n" ++
-    "\t\taudio = {{\n" ++
-    "\t\t\t{{ clips = {{}} }},\n" ++
-    "\t\t}},\n" ++
-    "\t}},\n" ++
-    "\texport = {{ path = \"{s}.mp4\", video = \"h264\", audio = \"aac\", quality = 23 }},\n" ++
-    "}})\n";
+/// What a new project starts with: its frame and export settings. Settings
+/// supply these from the user's defaults.
+pub const Defaults = struct {
+    width: u32 = 1920,
+    height: u32 = 1080,
+    rate: model.Rate = .{ .num = 24, .den = 1 },
+    /// Relative to the project folder, or absolute; null names it after the project.
+    export_path: ?[]const u8 = null,
+    video: VideoCodec = .h264,
+    audio: AudioCodec = .aac,
+    quality: u8 = 23,
+};
+
+/// The text of a new project file named `name`. The caller frees it.
+pub fn newFile(allocator: std.mem.Allocator, name: []const u8, defaults: Defaults) ![]u8 {
+    var fps_buffer: [32]u8 = undefined;
+    const fps = if (defaults.rate.den == 1)
+        try std.fmt.bufPrint(&fps_buffer, "{d}", .{defaults.rate.num})
+    else
+        try std.fmt.bufPrint(&fps_buffer, "\"{d}/{d}\"", .{ defaults.rate.num, defaults.rate.den });
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const export_path = defaults.export_path orelse try std.fmt.bufPrint(&path_buffer, "{s}.mp4", .{name});
+    const format =
+        "--!strict\n" ++
+        "-- A cutl1ne project. Edit it here or in cutl1ne; each picks up the other's changes.\n" ++
+        "-- Paths are relative to this folder.\n" ++
+        "\n" ++
+        "return cutl1ne.project({{\n" ++
+        "\tname = \"{s}\",\n" ++
+        "\twidth = {d},\n" ++
+        "\theight = {d},\n" ++
+        "\tfps = {s},\n" ++
+        "\tmedia = {{}},\n" ++
+        "\ttimeline = {{\n" ++
+        "\t\tvideo = {{\n" ++
+        "\t\t\t{{ clips = {{}} }},\n" ++
+        "\t\t}},\n" ++
+        "\t\taudio = {{\n" ++
+        "\t\t\t{{ clips = {{}} }},\n" ++
+        "\t\t}},\n" ++
+        "\t}},\n" ++
+        "\texport = {{ path = \"{s}\", video = \"{t}\", audio = \"{t}\", quality = {d} }},\n" ++
+        "}})\n";
+    return std.fmt.allocPrint(allocator, format, .{ name, defaults.width, defaults.height, fps, export_path, defaults.video, defaults.audio, defaults.quality });
+}
 
 /// luau-lsp settings for VS Code; other editors take the same definitions file.
 pub const vscode_settings =
