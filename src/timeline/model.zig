@@ -69,8 +69,26 @@ pub const Clip = struct {
     /// The source range used, in source frames at the project rate.
     from: i64,
     to: i64,
-    /// How each property changes over the clip; see `Property`.
+    /// How each property changes over the clip; see `Property`. The clip owns
+    /// them: copy a clip with `clone`, and free it with `deinit`.
     curves: std.EnumArray(Property, Curve) = .initFill(.{}),
+
+    pub fn deinit(self: *Clip, allocator: std.mem.Allocator) void {
+        for (&self.curves.values) |*curve| curve.deinit(allocator);
+    }
+
+    pub fn clone(self: Clip, allocator: std.mem.Allocator) !Clip {
+        var copy = self;
+        copy.curves = .initFill(.{});
+        errdefer copy.deinit(allocator);
+        for (std.enums.values(Property)) |property| copy.curves.set(property, try self.curves.getPtrConst(property).clone(allocator));
+        return copy;
+    }
+
+    /// Whether two clips cover the same media at the same place, whatever their curves.
+    pub fn samePlace(self: Clip, other: Clip) bool {
+        return self.media == other.media and self.at == other.at and self.from == other.from and self.to == other.to;
+    }
 
     pub fn sourceLength(self: Clip) i64 {
         return self.to - self.from;
@@ -131,67 +149,83 @@ pub const Point = struct { frame: i64 = 0, value: f32 = 0 };
 /// Points mark the source, so cutting, trimming, moving, or speeding up a clip
 /// leaves its curve on the same pictures and sounds.
 pub const Curve = struct {
-    /// Points are kept in the clip itself, so clips copy and compare as values.
-    pub const capacity = 16;
-    len: u8 = 0,
-    points: [capacity]Point = @splat(.{}),
+    /// Sorted by frame, at most one per frame. The curve owns them: copy a
+    /// curve with `clone`, and free it with `deinit`.
+    points: std.ArrayList(Point) = .empty,
+
+    pub fn deinit(self: *Curve, allocator: std.mem.Allocator) void {
+        self.points.deinit(allocator);
+    }
+
+    pub fn clone(self: Curve, allocator: std.mem.Allocator) !Curve {
+        return .{ .points = try self.points.clone(allocator) };
+    }
 
     pub fn slice(self: *const Curve) []const Point {
-        return self.points[0..self.len];
+        return self.points.items;
     }
 
     /// A curve that holds `v` throughout.
-    pub fn constant(v: f32) Curve {
+    pub fn constant(allocator: std.mem.Allocator, v: f32) !Curve {
         var curve = Curve{};
-        curve.points[0] = .{ .value = v };
-        curve.len = 1;
+        try curve.points.append(allocator, .{ .value = v });
         return curve;
+    }
+
+    /// Makes the curve hold `v` throughout, in place of its points.
+    pub fn setConstant(self: *Curve, allocator: std.mem.Allocator, v: f32) !void {
+        self.points.clearRetainingCapacity();
+        try self.points.append(allocator, .{ .value = v });
+    }
+
+    /// The index of the first point after `frame`, found by halving.
+    pub fn after(self: *const Curve, frame: f64) usize {
+        const points = self.slice();
+        var low: usize = 0;
+        var high = points.len;
+        while (low < high) {
+            const mid = low + (high - low) / 2;
+            if (@as(f64, @floatFromInt(points[mid].frame)) <= frame) low = mid + 1 else high = mid;
+        }
+        return low;
     }
 
     pub fn at(self: *const Curve, frame: f64, default: f32) f32 {
         const points = self.slice();
         if (points.len == 0) return default;
-        if (frame <= @as(f64, @floatFromInt(points[0].frame))) return points[0].value;
-        for (points[1..], 1..) |point, i| {
-            const right: f64 = @floatFromInt(point.frame);
-            if (frame >= right) continue;
-            const before = points[i - 1];
-            const left: f64 = @floatFromInt(before.frame);
-            const t: f32 = @floatCast((frame - left) / (right - left));
-            return before.value + (point.value - before.value) * t;
-        }
-        return points[points.len - 1].value;
+        const i = self.after(frame);
+        if (i == 0) return points[0].value;
+        if (i == points.len) return points[i - 1].value;
+        const before = points[i - 1];
+        const left: f64 = @floatFromInt(before.frame);
+        const right: f64 = @floatFromInt(points[i].frame);
+        const t: f32 = @floatCast((frame - left) / (right - left));
+        return before.value + (points[i].value - before.value) * t;
     }
 
     /// Sets the value at `frame`, replacing a point already there. Returns the
-    /// point's index, or null when the curve is full.
-    pub fn set(self: *Curve, frame: i64, v: f32) ?usize {
-        var i: usize = 0;
-        while (i < self.len and self.points[i].frame < frame) i += 1;
-        if (i < self.len and self.points[i].frame == frame) {
-            self.points[i].value = v;
-            return i;
+    /// point's index.
+    pub fn set(self: *Curve, allocator: std.mem.Allocator, frame: i64, v: f32) !usize {
+        const i = self.after(@floatFromInt(frame));
+        if (i > 0 and self.points.items[i - 1].frame == frame) {
+            self.points.items[i - 1].value = v;
+            return i - 1;
         }
-        if (self.len == capacity) return null;
-        std.mem.copyBackwards(Point, self.points[i + 1 .. self.len + 1], self.points[i..self.len]);
-        self.points[i] = .{ .frame = frame, .value = v };
-        self.len += 1;
+        try self.points.insert(allocator, i, .{ .frame = frame, .value = v });
         return i;
     }
 
     pub fn remove(self: *Curve, i: usize) void {
-        if (i >= self.len) return;
-        std.mem.copyForwards(Point, self.points[i .. self.len - 1], self.points[i + 1 .. self.len]);
-        self.len -= 1;
-        self.points[self.len] = .{};
+        if (i < self.points.items.len) _ = self.points.orderedRemove(i);
     }
 
     /// Moves point `i`, keeping it between its neighbors so the order holds.
     pub fn move(self: *Curve, i: usize, frame: i64, v: f32) void {
-        if (i >= self.len) return;
-        const low = if (i > 0) self.points[i - 1].frame + 1 else std.math.minInt(i64);
-        const high = if (i + 1 < self.len) self.points[i + 1].frame - 1 else std.math.maxInt(i64);
-        self.points[i] = .{ .frame = std.math.clamp(frame, low, @max(low, high)), .value = v };
+        const points = self.points.items;
+        if (i >= points.len) return;
+        const low = if (i > 0) points[i - 1].frame + 1 else std.math.minInt(i64);
+        const high = if (i + 1 < points.len) points[i + 1].frame - 1 else std.math.maxInt(i64);
+        points[i] = .{ .frame = std.math.clamp(frame, low, @max(low, high)), .value = v };
     }
 };
 
@@ -199,7 +233,6 @@ pub const Kind = enum { video, audio };
 
 pub const default_track_height = 56;
 pub const min_track_height = 32;
-pub const max_track_height = 200;
 
 pub const Track = struct {
     kind: Kind,
@@ -211,6 +244,17 @@ pub const Track = struct {
     expanded: bool = false,
     /// Sorted by `at`, without overlaps.
     clips: std.ArrayList(Clip) = .empty,
+
+    pub fn deinit(self: *Track, allocator: std.mem.Allocator) void {
+        for (self.clips.items) |*clip| clip.deinit(allocator);
+        self.clips.deinit(allocator);
+    }
+
+    /// Removes clip `i` and frees it.
+    pub fn removeClip(self: *Track, allocator: std.mem.Allocator, i: usize) void {
+        var clip = self.clips.orderedRemove(i);
+        clip.deinit(allocator);
+    }
 
     /// Timeline frames a clip occupies at this track's speed.
     pub fn length(self: Track, clip: Clip) i64 {
@@ -258,12 +302,13 @@ pub const Track = struct {
         if (t <= clip.at or t >= self.end(clip)) return false;
         const cut = clip.from + @as(i64, @intFromFloat(@round(@as(f64, @floatFromInt(t - clip.at)) * self.speed)));
         if (cut <= clip.from or cut >= clip.to) return false;
-        self.clips.items[i].to = cut;
         // The second half keeps everything else, its curves included.
-        var second = clip;
+        var second = try clip.clone(allocator);
+        errdefer second.deinit(allocator);
         second.at = t;
         second.from = cut;
         try self.clips.insert(allocator, i + 1, second);
+        self.clips.items[i].to = cut;
         return true;
     }
 
@@ -293,7 +338,7 @@ pub const Timeline = struct {
     tracks: std.ArrayList(Track) = .empty,
 
     pub fn deinit(self: *Timeline, allocator: std.mem.Allocator) void {
-        for (self.tracks.items) |*track| track.clips.deinit(allocator);
+        for (self.tracks.items) |*track| track.deinit(allocator);
         self.tracks.deinit(allocator);
     }
 
@@ -303,8 +348,10 @@ pub const Timeline = struct {
         for (self.tracks.items) |track| {
             var t = track;
             t.clips = .empty;
-            try t.clips.appendSlice(allocator, track.clips.items);
             try copy.tracks.append(allocator, t);
+            const clips = &copy.tracks.items[copy.tracks.items.len - 1].clips;
+            try clips.ensureTotalCapacity(allocator, track.clips.items.len);
+            for (track.clips.items) |clip| clips.appendAssumeCapacity(try clip.clone(allocator));
         }
         return copy;
     }
@@ -435,7 +482,7 @@ test "times parse from timecode and units and format as timecode" {
 test "splitting and speed keep clips exact" {
     const a = std.testing.allocator;
     var track = Track{ .kind = .video };
-    defer track.clips.deinit(a);
+    defer track.deinit(a);
     try track.clips.append(a, .{ .media = 0, .at = 0, .from = 48, .to = 288 });
     try track.clips.append(a, .{ .media = 1, .at = 240, .from = 0, .to = 96 });
     try std.testing.expect(try track.split(a, 0, 100));
@@ -455,7 +502,7 @@ test "changing speed keeps touching clips touching, never overlapping" {
     // Three touching clips, then one after a gap: the clips that made a
     // project at 0.75× unreadable.
     var track = Track{ .kind = .video };
-    defer track.clips.deinit(a);
+    defer track.deinit(a);
     try track.clips.append(a, .{ .media = 0, .at = 0, .from = 0, .to = 350 });
     try track.clips.append(a, .{ .media = 0, .at = 350, .from = 350, .to = 1483 });
     try track.clips.append(a, .{ .media = 0, .at = 1483, .from = 1531, .to = 1854 });
@@ -476,39 +523,76 @@ test "changing speed keeps touching clips touching, never overlapping" {
 }
 
 test "curves hold before and after their points and glide between them" {
+    const a = std.testing.allocator;
     var curve = Curve{};
+    defer curve.deinit(a);
     try std.testing.expectEqual(@as(f32, 0.7), curve.at(10, 0.7));
-    _ = curve.set(100, 1);
+    _ = try curve.set(a, 100, 1);
     try std.testing.expectEqual(@as(f32, 1), curve.at(0, 0.7));
-    _ = curve.set(200, 0);
-    _ = curve.set(50, 0.5);
-    try std.testing.expectEqual(@as(usize, 3), curve.len);
-    try std.testing.expectEqual(@as(i64, 50), curve.points[0].frame);
+    _ = try curve.set(a, 200, 0);
+    _ = try curve.set(a, 50, 0.5);
+    try std.testing.expectEqual(@as(usize, 3), curve.slice().len);
+    try std.testing.expectEqual(@as(i64, 50), curve.slice()[0].frame);
     try std.testing.expectEqual(@as(f32, 0.75), curve.at(75, 0));
     try std.testing.expectEqual(@as(f32, 0.5), curve.at(150, 0));
+    try std.testing.expectEqual(@as(f32, 1), curve.at(100, 0));
     try std.testing.expectEqual(@as(f32, 0), curve.at(1000, 1));
     // Setting a point where one is replaces it.
-    _ = curve.set(100, 0.2);
-    try std.testing.expect(curve.len == 3 and curve.points[1].value == 0.2);
+    _ = try curve.set(a, 100, 0.2);
+    try std.testing.expect(curve.slice().len == 3 and curve.slice()[1].value == 0.2);
     // Points stay between their neighbors.
     curve.move(1, 500, 0.3);
-    try std.testing.expectEqual(@as(i64, 199), curve.points[1].frame);
+    try std.testing.expectEqual(@as(i64, 199), curve.slice()[1].frame);
     curve.remove(0);
-    try std.testing.expect(curve.len == 2 and curve.points[0].frame == 199);
-    try std.testing.expectEqual(@as(f32, 0.4), Curve.constant(0.4).at(12345, 1));
-    // A full curve takes no more points, but can still change the ones it has.
-    var full = Curve{};
-    for (0..Curve.capacity) |i| _ = full.set(@intCast(i * 10), 1);
-    try std.testing.expect(full.set(5, 0) == null and full.set(10, 0) != null);
+    try std.testing.expect(curve.slice().len == 2 and curve.slice()[0].frame == 199);
+    var constant = try Curve.constant(a, 0.4);
+    defer constant.deinit(a);
+    try std.testing.expectEqual(@as(f32, 0.4), constant.at(12345, 1));
+}
+
+test "curves take any number of points, in any order" {
+    const a = std.testing.allocator;
+    var curve = Curve{};
+    defer curve.deinit(a);
+    // Out of order, as hand-edited files and clicks can be.
+    var frame: i64 = 0;
+    for (0..10_000) |i| {
+        frame = @intCast((i * 7919) % 10_000);
+        _ = try curve.set(a, frame * 2, @floatFromInt(@mod(frame, 2)));
+    }
+    try std.testing.expectEqual(@as(usize, 10_000), curve.slice().len);
+    for (curve.slice()[1..], curve.slice()[0 .. curve.slice().len - 1]) |point, before| try std.testing.expect(point.frame > before.frame);
+    try std.testing.expectEqual(@as(f32, 0.5), curve.at(1, 0));
+    try std.testing.expectEqual(@as(f32, 0.5), curve.at(19_997, 0));
+}
+
+test "copied timelines own their curves" {
+    const a = std.testing.allocator;
+    var timeline = Timeline{};
+    defer timeline.deinit(a);
+    try timeline.tracks.append(a, .{ .kind = .audio });
+    var clip = Clip{ .media = 0, .at = 0, .from = 0, .to = 100 };
+    for (0..100) |i| _ = try clip.curves.getPtr(.volume).set(a, @intCast(i), 1);
+    try timeline.tracks.items[0].clips.append(a, clip);
+    var copy = try timeline.clone(a);
+    defer copy.deinit(a);
+    // Changing the copy, as an edit does to the draft, leaves the original as it was.
+    _ = try copy.tracks.items[0].clips.items[0].curves.getPtr(.volume).set(a, 50, 0);
+    copy.tracks.items[0].removeClip(a, 0);
+    try std.testing.expectEqual(@as(f32, 1), timeline.tracks.items[0].clips.items[0].value(.volume, 50));
+    // Cutting gives each half its own copy.
+    _ = try timeline.split(a, 40, null);
+    _ = try timeline.tracks.items[0].clips.items[1].curves.getPtr(.volume).set(a, 60, 0);
+    try std.testing.expectEqual(@as(f32, 1), timeline.tracks.items[0].clips.items[0].value(.volume, 60));
 }
 
 test "a clip's curve stays on its source when the clip is cut or its track sped up" {
     const a = std.testing.allocator;
     var track = Track{ .kind = .audio };
-    defer track.clips.deinit(a);
+    defer track.deinit(a);
     var clip = Clip{ .media = 0, .at = 0, .from = 0, .to = 200 };
-    _ = clip.curves.getPtr(.volume).set(150, 0);
-    _ = clip.curves.getPtr(.volume).set(50, 1);
+    _ = try clip.curves.getPtr(.volume).set(a, 150, 0);
+    _ = try clip.curves.getPtr(.volume).set(a, 50, 1);
     try track.clips.append(a, clip);
     try std.testing.expect(try track.split(a, 0, 100));
     track.setSpeed(2);

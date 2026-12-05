@@ -335,7 +335,7 @@ fn runEditor(args: []const [:0]const u8, capture: bool, smoke: bool) !u8 {
                 app.seek(@intFromFloat(@round(set.value)));
             } else if (app.selectedClipKind()) |kind| {
                 const properties = model.Property.of(kind);
-                const i = set.id - accessibility.ids.property;
+                const i = accessibility.ids.index(set.id);
                 if (i < properties.len) app.setProperty(properties[i], @floatCast(set.value / 100));
             }
             accessibility.pending_value = null;
@@ -415,22 +415,25 @@ fn actOn(app: *App, id: c_uint) void {
         ids.new_project => app.showDialog(.create),
         ids.open_project => app.showDialog(.open),
         ids.import => app.showDialog(.import),
-        ids.menu_item...ids.menu_item + 9 => app.chooseMenu(id - ids.menu_item),
         else => {
-            if (id >= ids.recent and id < ids.recent + app.recent.paths.items.len) {
-                app.openRecent(id - ids.recent);
-            } else if (id >= ids.speed and id < ids.speed + app_mod.speeds.len) {
-                if (app.selection.track) |t| app.setSpeed(t, app_mod.speeds[id - ids.speed]);
-            } else if (id >= ids.media_item and id < ids.clip) {
-                app.bin.select(draw.binRect(app), id - ids.media_item);
-                app.selection = .{};
-                app.focus = .media;
-            } else if (id >= ids.clip) {
-                const track = (id - ids.clip) / 100;
-                const clip = (id - ids.clip) % 100;
-                app.selection = .{ .track = track, .clip = clip };
-                app.focus = .timeline;
-                if (app.timeline()) |t| app.seek(t.tracks.items[track].clips.items[clip].at);
+            const i = ids.index(id);
+            switch (ids.group(id) orelse return) {
+                .control, .panel, .property => {},
+                .menu_item => if (i < app.menu.labels.len) app.chooseMenu(i),
+                .recent => if (i < app.recent.paths.items.len) app.openRecent(i),
+                .speed => if (i < app_mod.speeds.len) if (app.selection.track) |t| app.setSpeed(t, app_mod.speeds[i]),
+                .media_item => {
+                    app.bin.select(draw.binRect(app), i);
+                    app.selection = .{};
+                    app.focus = .media;
+                },
+                .clip => {
+                    const t = app.timeline() orelse return;
+                    const found = ids.clipOf(t.*, id) orelse return;
+                    app.selection = .{ .track = found.track, .clip = found.clip };
+                    app.focus = .timeline;
+                    app.seek(t.tracks.items[found.track].clips.items[found.clip].at);
+                },
             }
         },
     }
@@ -470,12 +473,6 @@ fn activateControl(app: *App, control: Control) void {
         .new_project => app.showDialog(.create),
         .open_project => app.showDialog(.open),
     }
-}
-
-/// Track indexes in the order Up and Down move through them.
-fn trackOrder(app: *const App, buffer: []usize) []usize {
-    const t = app.timeline() orelse return buffer[0..0];
-    return tv.View.order(t.*, buffer);
 }
 
 fn key(app: *App, code: s.SDL_Keycode, mods: u16) bool {
@@ -638,16 +635,15 @@ fn keyInProject(app: *App, code: s.SDL_Keycode, shift: bool) bool {
                 s.SDLK_HOME => app.seek(0),
                 s.SDLK_END => app.seek(app.duration()),
                 s.SDLK_UP, s.SDLK_DOWN => {
-                    var buffer: [64]usize = undefined;
-                    const order = trackOrder(app, &buffer);
-                    if (order.len == 0) return true;
-                    const current = for (order, 0..) |t, i| {
-                        if (app.selection.track == t) break i;
-                    } else null;
-                    const next = if (current) |c| (if (code == s.SDLK_UP) c -| 1 else @min(c + 1, order.len - 1)) else 0;
-                    app.selection = .{ .track = order[next] };
+                    const t = app.timeline() orelse return true;
+                    // Up and Down move through tracks as shown, stopping at the ends.
+                    const current = if (app.selection.track) |c| (if (c < t.tracks.items.len) c else null) else null;
+                    const moved = if (current) |c| tv.View.neighbor(t.*, c, code == s.SDLK_UP) else null;
+                    var tracks = tv.View.order(t.*);
+                    const next = moved orelse current orelse tracks.next() orelse return true;
+                    app.selection = .{ .track = next };
                     // Select the clip under the playhead on the new track, if any.
-                    if (app.timeline()) |t| app.selection.clip = t.tracks.items[order[next]].clipAt(app.playhead);
+                    app.selection.clip = t.tracks.items[next].clipAt(app.playhead);
                 },
                 s.SDLK_DELETE, s.SDLK_BACKSPACE => app.deleteSelected(),
                 s.SDLK_EQUALS, s.SDLK_KP_PLUS => app.zoomTimeline(app.view.xAt(app.view_layout().timeline, app.playhead), 1.5),
@@ -860,7 +856,7 @@ fn motion(app: *App, x: i32, y: i32) bool {
         .media => {},
         .resize => |rs| {
             var d = &(app.draft orelse return false);
-            d.tracks.items[rs.track].height = std.math.clamp(rs.height + y - rs.y, model.min_track_height, model.max_track_height);
+            d.tracks.items[rs.track].height = @max(model.min_track_height, rs.height + y - rs.y);
         },
         .move => |*mv| {
             var d = &(app.draft orelse return false);
@@ -922,7 +918,13 @@ fn motion(app: *App, x: i32, y: i32) bool {
                     if (limit > 0) clip.to = @min(clip.to, limit);
                 };
             }
-            if (track.fits(clip, tr.clip)) track.clips.items[tr.clip] = clip;
+            // Only the times change; the draft's clip keeps its own curves.
+            if (track.fits(clip, tr.clip)) {
+                const target = &track.clips.items[tr.clip];
+                target.at = clip.at;
+                target.from = clip.from;
+                target.to = clip.to;
+            }
         },
     }
     // The engine gets the draft once per frame, not once per pointer event.
@@ -954,7 +956,7 @@ fn release(app: *App, x: i32, y: i32) void {
             };
         },
         .move => |mv| {
-            const unchanged = app.draft != null and std.meta.eql(app.draft.?.tracks.items[mv.current_track].clips.items[mv.clip], mv.original) and mv.current_track == mv.track;
+            const unchanged = app.draft != null and app.draft.?.tracks.items[mv.current_track].clips.items[mv.clip].samePlace(mv.original) and mv.current_track == mv.track;
             app.endDraft(!unchanged);
         },
         .trim, .resize, .point, .slider => app.endDraft(true),
@@ -1078,4 +1080,5 @@ test {
     _ = @import("code_editor.zig");
     _ = @import("engine/playback.zig");
     _ = @import("ui/timeline_view.zig");
+    _ = @import("accessibility.zig");
 }

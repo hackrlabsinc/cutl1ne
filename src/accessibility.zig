@@ -13,8 +13,9 @@ const app_mod = @import("app.zig");
 const App = app_mod.App;
 const Region = layout.Region;
 
+/// Action IDs: single controls have small fixed IDs, and each list of items
+/// has its own group in the top byte, with the item's index below it.
 pub const ids = struct {
-    pub const panel = 1; // 1–4
     pub const code = 20;
     pub const export_project = 21;
     pub const play = 22;
@@ -28,13 +29,73 @@ pub const ids = struct {
     pub const jump_back = 31;
     pub const jump_forward = 32;
     pub const speed_menu = 33;
-    pub const speed = 40; // 40–48
-    pub const menu_item = 50; // 50–59, the open menu's items
-    pub const property = 70; // 70–79, the selected clip's property sliders
-    pub const recent = 60; // 60–75, one per recent project
-    pub const media_item = 100; // one per media file
-    pub const clip = 1000; // 1000 + track × 100 + clip
+
+    pub const Group = enum(u8) {
+        control = 0,
+        panel,
+        /// The Inspector's speed choices.
+        speed,
+        /// The open menu's items.
+        menu_item,
+        /// The selected clip's property sliders.
+        property,
+        recent,
+        media_item,
+        /// Every clip, numbered across the tracks in order.
+        clip,
+    };
+
+    const index_bits = 24;
+
+    pub fn of(group_: Group, index_: usize) c_uint {
+        const low: c_uint = @truncate(index_);
+        return @as(c_uint, @backingInt(group_)) << index_bits | (low & ((1 << index_bits) - 1));
+    }
+
+    pub fn group(id: c_uint) ?Group {
+        return std.enums.fromInt(Group, id >> index_bits);
+    }
+
+    pub fn index(id: c_uint) usize {
+        return id & ((1 << index_bits) - 1);
+    }
+
+    /// The ID of clip `ci` on track `ti`.
+    pub fn clip(timeline: model.Timeline, ti: usize, ci: usize) c_uint {
+        var n = ci;
+        for (timeline.tracks.items[0..ti]) |track| n += track.clips.items.len;
+        return of(.clip, n);
+    }
+
+    /// The track and clip a clip ID names, if it's still there.
+    pub fn clipOf(timeline: model.Timeline, id: c_uint) ?struct { track: usize, clip: usize } {
+        var n = index(id);
+        for (timeline.tracks.items, 0..) |track, ti| {
+            if (n < track.clips.items.len) return .{ .track = ti, .clip = n };
+            n -= track.clips.items.len;
+        }
+        return null;
+    }
 };
+
+test "IDs keep groups apart however many items there are" {
+    try std.testing.expectEqual(ids.Group.recent, ids.group(ids.of(.recent, 70)).?);
+    try std.testing.expectEqual(ids.Group.property, ids.group(ids.of(.property, 0)).?);
+    try std.testing.expectEqual(@as(usize, 123_456), ids.index(ids.of(.media_item, 123_456)));
+    try std.testing.expectEqual(ids.Group.control, ids.group(ids.play).?);
+    const a = std.testing.allocator;
+    var timeline = model.Timeline{};
+    defer timeline.deinit(a);
+    for (0..3) |_| {
+        var track = model.Track{ .kind = .video };
+        for (0..150) |i| try track.clips.append(a, .{ .media = 0, .at = @intCast(i * 10), .from = 0, .to = 10 });
+        try timeline.tracks.append(a, track);
+    }
+    const found = ids.clipOf(timeline, ids.clip(timeline, 2, 120)).?;
+    try std.testing.expect(found.track == 2 and found.clip == 120);
+    try std.testing.expect(ids.clip(timeline, 0, 149) != ids.clip(timeline, 1, 49));
+    try std.testing.expect(ids.clipOf(timeline, ids.of(.clip, 450)) == null);
+}
 
 /// Accessibility actions queued for the UI thread.
 pub var pending: std.ArrayList(c_uint) = .empty;
@@ -114,7 +175,7 @@ pub const Accessibility = struct {
                 const list = b.node(w, app.recent_list.node(), 0);
                 if (rebuild) self.top.append(std.heap.c_allocator, list) catch {};
                 for (app.recent.paths.items, 0..) |path, i| {
-                    const n = b.node(list, app.recent_list.child(i, sentinel(std.fs.path.stem(path)), kb and app.welcome_focus == 2), @intCast(ids.recent + i));
+                    const n = b.node(list, app.recent_list.child(i, sentinel(std.fs.path.stem(path)), kb and app.welcome_focus == 2), ids.of(.recent, i));
                     access.chez_description(n, path);
                 }
             }
@@ -134,14 +195,14 @@ pub const Accessibility = struct {
                 .inspector => app.selection.track == null or app.selection.clip != null,
                 .timeline => app.selection.track == null,
             };
-            panels[i] = b.node(w, .{ .name = region.title(), .role = .tab_panel, .disabled = false, .focused = kb and app.focus == region and owns }, @intCast(ids.panel + i));
+            panels[i] = b.node(w, .{ .name = region.title(), .role = .tab_panel, .disabled = false, .focused = kb and app.focus == region and owns }, ids.of(.panel, i));
             if (rebuild) self.top.append(std.heap.c_allocator, panels[i]) catch {};
         }
 
         _ = b.node(panels[0], .{ .name = "Import", .role = .button, .disabled = false, .focused = false }, ids.import);
         const bin = b.node(panels[0], app.bin.node(), 0);
         for (p.media, 0..) |m, i| {
-            const n = b.node(bin, app.bin.child(i, sentinel(m.name), kb and app.focus == .media), @intCast(ids.media_item + i));
+            const n = b.node(bin, app.bin.child(i, sentinel(m.name), kb and app.focus == .media), ids.of(.media_item, i));
             var d: [96]u8 = undefined;
             access.chez_description(n, describeMedia(app, m.path, &d));
         }
@@ -175,18 +236,18 @@ pub const Accessibility = struct {
             const range = property.range();
             const value = app.inspectedValue(property) orelse continue;
             const slider = ui.AccessibleNode{ .name = property.label(), .role = .slider, .disabled = false, .focused = kb and app.focus == .inspector and app.inspector_property == i, .range = .{ .min = range[0] * 100, .max = range[1] * 100, .value = @round(value * 100) }, .increment = 5 };
-            _ = b.node(panels[2], slider, @intCast(ids.property + i));
+            _ = b.node(panels[2], slider, ids.of(.property, i));
         };
         if (info.mode == .track) for (app_mod.speeds, 0..) |speed, i| {
             var label: [16]u8 = undefined;
             const active = @abs(info.speed - speed) < 1e-6;
-            _ = b.node(panels[2], .{ .name = std.fmt.bufPrintSentinel(&label, "{d}× speed", .{speed}, 0) catch "speed", .role = .radio, .disabled = false, .pressed = active, .focused = kb and app.focus == .inspector and active }, @intCast(ids.speed + i));
+            _ = b.node(panels[2], .{ .name = std.fmt.bufPrintSentinel(&label, "{d}× speed", .{speed}, 0) catch "speed", .role = .radio, .disabled = false, .pressed = active, .focused = kb and app.focus == .inspector and active }, ids.of(.speed, i));
         };
 
         _ = b.node(panels[3], .{ .name = "Add video track", .role = .button, .disabled = false, .focused = false }, ids.add_video);
         _ = b.node(panels[3], .{ .name = "Add audio track", .role = .button, .disabled = false, .focused = false }, ids.add_audio);
-        var order: [64]usize = undefined;
-        for (tv.View.order(timeline.*, &order)) |ti| {
+        var order = tv.View.order(timeline.*);
+        while (order.next()) |ti| {
             const track = timeline.tracks.items[ti];
             var label: [8]u8 = undefined;
             const selected_track = app.selection.track == ti and app.selection.clip == null;
@@ -195,7 +256,7 @@ pub const Accessibility = struct {
             access.chez_description(group, std.fmt.bufPrintSentinel(&d, "{s} track, {d}× speed, {d} clips", .{ if (track.kind == .video) "Video" else "Audio", track.speed, track.clips.items.len }, 0) catch "");
             for (track.clips.items, 0..) |clip, ci| {
                 const chosen = app.selection.track == ti and app.selection.clip == ci;
-                const n = b.node(group, .{ .name = sentinel(p.media[clip.media].name), .role = .option, .disabled = false, .selected = chosen, .focused = kb and app.focus == .timeline and chosen }, @intCast(ids.clip + ti * 100 + ci));
+                const n = b.node(group, .{ .name = sentinel(p.media[clip.media].name), .role = .option, .disabled = false, .selected = chosen, .focused = kb and app.focus == .timeline and chosen }, ids.clip(timeline.*, ti, ci));
                 var at: [16]u8 = undefined;
                 var len: [16]u8 = undefined;
                 var cd: [80]u8 = undefined;
@@ -206,7 +267,7 @@ pub const Accessibility = struct {
             const menu = b.node(w, .{ .name = app.menuName(), .role = .menu, .disabled = false, .focused = false }, 0);
             if (rebuild) self.top.append(std.heap.c_allocator, menu) catch {};
             for (app.menu.labels, 0..) |label, i| {
-                _ = b.node(menu, .{ .name = label, .role = .menu_item, .disabled = false, .focused = app.menu.active == i }, @intCast(ids.menu_item + i));
+                _ = b.node(menu, .{ .name = label, .role = .menu_item, .disabled = false, .focused = app.menu.active == i }, ids.of(.menu_item, i));
             }
         }
     }
@@ -217,9 +278,7 @@ pub const Accessibility = struct {
     }
 
     fn status(self: *Accessibility, b: *Builder, parent: *access.Node, text: []const u8) void {
-        var buffer: [256]u8 = undefined;
-        const name = std.fmt.bufPrintSentinel(&buffer, "{s}", .{text}, 0) catch "";
-        self.topNode(b, parent, .{ .name = name, .role = .notification, .disabled = false, .focused = false }, 0);
+        self.topNode(b, parent, .{ .name = sentinel(text), .role = .notification, .disabled = false, .focused = false }, 0);
     }
 
     fn activate(_: *anyopaque, id: c_uint) callconv(.c) bool {
@@ -229,7 +288,7 @@ pub const Accessibility = struct {
     }
 
     fn setValue(_: *anyopaque, id: c_uint, value: f64) callconv(.c) void {
-        if (id != ids.playhead and !(id >= ids.property and id < ids.property + 10)) return;
+        if (id != ids.playhead and ids.group(id) != .property) return;
         pending_value = .{ .id = id, .value = value };
         wake();
     }
@@ -242,14 +301,21 @@ pub const Accessibility = struct {
     }
 };
 
+/// `text` with a terminating zero, for a node's name, which the bridge copies.
+/// A few buffers take turns, so several names can be in use in one call; each
+/// grows to fit and keeps its size.
 fn sentinel(text: []const u8) [:0]const u8 {
     const Static = struct {
-        var buffers: [16][256]u8 = undefined;
+        var buffers: [16]std.ArrayList(u8) = @splat(.empty);
         var next: usize = 0;
     };
     const buffer = &Static.buffers[Static.next];
     Static.next = (Static.next + 1) % Static.buffers.len;
-    return std.fmt.bufPrintSentinel(buffer, "{s}", .{text}, 0) catch "";
+    buffer.clearRetainingCapacity();
+    buffer.ensureTotalCapacity(std.heap.c_allocator, text.len + 1) catch return "";
+    buffer.appendSliceAssumeCapacity(text);
+    buffer.appendAssumeCapacity(0);
+    return buffer.items[0..text.len :0];
 }
 
 fn describeMedia(app: *const App, path: []const u8, buffer: []u8) [:0]const u8 {

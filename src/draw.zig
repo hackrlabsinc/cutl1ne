@@ -519,8 +519,8 @@ fn drawTimeline(a: *const App, c: Canvas) void {
     const area = tv.View.trackArea(r);
     const tracks_clip = c.clipTo(area);
     defer tracks_clip.unclip(c);
-    var order_buffer: [64]usize = undefined;
-    for (tv.View.order(timeline.*, &order_buffer)) |ti| {
+    var tracks = tv.View.order(timeline.*);
+    while (tracks.next()) |ti| {
         const track = timeline.tracks.items[ti];
         const row = view.row(r, timeline.*, ti);
         if (row.y + row.h < area.y or row.y > area.y + area.h) continue;
@@ -578,7 +578,8 @@ fn drawTimeline(a: *const App, c: Canvas) void {
             };
         }
     }
-    for (tv.View.order(timeline.*, &order_buffer)) |ti| drawProperties(a, tracks_clip, r, timeline, ti, area);
+    var expanded = tv.View.order(timeline.*);
+    while (expanded.next()) |ti| drawProperties(a, tracks_clip, r, timeline, ti, area);
     // Screen readers hear "Add video track" and "Add audio track"; see accessibility.zig.
     for ([_]model.Kind{ .video, .audio }) |kind| {
         // Named for the track it adds; screen readers hear "Add video track".
@@ -636,6 +637,9 @@ fn drawProperties(a: *const App, c: Canvas, r: Rect, timeline: *const model.Time
     }
 }
 
+/// The line `drawCurve` draws, kept between frames so drawing doesn't allocate.
+var curve_line: std.ArrayList([2]f32) = .empty;
+
 /// A clip's curve in a property lane: a tinted area under an anti-aliased
 /// line, with a dot at each point. The curve is straight between points, so
 /// the line runs from the clip's visible start through each point to its
@@ -649,24 +653,28 @@ fn drawCurve(a: *const App, c: Canvas, r: Rect, lane: Rect, visible: Rect, track
     const curve = clip.curves.getPtrConst(property);
     const color = kindColor(track.kind);
     const default = property.default();
-    var line: [model.Curve.capacity + 2][2]f32 = undefined;
-    var n: usize = 0;
-    line[n] = .{ x0, tv.View.curveHeight(lane, property, curve.at(a.view.sourceFrameAt(r, track, clip, x0), default)) };
-    n += 1;
-    for (curve.slice()) |point| {
+    const points = curve.slice();
+    // Only the points in view: from the first after the visible start to the
+    // first past the visible end.
+    const first = curve.after(a.view.sourceFrameAt(r, track, clip, x0));
+    const last = curve.after(a.view.sourceFrameAt(r, track, clip, x1));
+    curve_line.clearRetainingCapacity();
+    curve_line.ensureTotalCapacity(std.heap.c_allocator, last - first + 2) catch return;
+    curve_line.appendAssumeCapacity(.{ x0, tv.View.curveHeight(lane, property, curve.at(a.view.sourceFrameAt(r, track, clip, x0), default)) });
+    for (points[first..last]) |point| {
         const x = a.view.sourceX(r, track, clip, @floatFromInt(point.frame));
-        if (x <= x0 or x >= x1) continue;
-        line[n] = .{ x, tv.View.curveHeight(lane, property, point.value) };
-        n += 1;
+        curve_line.appendAssumeCapacity(.{ std.math.clamp(x, x0, x1), tv.View.curveHeight(lane, property, point.value) });
     }
-    line[n] = .{ x1, tv.View.curveHeight(lane, property, curve.at(a.view.sourceFrameAt(r, track, clip, x1), default)) };
-    n += 1;
+    curve_line.appendAssumeCapacity(.{ x1, tv.View.curveHeight(lane, property, curve.at(a.view.sourceFrameAt(r, track, clip, x1), default)) });
     var area = c;
     area.opacity *= 0.3;
-    area.fillUnder(line[0..n], @floatFromInt(lane.y + lane.h - 3), color);
-    c.polyline(line[0..n], 1.5, ui.blend(color, 0xffffff, if (curve.len == 0) 0.2 else 0.55));
+    area.fillUnder(curve_line.items, @floatFromInt(lane.y + lane.h - 3), color);
+    c.polyline(curve_line.items, 1.5, ui.blend(color, 0xffffff, if (points.len == 0) 0.2 else 0.55));
     const dragged: ?usize = if (a.drag == .point and a.drag.point.track == ti and a.drag.point.clip == ci and a.drag.point.property == property) a.drag.point.index else null;
-    for (curve.slice(), 0..) |point, i| {
+    // Dots reach a little past the edges, so a point just out of view still shows half.
+    const dots_from = curve.after(a.view.sourceFrameAt(r, track, clip, x0 - 6));
+    const dots_to = curve.after(a.view.sourceFrameAt(r, track, clip, x1 + 6));
+    for (points[dots_from -| 1..dots_to], dots_from -| 1..) |point, i| {
         const px = a.view.pointX(r, track, clip, @floatFromInt(point.frame));
         const py = tv.View.curveY(lane, property, point.value);
         const size: i32 = if (dragged == i) 10 else 8;

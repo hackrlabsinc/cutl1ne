@@ -211,8 +211,7 @@ pub const App = struct {
     export_message: [256]u8 = @splat(0),
     export_thread: ?std.Thread = null,
 
-    status: [256]u8 = @splat(0),
-    status_len: usize = 0,
+    status: std.ArrayList(u8) = .empty,
     status_until: u64 = 0,
     status_error: bool = false,
 
@@ -229,6 +228,7 @@ pub const App = struct {
             t.join();
         }
         if (self.draft) |*d| d.deinit(allocator);
+        self.status.deinit(allocator);
         if (self.doc) |*d| d.deinit();
         self.recent.deinit();
         if (self.dock_file) |file| allocator.free(file);
@@ -357,16 +357,16 @@ pub const App = struct {
     // --- Status line ---------------------------------------------------------
 
     pub fn say(self: *App, is_error: bool, comptime format: []const u8, args: anytype) void {
-        const text = std.fmt.bufPrint(&self.status, format, args) catch self.status[0..];
-        self.status_len = text.len;
+        self.status.clearRetainingCapacity();
+        self.status.print(allocator, format, args) catch {};
         self.status_error = is_error;
         self.status_until = s.SDL_GetTicks() + (if (is_error) @as(u64, 8000) else 4000);
     }
 
     pub fn statusText(self: *const App) ?[]const u8 {
         if (self.doc) |*doc| if (doc.problem) |problem| return problem;
-        if (self.status_len == 0 or s.SDL_GetTicks() > self.status_until) return null;
-        return self.status[0..self.status_len];
+        if (self.status.items.len == 0 or s.SDL_GetTicks() > self.status_until) return null;
+        return self.status.items;
     }
 
     fn explain(self: *App, err: anyerror) void {
@@ -503,7 +503,7 @@ pub const App = struct {
         const track = self.selection.track orelse return;
         const clip = self.selection.clip orelse return self.deleteTrack(track);
         var next = self.editable() orelse return;
-        _ = next.tracks.items[track].clips.orderedRemove(clip);
+        next.tracks.items[track].removeClip(allocator, clip);
         self.commit(&next);
         self.selection.clip = null;
     }
@@ -517,7 +517,7 @@ pub const App = struct {
         defer allocator.free(name);
         var removed = next.tracks.orderedRemove(track);
         const clips = removed.clips.items.len;
-        removed.clips.deinit(allocator);
+        removed.deinit(allocator);
         self.commit(&next);
         self.selection = .{};
         if (clips == 0) self.say(false, "Deleted {s}", .{name}) else self.say(false, "Deleted {s} and its {d} clip{s}", .{ name, clips, if (clips == 1) "" else "s" });
@@ -748,15 +748,15 @@ pub const App = struct {
             const r = self.view_layout().timeline;
             const lane = self.view.propertyRow(r, self.draft.?, track, propertyIndex(t.kind, property));
             // The first point of a curve sets the clip's whole value; keep where it was.
-            break :blk curve.set(self.view.sourceAt(r, t, c.*, x), View.valueAt(lane, property, y)) orelse {
+            break :blk curve.set(allocator, self.view.sourceAt(r, t, c.*, x), View.valueAt(lane, property, y)) catch {
                 self.endDraft(false);
-                return self.say(true, "A clip's {s} curve holds at most {d} points", .{ property.label(), model.Curve.capacity });
+                return self.say(true, "Not enough memory to add a point", .{});
             };
         };
         self.selection = .{ .track = track, .clip = clip };
         self.drag = .{ .point = .{ .track = track, .clip = clip, .property = property, .index = index } };
         self.draft_changed = true;
-        self.sayValue(property, curve.points[index].value);
+        self.sayValue(property, curve.slice()[index].value);
     }
 
     /// Moves the dragged point to (x, y), within its clip and between its neighbors.
@@ -814,14 +814,14 @@ pub const App = struct {
         const curve = target.tracks.items[ti].clips.items[ci].curves.getPtr(property);
         const range = property.range();
         const value = std.math.clamp(v, range[0], range[1]);
-        if (curve.len <= 1) {
-            curve.* = model.Curve.constant(value);
-            return true;
-        }
-        if (curve.set(inspectedFrame(track, ci, self.playhead), value) == null) {
-            self.say(true, "A clip's {s} curve holds at most {d} points", .{ property.label(), model.Curve.capacity });
+        const whole = curve.slice().len <= 1;
+        const done = if (whole)
+            curve.setConstant(allocator, value)
+        else if (curve.set(allocator, inspectedFrame(track, ci, self.playhead), value)) |_| {} else |err| err;
+        done catch {
+            self.say(true, "Not enough memory to change {s}", .{property.label()});
             return false;
-        }
+        };
         return true;
     }
 
@@ -993,43 +993,43 @@ pub const App = struct {
 
     // --- Code editor ---------------------------------------------------------
 
-    pub fn savedEditor(buffer: []u8) ?[]const u8 {
-        var path_buffer: [512]u8 = undefined;
+    /// The editor command saved in the settings, if any. The caller frees it with `SDL_free`.
+    pub fn savedEditor() ?[]const u8 {
+        var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
         const path = code_editor.settingsPath(&path_buffer) orelse return null;
         var size: usize = 0;
         const data = s.SDL_LoadFile(path.ptr, &size) orelse return null;
-        defer s.SDL_free(data);
-        const n = @min(size, buffer.len);
-        @memcpy(buffer[0..n], @as([*]const u8, @ptrCast(data))[0..n]);
-        return buffer[0..n];
+        return @as([*]const u8, @ptrCast(data))[0..size];
     }
 
     pub fn openInEditor(self: *App) void {
         const doc = &(self.doc orelse return);
-        var saved_buffer: [512]u8 = undefined;
-        const cmd = code_editor.command(savedEditor(&saved_buffer));
+        const saved = savedEditor();
+        defer if (saved) |text| s.SDL_free(@constCast(text.ptr));
+        const cmd = code_editor.command(saved);
         const path_env = if (std.c.getenv("PATH")) |p| std.mem.span(p) else "";
-        var script: [4096]u8 = undefined;
-        const line = code_editor.shellCommand(&script, cmd, doc.path, code_editor.terminal(path_env)) catch |err| {
+        const line = code_editor.shellCommand(allocator, cmd, doc.path, code_editor.terminal(path_env)) catch |err| {
             if (err == error.NoTerminal) return self.say(true, "{s} runs in a terminal, but none was found; set $TERMINAL", .{code_editor.program(cmd)});
             return self.say(true, "Couldn't open the code editor", .{});
         };
+        defer allocator.free(line);
         code_editor.spawn(line) catch return self.say(true, "Couldn't start {s}", .{code_editor.program(cmd)});
         self.say(false, "Opened {s} in {s}; changes load when you save", .{ doc.fileName(), code_editor.program(cmd) });
     }
 
     pub fn openEditorSettings(self: *App) void {
-        var saved_buffer: [512]u8 = undefined;
-        self.editor_field = ui.Input(512).init(code_editor.command(savedEditor(&saved_buffer))) catch .{};
+        const saved = savedEditor();
+        defer if (saved) |text| s.SDL_free(@constCast(text.ptr));
+        self.editor_field = ui.Input(512).init(code_editor.command(saved)) catch .{};
         self.editor_field.selectAll();
         self.settings_open = true;
     }
 
     pub fn saveEditorSettings(self: *App) void {
-        var path_buffer: [512]u8 = undefined;
+        var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
         const path = code_editor.settingsPath(&path_buffer) orelse return;
         const dir = std.fs.path.dirname(path) orelse return;
-        var dir_buffer: [512]u8 = undefined;
+        var dir_buffer: [std.fs.max_path_bytes]u8 = undefined;
         _ = s.SDL_CreateDirectory((std.fmt.bufPrintSentinel(&dir_buffer, "{s}", .{dir}, 0) catch return).ptr);
         const text = self.editor_field.value();
         if (!s.SDL_SaveFile(path.ptr, text.ptr, text.len)) return self.say(true, "Couldn't save the editor setting", .{});

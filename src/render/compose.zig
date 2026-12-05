@@ -93,53 +93,59 @@ pub const Sources = struct {
     /// under it show through. Returns whether any clip showed.
     pub fn frame(self: *Sources, snapshot: *const Snapshot, t: i64, width: u32, height: u32, rgba: []u8) bool {
         const pixels = rgba[0 .. width * height * 4];
-        // The layers that can show, from the top down to the first opaque one.
-        var layers: [16]Layer = undefined;
-        var count: usize = 0;
         const tracks = snapshot.timeline.tracks.items;
+        // The lowest layer that can show: the first opaque one from the top, or
+        // else the lowest of all.
+        var bottom: ?usize = null;
         var i = tracks.len;
-        while (i > 0 and count < layers.len) {
+        while (i > 0) {
             i -= 1;
-            const track = tracks[i];
-            if (track.kind != .video) continue;
-            const ci = track.clipAt(t) orelse continue;
-            const source = track.sourceFrame(ci, t);
-            const clip = &track.clips.items[ci];
-            const layer = Layer{ .track = i, .media = clip.media, .source = source, .opacity = clip.value(.opacity, @floatFromInt(source)), .brightness = clip.value(.brightness, @floatFromInt(source)) };
-            if (layer.opacity <= 0) continue;
-            layers[count] = layer;
-            count += 1;
+            const layer = layerAt(snapshot, i, t) orelse continue;
+            bottom = i;
             if (layer.opacity >= 1) break;
         }
-        if (count == 0) {
+        const lowest = bottom orelse {
             black(pixels);
             return false;
-        }
-        // The bottom layer goes straight into the frame when nothing shows under it.
+        };
         var shown = false;
-        var next = count;
-        const bottom = layers[count - 1];
-        if (bottom.opacity >= 1) {
-            next -= 1;
-            shown = self.render(snapshot, bottom, width, height, pixels);
-            if (!shown) black(pixels);
-            brighten(pixels, bottom.brightness);
-        } else black(pixels);
-        if (next == 0) return shown;
-        if (self.layer.len < pixels.len) {
-            self.allocator.free(self.layer);
-            self.layer = self.allocator.alloc(u8, pixels.len) catch return shown;
-        }
-        const scratch = self.layer[0..pixels.len];
-        while (next > 0) {
-            next -= 1;
-            const layer = layers[next];
+        var started = false;
+        for (lowest..tracks.len) |ti| {
+            const layer = layerAt(snapshot, ti, t) orelse continue;
+            // An opaque bottom layer goes straight into the frame.
+            if (!started and layer.opacity >= 1) {
+                started = true;
+                shown = self.render(snapshot, layer, width, height, pixels);
+                if (!shown) black(pixels);
+                brighten(pixels, layer.brightness);
+                continue;
+            }
+            if (!started) {
+                started = true;
+                black(pixels);
+            }
+            if (self.layer.len < pixels.len) {
+                self.allocator.free(self.layer);
+                self.layer = self.allocator.alloc(u8, pixels.len) catch return shown;
+            }
+            const scratch = self.layer[0..pixels.len];
             if (!self.render(snapshot, layer, width, height, scratch)) continue;
             brighten(scratch, layer.brightness);
             blend(pixels, scratch, layer.opacity);
             shown = true;
         }
         return shown;
+    }
+
+    /// Track `ti`'s picture at timeline frame `t`, if it has a visible one.
+    fn layerAt(snapshot: *const Snapshot, ti: usize, t: i64) ?Layer {
+        const track = snapshot.timeline.tracks.items[ti];
+        if (track.kind != .video) return null;
+        const ci = track.clipAt(t) orelse return null;
+        const source = track.sourceFrame(ci, t);
+        const clip = &track.clips.items[ci];
+        const layer = Layer{ .track = ti, .media = clip.media, .source = source, .opacity = clip.value(.opacity, @floatFromInt(source)), .brightness = clip.value(.brightness, @floatFromInt(source)) };
+        return if (layer.opacity > 0) layer else null;
     }
 
     const Layer = struct { track: usize, media: u32, source: i64, opacity: f32, brightness: f32 };
@@ -187,13 +193,14 @@ pub const Sources = struct {
 /// glides between, which follows any curve closely without costing a lookup per sample.
 fn applyVolume(samples: []f32, clip: *const model.Clip, rate: model.Rate, source: f64, speed: f64) void {
     const curve = clip.curves.getPtrConst(.volume);
-    if (curve.len == 0) return;
+    const points = curve.slice();
+    if (points.len == 0) return;
     const fps = @as(f64, @floatFromInt(rate.num)) / @as(f64, @floatFromInt(rate.den));
     // Source frames advance by this much per output sample.
     const step = speed * fps / stream.sample_rate;
     const start = source * fps;
-    if (curve.len == 1) {
-        const gain = curve.points[0].value;
+    if (points.len == 1) {
+        const gain = points[0].value;
         for (samples) |*sample| sample.* *= gain;
         return;
     }
@@ -270,16 +277,18 @@ test "brightness and opacity mix pixels as expected" {
 }
 
 test "volume follows the clip's curve through a block of samples" {
+    const a = std.testing.allocator;
     var clip = model.Clip{ .media = 0, .at = 0, .from = 0, .to = 100 };
-    _ = clip.curves.getPtr(.volume).set(0, 0);
-    _ = clip.curves.getPtr(.volume).set(24, 1);
+    defer clip.deinit(a);
+    _ = try clip.curves.getPtr(.volume).set(a, 0, 0);
+    _ = try clip.curves.getPtr(.volume).set(a, 24, 1);
     var samples: [2 * stream.sample_rate]f32 = @splat(1);
     // One second at 24 fps: silent at the start, full by the end of it.
     applyVolume(&samples, &clip, .{ .num = 24, .den = 1 }, 0, 1);
     try std.testing.expectEqual(@as(f32, 0), samples[0]);
     try std.testing.expectApproxEqAbs(@as(f32, 0.5), samples[stream.sample_rate], 0.01);
     try std.testing.expectApproxEqAbs(@as(f32, 1), samples[2 * stream.sample_rate - 1], 0.01);
-    clip.curves.set(.volume, model.Curve.constant(0.5));
+    try clip.curves.getPtr(.volume).setConstant(a, 0.5);
     var half = [_]f32{ 1, -1 };
     applyVolume(&half, &clip, .{ .num = 24, .den = 1 }, 0, 1);
     try std.testing.expectEqualSlices(f32, &.{ 0.5, -0.5 }, &half);
@@ -400,6 +409,25 @@ test "exports compose the top video track and mix sped-up audio" {
     try std.testing.expect(peak > 0.1);
     sources.mix(&snapshot, 2.5, &mix);
     for (mix) |s| try std.testing.expectEqual(@as(f32, 0), s);
+
+    // Any number of see-through layers: red on V1 shows through 17 faint blue ones.
+    var stack = model.Timeline{};
+    defer stack.deinit(a);
+    var red = model.Track{ .kind = .video };
+    try red.clips.append(a, .{ .media = 0, .at = 0, .from = 0, .to = 24 });
+    try stack.tracks.append(a, red);
+    for (0..17) |_| {
+        var faint = model.Track{ .kind = .video };
+        var clip = model.Clip{ .media = 1, .at = 0, .from = 0, .to = 24 };
+        try clip.curves.getPtr(.opacity).setConstant(a, 0.01);
+        try faint.clips.append(a, clip);
+        try stack.tracks.append(a, faint);
+    }
+    var layered = try Snapshot.init(a, &paths, stack, .{ .num = 24, .den = 1 }, 32, 18);
+    defer layered.deinit();
+    var layered_sources = Sources.init(a);
+    defer layered_sources.deinit();
+    try std.testing.expect(layered_sources.frame(&layered, 12, 32, 18, &rgba) and rgba[center] > 150);
 
     const out = stream.scratchPath(&buffer, "cutl1ne-compose-export.mkv");
     var progress = Progress{};

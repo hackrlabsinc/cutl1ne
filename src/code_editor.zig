@@ -59,7 +59,7 @@ pub fn needsTerminal(cmd: []const u8) bool {
 
 fn onPath(name: []const u8, path_env: []const u8) bool {
     var dirs = std.mem.splitScalar(u8, path_env, ':');
-    var buffer: [1024]u8 = undefined;
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
     while (dirs.next()) |dir| {
         const full = std.fmt.bufPrintSentinel(&buffer, "{s}/{s}", .{ dir, name }, 0) catch continue;
         if (std.c.access(full, std.c.X_OK) == 0) return true;
@@ -78,34 +78,30 @@ pub fn terminal(path_env: []const u8) ?[]const u8 {
     return null;
 }
 
-/// The shell command that opens `file` with `cmd`, in a terminal when it needs one.
-pub fn shellCommand(buffer: []u8, cmd: []const u8, file: []const u8, term: ?[]const u8) ![:0]const u8 {
-    var quoted_buffer: [2048]u8 = undefined;
-    const quoted = try quote(&quoted_buffer, file);
+/// The shell command that opens `file` with `cmd`, in a terminal when it
+/// needs one. The caller frees it.
+pub fn shellCommand(allocator: std.mem.Allocator, cmd: []const u8, file: []const u8, term: ?[]const u8) ![:0]u8 {
+    const quoted = try quote(allocator, file);
+    defer allocator.free(quoted);
     if (needsTerminal(cmd)) {
         const run = term orelse return error.NoTerminal;
-        var inner_buffer: [2560]u8 = undefined;
-        const inner = try std.fmt.bufPrint(&inner_buffer, "{s} {s}", .{ cmd, quoted });
-        var inner_quoted: [3072]u8 = undefined;
-        return std.fmt.bufPrintSentinel(buffer, "exec {s} sh -c {s}", .{ run, try quote(&inner_quoted, inner) }, 0);
+        const inner = try std.fmt.allocPrint(allocator, "{s} {s}", .{ cmd, quoted });
+        defer allocator.free(inner);
+        const inner_quoted = try quote(allocator, inner);
+        defer allocator.free(inner_quoted);
+        return std.fmt.allocPrintSentinel(allocator, "exec {s} sh -c {s}", .{ run, inner_quoted }, 0);
     }
-    return std.fmt.bufPrintSentinel(buffer, "exec {s} {s}", .{ cmd, quoted }, 0);
+    return std.fmt.allocPrintSentinel(allocator, "exec {s} {s}", .{ cmd, quoted }, 0);
 }
 
-/// Single-quotes `text` for sh.
-fn quote(buffer: []u8, text: []const u8) ![]const u8 {
-    var n: usize = 0;
-    const put = struct {
-        fn f(b: []u8, i: *usize, bytes: []const u8) !void {
-            if (i.* + bytes.len > b.len) return error.NoSpaceLeft;
-            @memcpy(b[i.*..][0..bytes.len], bytes);
-            i.* += bytes.len;
-        }
-    }.f;
-    try put(buffer, &n, "'");
-    for (text) |b| if (b == '\'') try put(buffer, &n, "'\\''") else try put(buffer, &n, &.{b});
-    try put(buffer, &n, "'");
-    return buffer[0..n];
+/// Single-quotes `text` for sh. The caller frees it.
+fn quote(allocator: std.mem.Allocator, text: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.append(allocator, '\'');
+    for (text) |b| if (b == '\'') try out.appendSlice(allocator, "'\\''") else try out.append(allocator, b);
+    try out.append(allocator, '\'');
+    return out.toOwnedSlice(allocator);
 }
 
 /// Runs `sh -c script` fully detached: in its own session, reparented to init, so
@@ -132,8 +128,19 @@ test "commands come from settings, then the environment" {
 }
 
 test "terminal editors open inside a terminal, quoted for sh" {
-    var buffer: [4096]u8 = undefined;
-    try std.testing.expectEqualStrings("exec code --wait '/p/it'\\''s.c1'", try shellCommand(&buffer, "code --wait", "/p/it's.c1", null));
-    try std.testing.expectEqualStrings("exec foot sh -c 'nvim '\\''/p/a b.c1'\\'''", try shellCommand(&buffer, "nvim", "/p/a b.c1", "foot"));
-    try std.testing.expectError(error.NoTerminal, shellCommand(&buffer, "hx", "/p.c1", null));
+    const a = std.testing.allocator;
+    const plain = try shellCommand(a, "code --wait", "/p/it's.c1", null);
+    defer a.free(plain);
+    try std.testing.expectEqualStrings("exec code --wait '/p/it'\\''s.c1'", plain);
+    const terminal_command = try shellCommand(a, "nvim", "/p/a b.c1", "foot");
+    defer a.free(terminal_command);
+    try std.testing.expectEqualStrings("exec foot sh -c 'nvim '\\''/p/a b.c1'\\'''", terminal_command);
+    try std.testing.expectError(error.NoTerminal, shellCommand(a, "hx", "/p.c1", null));
+    // Paths of any length.
+    const long_path = try a.alloc(u8, 10_000);
+    defer a.free(long_path);
+    @memset(long_path, 'x');
+    const long = try shellCommand(a, "nvim", long_path, "foot");
+    defer a.free(long);
+    try std.testing.expect(long.len > 10_000);
 }

@@ -254,9 +254,10 @@ fn read(allocator: std.mem.Allocator, L: *c.lua_State, chunk: []const u8, dir: [
         }
     }.less);
     var project = Project{ .allocator = allocator, .name = name, .width = width, .height = height, .rate = .{ .num = fps[0], .den = fps[1] }, .media = try media.toOwnedSlice(allocator), .timeline = .{}, .output = undefined };
-    var problem: [200]u8 = undefined;
+    var problem = Problem{ .allocator = allocator };
+    defer problem.text.deinit(allocator);
     project.timeline = readTimeline(allocator, L, &project, &problem) catch |err| {
-        const message = if (err == error.Invalid) std.mem.sliceTo(&problem, 0) else "out of memory";
+        const message = if (err == error.Invalid) problem.text.items else "out of memory";
         const result = failure(allocator, "{s}: {s}", .{ chunk, message });
         project.timeline = .{};
         project.output.path = &.{};
@@ -264,7 +265,7 @@ fn read(allocator: std.mem.Allocator, L: *c.lua_State, chunk: []const u8, dir: [
         return result;
     };
     project.output = readExport(allocator, L, dir, name, &problem) catch |err| {
-        const message = if (err == error.Invalid) std.mem.sliceTo(&problem, 0) else "out of memory";
+        const message = if (err == error.Invalid) problem.text.items else "out of memory";
         const result = failure(allocator, "{s}: {s}", .{ chunk, message });
         project.output.path = &.{};
         project.deinit();
@@ -273,9 +274,15 @@ fn read(allocator: std.mem.Allocator, L: *c.lua_State, chunk: []const u8, dir: [
     return .{ .ok = project };
 }
 
-fn complain(problem: *[200]u8, comptime format: []const u8, args: anytype) error{Invalid} {
-    const text = std.fmt.bufPrint(problem[0 .. problem.len - 1], format, args) catch problem[0 .. problem.len - 1];
-    problem[text.len] = 0;
+/// What's wrong with a project file, as a message of any length.
+const Problem = struct {
+    allocator: std.mem.Allocator,
+    text: std.ArrayList(u8) = .empty,
+};
+
+fn complain(problem: *Problem, comptime format: []const u8, args: anytype) error{Invalid} {
+    problem.text.clearRetainingCapacity();
+    problem.text.print(problem.allocator, format, args) catch {};
     return error.Invalid;
 }
 
@@ -290,18 +297,19 @@ fn timeAt(L: *c.lua_State, index: c_int, rate: model.Rate) ?i64 {
 
 /// Reads a clip property at the top of the stack: a number for one value throughout,
 /// or a list of `{ time, value }` points at times in the clip's source.
-fn readCurve(L: *c.lua_State, property: model.Property, rate: model.Rate, problem: *[200]u8, kind_name: []const u8, ti: usize, ci: usize) error{Invalid}!model.Curve {
+fn readCurve(allocator: std.mem.Allocator, L: *c.lua_State, property: model.Property, rate: model.Rate, problem: *Problem, kind_name: []const u8, ti: usize, ci: usize) error{ Invalid, OutOfMemory }!model.Curve {
     const range = property.range();
     if (c.lua_type(L, -1) == c.LUA_TNUMBER) {
         const v: f32 = @floatCast(c.lua_tonumberx(L, -1, null));
         if (!(v >= range[0] and v <= range[1])) return complain(problem, "timeline.{s}[{d}].clips[{d}].{t} must be from {d} to {d}", .{ kind_name, ti, ci, property, range[0], range[1] });
-        return model.Curve.constant(v);
+        return model.Curve.constant(allocator, v);
     }
     const shape = "a number, or a list of {{ time, value }} points such as {{ {{ \"00:00:01:00\", 0.5 }} }}";
     if (c.lua_type(L, -1) != c.LUA_TTABLE) return complain(problem, "timeline.{s}[{d}].clips[{d}].{t} must be " ++ shape, .{ kind_name, ti, ci, property });
     var curve = model.Curve{};
+    errdefer curve.deinit(allocator);
     const count = c.lua_objlen(L, -1);
-    if (count > model.Curve.capacity) return complain(problem, "timeline.{s}[{d}].clips[{d}].{t} has more than {d} points", .{ kind_name, ti, ci, property, model.Curve.capacity });
+    try curve.points.ensureTotalCapacity(allocator, @intCast(count));
     for (1..@as(usize, @intCast(count)) + 1) |pi| {
         _ = c.lua_rawgeti(L, -1, @intCast(pi));
         defer c.lua_settop(L, -2);
@@ -315,13 +323,13 @@ fn readCurve(L: *c.lua_State, property: model.Property, rate: model.Rate, proble
         c.lua_settop(L, -2);
         if (frame == null or !is_number) return complain(problem, "timeline.{s}[{d}].clips[{d}].{t}[{d}] must be a {{ time, value }} point", .{ kind_name, ti, ci, property, pi });
         if (!(v >= range[0] and v <= range[1])) return complain(problem, "timeline.{s}[{d}].clips[{d}].{t}[{d}] must have a value from {d} to {d}", .{ kind_name, ti, ci, property, pi, range[0], range[1] });
-        _ = curve.set(frame.?, v);
+        _ = try curve.set(allocator, frame.?, v);
     }
     return curve;
 }
 
 /// Reads `timeline = { video = { track, ... }, audio = { track, ... } }` from the project table at the top.
-fn readTimeline(allocator: std.mem.Allocator, L: *c.lua_State, project: *const Project, problem: *[200]u8) !model.Timeline {
+fn readTimeline(allocator: std.mem.Allocator, L: *c.lua_State, project: *const Project, problem: *Problem) !model.Timeline {
     var timeline = model.Timeline{};
     errdefer timeline.deinit(allocator);
     _ = c.lua_getfield(L, -1, "timeline");
@@ -345,7 +353,7 @@ fn readTimeline(allocator: std.mem.Allocator, L: *c.lua_State, project: *const P
                 defer c.lua_settop(L, -2);
                 if (c.lua_type(L, -1) != c.LUA_TTABLE) return complain(problem, "timeline.{s}[{d}] must be a track table", .{ kind_name, ti });
                 var track = model.Track{ .kind = kind };
-                errdefer track.clips.deinit(allocator);
+                errdefer track.deinit(allocator);
                 _ = c.lua_getfield(L, -1, "speed");
                 if (c.lua_type(L, -1) != c.LUA_TNIL) {
                     const speed = c.lua_tonumberx(L, -1, null);
@@ -354,7 +362,7 @@ fn readTimeline(allocator: std.mem.Allocator, L: *c.lua_State, project: *const P
                 }
                 c.lua_settop(L, -2);
                 _ = c.lua_getfield(L, -1, "height");
-                if (c.lua_type(L, -1) == c.LUA_TNUMBER) track.height = std.math.clamp(@as(i32, @intFromFloat(c.lua_tonumberx(L, -1, null))), model.min_track_height, model.max_track_height);
+                if (c.lua_type(L, -1) == c.LUA_TNUMBER) track.height = @max(model.min_track_height, @as(i32, @intFromFloat(std.math.clamp(c.lua_tonumberx(L, -1, null), 0, 1e6))));
                 c.lua_settop(L, -2);
                 _ = c.lua_getfield(L, -1, "expanded");
                 track.expanded = c.lua_toboolean(L, -1) != 0;
@@ -378,6 +386,8 @@ fn readTimeline(allocator: std.mem.Allocator, L: *c.lua_State, project: *const P
                             c.lua_settop(L, -2);
                         }
                         var clip = model.Clip{ .media = media, .at = times[0], .from = times[1], .to = times[2] };
+                        var kept = false;
+                        defer if (!kept) clip.deinit(allocator);
                         for (std.enums.values(model.Property)) |property| {
                             _ = c.lua_getfield(L, -1, @tagName(property).ptr);
                             defer c.lua_settop(L, -2);
@@ -385,11 +395,12 @@ fn readTimeline(allocator: std.mem.Allocator, L: *c.lua_State, project: *const P
                             if (std.mem.indexOfScalar(model.Property, model.Property.of(track.kind), property) == null) {
                                 return complain(problem, "timeline.{s}[{d}].clips[{d}].{t}: {s} clips don't have {t}", .{ kind_name, ti, ci, property, kind_name, property });
                             }
-                            clip.curves.set(property, try readCurve(L, property, project.rate, problem, kind_name, ti, ci));
+                            clip.curves.set(property, try readCurve(allocator, L, property, project.rate, problem, kind_name, ti, ci));
                         }
                         if (clip.from < 0 or clip.to <= clip.from) return complain(problem, "timeline.{s}[{d}].clips[{d}] must end after it starts", .{ kind_name, ti, ci });
                         if (!track.fits(clip, null)) return complain(problem, "timeline.{s}[{d}].clips[{d}] overlaps another clip on its track", .{ kind_name, ti, ci });
                         try track.clips.append(allocator, clip);
+                        kept = true;
                         track.sort();
                     }
                 }
@@ -403,7 +414,7 @@ fn readTimeline(allocator: std.mem.Allocator, L: *c.lua_State, project: *const P
 }
 
 /// Reads `export = { path = ..., video = "h264", audio = "aac", quality = 23 }`.
-fn readExport(allocator: std.mem.Allocator, L: *c.lua_State, dir: []const u8, name: []const u8, problem: *[200]u8) !Export {
+fn readExport(allocator: std.mem.Allocator, L: *c.lua_State, dir: []const u8, name: []const u8, problem: *Problem) !Export {
     _ = c.lua_getfield(L, -1, "export");
     defer c.lua_settop(L, -2);
     var result = Export{ .path = undefined };

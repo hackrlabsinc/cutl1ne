@@ -47,30 +47,48 @@ pub const View = struct {
     }
 
     /// Track indexes in display order: V(n)…V1, then A1…A(n).
-    pub fn order(timeline: model.Timeline, buffer: []usize) []usize {
-        var n: usize = 0;
-        var i = timeline.tracks.items.len;
-        while (i > 0) {
-            i -= 1;
-            if (timeline.tracks.items[i].kind == .video and n < buffer.len) {
-                buffer[n] = i;
-                n += 1;
+    pub fn order(timeline: model.Timeline) Order {
+        return .{ .tracks = timeline.tracks.items, .video = timeline.tracks.items.len };
+    }
+
+    pub const Order = struct {
+        tracks: []const model.Track,
+        /// Video tracks go from the last down; this is one past the next to check.
+        video: usize,
+        /// Audio tracks then go from the first up.
+        audio: usize = 0,
+
+        pub fn next(self: *Order) ?usize {
+            while (self.video > 0) {
+                self.video -= 1;
+                if (self.tracks[self.video].kind == .video) return self.video;
             }
+            while (self.audio < self.tracks.len) {
+                self.audio += 1;
+                if (self.tracks[self.audio - 1].kind == .audio) return self.audio - 1;
+            }
+            return null;
         }
-        for (timeline.tracks.items, 0..) |track, j| if (track.kind == .audio and n < buffer.len) {
-            buffer[n] = j;
-            n += 1;
-        };
-        return buffer[0..n];
+    };
+
+    /// The track shown above `track`, or below it, if any.
+    pub fn neighbor(timeline: model.Timeline, track: usize, up: bool) ?usize {
+        var tracks = order(timeline);
+        var previous: ?usize = null;
+        while (tracks.next()) |i| {
+            if (i == track) return if (up) previous else tracks.next();
+            previous = i;
+        }
+        return null;
     }
 
     /// The row of a track's clips: header and lane share it. Property lanes, when
     /// the track is expanded, follow below it.
     pub fn row(self: View, r: Rect, timeline: model.Timeline, track: usize) Rect {
-        var buffer: [64]usize = undefined;
         const area = trackArea(r);
         var y = area.y - self.vscroll + add_row;
-        for (order(timeline, &buffer)) |i| {
+        var tracks = order(timeline);
+        while (tracks.next()) |i| {
             const t = timeline.tracks.items[i];
             if (i == track) return .{ .x = area.x, .y = y, .w = area.w, .h = t.height };
             y += block(t) + 4;
@@ -199,8 +217,8 @@ pub const View = struct {
         if (ruler(r).contains(x, y)) return .ruler;
         const area = trackArea(r);
         if (!area.contains(x, y)) return null;
-        var buffer: [64]usize = undefined;
-        for (order(timeline, &buffer)) |i| {
+        var tracks = order(timeline);
+        while (tracks.next()) |i| {
             const rr = self.row(r, timeline, i);
             const track = timeline.tracks.items[i];
             if (expandRect(rr).contains(x, y)) return .{ .expand = i };
@@ -285,8 +303,12 @@ test "tracks stack video upward and audio below, and hits find clips and edges" 
     const a = std.testing.allocator;
     var t = try timelineOf(a);
     defer t.deinit(a);
-    var buffer: [8]usize = undefined;
-    try std.testing.expectEqualSlices(usize, &.{ 1, 0, 2 }, View.order(t, &buffer));
+    var tracks = View.order(t);
+    for ([_]usize{ 1, 0, 2 }) |expected| try std.testing.expectEqual(expected, tracks.next().?);
+    try std.testing.expectEqual(@as(?usize, null), tracks.next());
+    try std.testing.expectEqual(@as(?usize, 1), View.neighbor(t, 0, true));
+    try std.testing.expectEqual(@as(?usize, 2), View.neighbor(t, 0, false));
+    try std.testing.expectEqual(@as(?usize, null), View.neighbor(t, 1, true));
     const r = Rect{ .x = 0, .y = 0, .w = 800, .h = 400 };
     const view = View{};
     const v2 = view.row(r, t, 1);
