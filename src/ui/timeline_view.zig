@@ -76,10 +76,21 @@ pub const View = struct {
         return h;
     }
 
-    pub fn clampScroll(self: *View, r: Rect, timeline: model.Timeline) void {
-        self.vscroll = std.math.clamp(self.vscroll, 0, @max(0, contentHeight(timeline) - trackArea(r).h));
-        self.scroll = @max(0, self.scroll);
+    /// The frames the view can reach: the timeline plus two seconds of room to
+    /// add clips after its end, and at least ten seconds.
+    pub fn extent(duration: i64, fps: i64) f64 {
+        return @floatFromInt(@max(duration + 2 * fps, 10 * fps));
     }
+
+    /// Keeps scrolling within the tracks and within `frames` (see `extent`).
+    pub fn clamp(self: *View, r: Rect, timeline: model.Timeline, frames: f64) void {
+        self.vscroll = std.math.clamp(self.vscroll, 0, @max(0, contentHeight(timeline) - trackArea(r).h));
+        const width: f64 = @floatFromInt(@max(1, lanes(r).w));
+        self.scroll = std.math.clamp(self.scroll, 0, @max(0, frames - width / self.zoom));
+    }
+
+    /// Pixels per frame at the closest zoom.
+    const max_zoom = 40;
 
     pub fn clipRect(self: View, r: Rect, timeline: model.Timeline, track: usize, clip: usize) Rect {
         const t = timeline.tracks.items[track];
@@ -124,10 +135,16 @@ pub const View = struct {
     }
 
     /// Zooms by `factor`, keeping the frame under `x` in place.
-    pub fn zoomAt(self: *View, r: Rect, x: i32, factor: f64) void {
+    /// Zooms by `factor`, keeping the frame under `x` in place where the bounds
+    /// allow. Zooming out stops once all of `frames` fits in the lanes.
+    pub fn zoomAt(self: *View, r: Rect, timeline: model.Timeline, frames: f64, x: i32, factor: f64) void {
         const anchor = @as(f64, @floatFromInt(x - lanes(r).x)) / self.zoom + self.scroll;
-        self.zoom = std.math.clamp(self.zoom * factor, 0.05, 40);
-        self.scroll = @max(0, anchor - @as(f64, @floatFromInt(x - lanes(r).x)) / self.zoom);
+        const fit = @as(f64, @floatFromInt(@max(1, lanes(r).w))) / frames;
+        // A view already wider than the timeline stays put rather than jumping in.
+        const closest_out = @min(fit, self.zoom, max_zoom);
+        self.zoom = std.math.clamp(self.zoom * factor, closest_out, max_zoom);
+        self.scroll = anchor - @as(f64, @floatFromInt(x - lanes(r).x)) / self.zoom;
+        self.clamp(r, timeline, frames);
     }
 
     /// Scrolls just enough to keep `frame` inside the lanes.
@@ -192,12 +209,36 @@ test "tracks stack video upward and audio below, and hits find clips and edges" 
 
 test "zooming keeps the frame under the pointer in place" {
     const r = Rect{ .x = 0, .y = 0, .w = 800, .h = 400 };
+    const t = model.Timeline{};
     var view = View{ .zoom = 4, .scroll = 100 };
     const x = View.lanes(r).x + 200;
     const before = view.frameAt(r, x);
-    view.zoomAt(r, x, 2);
+    view.zoomAt(r, t, 2000, x, 2);
     try std.testing.expectEqual(before, view.frameAt(r, x));
     try std.testing.expectEqual(@as(i64, 10), view.rulerStep(.{ .num = 24, .den = 1 }));
     view.zoom = 2;
     try std.testing.expectEqual(@as(i64, 48), view.rulerStep(.{ .num = 24, .den = 1 }));
+}
+
+test "the view stays within the timeline" {
+    const r = Rect{ .x = 0, .y = 0, .w = 800, .h = 400 };
+    const t = model.Timeline{};
+    const width: f64 = @floatFromInt(View.lanes(r).w);
+    // A 24-second timeline at 24 fps, with two seconds of room after it.
+    const frames = View.extent(576, 24);
+    try std.testing.expectEqual(@as(f64, 624), frames);
+    var view = View{};
+    for (0..40) |_| view.zoomAt(r, t, frames, View.lanes(r).x + 300, 0.5);
+    try std.testing.expectEqual(width / frames, view.zoom);
+    try std.testing.expectEqual(@as(f64, 0), view.scroll);
+    for (0..40) |_| view.zoomAt(r, t, frames, View.lanes(r).x, 2);
+    try std.testing.expectEqual(@as(f64, 40), view.zoom);
+    view.scroll = 10_000;
+    view.clamp(r, t, frames);
+    try std.testing.expectEqual(frames - width / 40, view.scroll);
+    try std.testing.expectEqual(@as(f64, 240), View.extent(0, 24));
+    // A view already showing more than the timeline doesn't jump in when zooming out.
+    view = View{ .zoom = 0.5 };
+    view.zoomAt(r, t, frames, View.lanes(r).x, 0.8);
+    try std.testing.expectEqual(@as(f64, 0.5), view.zoom);
 }

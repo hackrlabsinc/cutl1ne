@@ -277,6 +277,7 @@ fn runEditor(args: []const [:0]const u8, capture: bool, smoke: bool) !u8 {
             if (width != app.width or height != app.height) {
                 app.width = width;
                 app.height = height;
+                app.clampTimelineView();
                 app.requestFrame();
             }
             _ = s.SDL_SetRenderScale(surface.renderer, canvas.density, canvas.density);
@@ -551,8 +552,8 @@ fn keyInProject(app: *App, code: s.SDL_Keycode, shift: bool) bool {
                 },
                 s.SDLK_S => app.split(),
                 s.SDLK_DELETE, s.SDLK_BACKSPACE => app.deleteSelected(),
-                s.SDLK_EQUALS, s.SDLK_KP_PLUS => app.view.zoomAt(app.view_layout().timeline, app.view.xAt(app.view_layout().timeline, app.playhead), 1.5),
-                s.SDLK_MINUS, s.SDLK_KP_MINUS => app.view.zoomAt(app.view_layout().timeline, app.view.xAt(app.view_layout().timeline, app.playhead), 1.0 / 1.5),
+                s.SDLK_EQUALS, s.SDLK_KP_PLUS => app.zoomTimeline(app.view.xAt(app.view_layout().timeline, app.playhead), 1.5),
+                s.SDLK_MINUS, s.SDLK_KP_MINUS => app.zoomTimeline(app.view.xAt(app.view_layout().timeline, app.playhead), 1.0 / 1.5),
                 else => return false,
             },
         },
@@ -794,13 +795,13 @@ fn handle(app: *App, event: *s.SDL_Event) bool {
             } else if (r.contains(x, y)) {
                 const mods = s.SDL_GetModState();
                 if (mods & s.SDL_KMOD_CTRL != 0) {
-                    app.view.zoomAt(r, x, if (event.wheel.y > 0) 1.25 else 0.8);
+                    if (event.wheel.y != 0) app.zoomTimeline(x, if (event.wheel.y > 0) 1.25 else 0.8);
                 } else if (mods & s.SDL_KMOD_SHIFT != 0) {
                     app.view.vscroll -= @intFromFloat(event.wheel.y * 30);
                 } else {
                     app.view.scroll -= (event.wheel.y - event.wheel.x) * 40 / app.view.zoom;
                 }
-                if (app.timeline()) |t| app.view.clampScroll(r, t.*);
+                app.clampTimelineView();
             }
             return true;
         },

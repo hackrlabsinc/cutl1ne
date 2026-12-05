@@ -185,6 +185,7 @@ pub const App = struct {
                 self.selection.clip = null;
             };
         }
+        self.clampTimelineView();
         self.pushSnapshot();
     }
 
@@ -283,6 +284,22 @@ pub const App = struct {
     pub fn duration(self: *const App) i64 {
         const t = self.timeline() orelse return 0;
         return t.duration();
+    }
+
+    /// Zooms the timeline by `factor` around `x`, within the timeline's bounds.
+    pub fn zoomTimeline(self: *App, x: i32, factor: f64) void {
+        const t = self.timeline() orelse return;
+        self.view.zoomAt(self.view_layout().timeline, t.*, self.timelineExtent(), x, factor);
+    }
+
+    pub fn clampTimelineView(self: *App) void {
+        const t = self.timeline() orelse return;
+        self.view.clamp(self.view_layout().timeline, t.*, self.timelineExtent());
+    }
+
+    fn timelineExtent(self: *const App) f64 {
+        const fps: i64 = if (self.currentProject()) |p| p.rate.nominal() else 24;
+        return View.extent(self.duration(), fps);
     }
 
     /// Places media `index` on the timeline at `at`: its picture on a video track
