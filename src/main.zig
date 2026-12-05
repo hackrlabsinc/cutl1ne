@@ -375,11 +375,12 @@ fn renderOnce(app: *App, surface: backend.Surface, canvas: *backend.Canvas, dens
     // Filmstrip thumbnails decode in the background: draw once to ask for them,
     // and wait for them before the frame that's kept.
     draw.draw(app, canvas.*);
-    if (app.filmstrip) |strip| while (strip.busy()) {
+    while ((app.filmstrip != null and app.filmstrip.?.busy()) or (app.waveforms != null and app.waveforms.?.busy())) {
         var event: s.SDL_Event = undefined;
-        if (!s.SDL_WaitEventTimeout(&event, 10_000)) return error.FilmstripTimeout;
-        _ = strip.finish(surface.renderer, &event);
-    };
+        if (!s.SDL_WaitEventTimeout(&event, 10_000)) return error.ThumbnailTimeout;
+        if (app.filmstrip) |strip| _ = strip.finish(surface.renderer, &event);
+        if (app.waveforms) |waveforms| _ = waveforms.finish(&event);
+    }
     draw.draw(app, canvas.*);
     if (output) |path| {
         const shot = s.SDL_RenderReadPixels(surface.renderer, null) orelse return backend.fail();
@@ -917,6 +918,7 @@ fn release(app: *App, x: i32, y: i32) void {
 fn handle(app: *App, event: *s.SDL_Event) bool {
     if (app.library.finish(s.SDL_GetRenderer(app.window.?).?, event) != null) return true;
     if (app.filmstrip) |filmstrip| if (filmstrip.finish(s.SDL_GetRenderer(app.window.?).?, event)) return true;
+    if (app.waveforms) |waveforms| if (waveforms.finish(event)) return true;
     if (event.type == app.events.dialog) {
         app.dialogFinished(event);
         return true;
@@ -1017,6 +1019,7 @@ test {
     _ = @import("project/document.zig");
     _ = @import("project/recent.zig");
     _ = @import("media/filmstrip.zig");
+    _ = @import("media/waveform.zig");
     _ = app_mod;
     _ = draw;
     _ = @import("code_editor.zig");

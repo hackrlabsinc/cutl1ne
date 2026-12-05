@@ -29,6 +29,10 @@ pub const Audio = opaque {
     pub fn open(path: [:0]const u8, speed: f64) ?*Audio {
         return cut_audio_open(path.ptr, sample_rate, speed);
     }
+    /// Opens at another sample rate, such as a low one for drawing waveforms.
+    pub fn openAtRate(path: [:0]const u8, rate: u32) ?*Audio {
+        return cut_audio_open(path.ptr, @intCast(rate), 1);
+    }
     /// Fills `out` (interleaved stereo) starting at source time `seconds`.
     pub fn read(self: *Audio, seconds: f64, out: []f32) void {
         _ = cut_audio_read(self, seconds, out.ptr, @intCast(out.len / 2));

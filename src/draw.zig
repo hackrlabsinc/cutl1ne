@@ -521,7 +521,11 @@ fn drawTimeline(a: *const App, c: Canvas) void {
                 shade.opacity *= 0.6;
                 shade.rounded(.{ .x = cr.x + 5, .y = cr.y + 5, .w = label_w, .h = 18 }, 4, 0x000000);
                 inner.typeAt(cr.x + 11, cr.y + 6, name, 0xffffff, 12, false);
-            } else inner.typeAt(cr.x + 8, cr.y + 4, name, t.ink, 12, false);
+            } else {
+                const sound = track.kind == .audio and file != null and file.?.info.has_audio != 0;
+                if (sound) drawWaveform(a, inner, .{ .x = cr.x + 2, .y = cr.y + 2, .w = cr.w - 4, .h = cr.h - 4 }, lanes, ti, ci, file.?, p.rate, ui.blend(fill, 0xffffff, 0.45));
+                inner.typeAt(cr.x + 8, cr.y + 4, name, t.ink, 12, false);
+            }
             inner.unclip(lane_clip);
             // Inside the clip's edge, so a clip at the lane's start isn't cut off.
             if (chosen) lane_clip.outline(cr, 5, 2, t.ink);
@@ -566,6 +570,41 @@ fn drawFilmstrip(a: *const App, c: Canvas, area: Rect, visible: Rect, track_inde
         const texture = if (a.filmstrip) |strip| strip.get(.{ .media = file.id, .frame = frame }, file.path, rate.seconds(frame), thumb_w) else null;
         if (texture orelse file.poster) |picture| c.image(picture, tile);
     }
+}
+
+/// Draws an audio clip's waveform in `area`, mirrored about its middle: each
+/// column shows the loudest sound in the time it covers. Only columns inside
+/// `visible` are drawn, all in one batch.
+fn drawWaveform(a: *const App, c: Canvas, area: Rect, visible: Rect, track_index: usize, clip_index: usize, file: *const media.Clip, rate: model.Rate, color: u24) void {
+    const waves = a.waveforms orelse return;
+    const peaks = waves.get(file.id, file.path, @as(f64, @floatFromInt(file.info.duration_us)) / 1e6) orelse return;
+    const timeline = a.timeline() orelse return;
+    const track = timeline.tracks.items[track_index];
+    const clip = track.clips.items[clip_index];
+    const r = a.view_layout().timeline;
+    // Source seconds at a column's left edge: the clip's start, plus the timeline
+    // time from its start scaled by the track's speed.
+    const clip_x = a.view.xAt(r, clip.at);
+    const seconds_per_pixel = rate.seconds(1) / a.view.zoom * track.speed;
+    const source_start = rate.seconds(clip.from);
+    const step = 2;
+    const x0 = @max(area.x, visible.x);
+    const x1 = @min(area.x + area.w, visible.x + visible.w);
+    const middle: f32 = @as(f32, @floatFromInt(area.y)) + @as(f32, @floatFromInt(area.h)) / 2;
+    const reach: f32 = @as(f32, @floatFromInt(area.h)) / 2 - 1;
+    var columns: [2048]s.SDL_FRect = undefined;
+    var n: usize = 0;
+    var x = x0;
+    while (x < x1 and n < columns.len) : (x += step) {
+        const from = source_start + @as(f64, @floatFromInt(x - clip_x)) * seconds_per_pixel;
+        const level = peaks.level(from, from + step * seconds_per_pixel);
+        // A square root keeps quiet passages visible.
+        const half: i32 = @intFromFloat(@max(1, @round(@sqrt(level) * reach)));
+        columns[n] = c.rect(.{ .x = x, .y = @as(i32, @intFromFloat(@round(middle))) - half, .w = step - 1, .h = 2 * half });
+        n += 1;
+    }
+    c.color(color);
+    _ = s.SDL_RenderFillRects(c.renderer, &columns, @intCast(n));
 }
 
 /// Trim handles glow amber, as trim tools commonly do in editors.

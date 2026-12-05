@@ -17,6 +17,7 @@ const View = timeline_view.View;
 const code_editor = @import("code_editor.zig");
 const user_files = @import("user_files.zig");
 const Filmstrip = @import("media/filmstrip.zig").Filmstrip;
+const Waveforms = @import("media/waveform.zig").Waveforms;
 const cursors = @import("ui/cursors.zig");
 const Recent = @import("project/recent.zig").Recent;
 const shortcut = @import("shortcut.zig");
@@ -137,6 +138,8 @@ pub const App = struct {
     library: media.Library,
     /// Thumbnails along video clips in the timeline; null if its thread couldn't start.
     filmstrip: ?*Filmstrip = null,
+    /// Waveforms along audio clips; null if its thread couldn't start.
+    waveforms: ?*Waveforms = null,
     bin: ui.ListBox = .{ .name = "Media files", .list = .{ .item_height = 56, .padding = 4 } },
     engine: *Engine,
     /// The newest rendered frame, shown in the viewer.
@@ -192,7 +195,7 @@ pub const App = struct {
     editor_field: ui.Input(512) = .{},
 
     pub fn init(events: Events, engine: *Engine) App {
-        return .{ .events = events, .engine = engine, .library = media.Library.init(allocator), .filmstrip = Filmstrip.create(allocator) catch null };
+        return .{ .events = events, .engine = engine, .library = media.Library.init(allocator), .filmstrip = Filmstrip.create(allocator) catch null, .waveforms = Waveforms.create(allocator) catch null };
     }
 
     pub fn deinit(self: *App) void {
@@ -208,6 +211,7 @@ pub const App = struct {
         if (self.texture) |t| s.SDL_DestroyTexture(t);
         self.library.deinit();
         if (self.filmstrip) |filmstrip| filmstrip.destroy();
+        if (self.waveforms) |waveforms| waveforms.destroy();
     }
 
     // --- Project lifecycle ---------------------------------------------------
