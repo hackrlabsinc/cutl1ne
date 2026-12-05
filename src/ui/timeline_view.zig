@@ -17,7 +17,7 @@ const property_gap = 2;
 /// The rows above the video tracks and below the audio tracks that hold the
 /// buttons adding a track of each kind.
 pub const add_row = 32;
-pub const add_button_width = 120;
+pub const add_button_width = 56;
 
 pub const View = struct {
     /// Pixels per frame.
@@ -257,6 +257,13 @@ pub const View = struct {
     }
 };
 
+/// The name the next track of `kind` will get, such as "V3".
+pub fn nextTrackLabel(buffer: []u8, timeline: model.Timeline, kind: model.Kind) [:0]const u8 {
+    var n: usize = 1;
+    for (timeline.tracks.items) |t| n += @intFromBool(t.kind == kind);
+    return std.fmt.bufPrintSentinel(buffer, "{s}{d}", .{ if (kind == .video) "V" else "A", n }, 0) catch "?";
+}
+
 pub fn trackLabel(buffer: []u8, timeline: model.Timeline, track: usize) [:0]const u8 {
     const kind = timeline.tracks.items[track].kind;
     var n: usize = 0;
@@ -304,6 +311,8 @@ test "tracks stack video upward and audio below, and hits find clips and edges" 
     try std.testing.expectEqual(@as(i64, 70), lane.lane.frame);
     var label: [8]u8 = undefined;
     try std.testing.expectEqualStrings("A1", trackLabel(&label, t, 2));
+    try std.testing.expectEqualStrings("V3", nextTrackLabel(&label, t, .video));
+    try std.testing.expectEqualStrings("A2", nextTrackLabel(&label, t, .audio));
 }
 
 test "zooming keeps the frame under the pointer in place" {

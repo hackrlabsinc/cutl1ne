@@ -581,7 +581,9 @@ fn drawTimeline(a: *const App, c: Canvas) void {
     for (tv.View.order(timeline.*, &order_buffer)) |ti| drawProperties(a, tracks_clip, r, timeline, ti, area);
     // Screen readers hear "Add video track" and "Add audio track"; see accessibility.zig.
     for ([_]model.Kind{ .video, .audio }) |kind| {
-        const label = if (kind == .video) "Video track" else "Audio track";
+        // Named for the track it adds; screen readers hear "Add video track".
+        var buffer: [8]u8 = undefined;
+        const label = tv.nextTrackLabel(&buffer, timeline.*, kind);
         const pressed = a.press == (if (kind == .video) Control.add_video else Control.add_audio);
         const hover: f32 = if (pressed) 1 else if (a.hover_add == kind) 0.7 else 0;
         (ui.Button{ .label = label, .icon = ui.Icon.lucide.plus, .subdued = true }).drawQuiet(tracks_clip, view.addRect(r, timeline.*, kind), t, hover);
