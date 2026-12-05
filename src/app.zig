@@ -40,6 +40,20 @@ pub const Drag = union(enum) {
     resize: struct { track: usize, y: i32, height: i32 },
 };
 
+pub const Edge = union(enum) {
+    trim: struct { track: usize, clip: usize, start: bool },
+    resize: usize,
+
+    /// The edge being dragged, if the drag is a trim or a resize.
+    pub fn ofDrag(drag: Drag) ?Edge {
+        return switch (drag) {
+            .trim => |t| .{ .trim = .{ .track = t.track, .clip = t.clip, .start = t.start } },
+            .resize => |r| .{ .resize = r.track },
+            else => null,
+        };
+    }
+};
+
 /// Buttons and other click targets outside the panels' own content.
 pub const Control = enum { code, export_project, play, add_video, add_audio, new_project, open_project, cancel_export };
 
@@ -83,6 +97,8 @@ pub const App = struct {
     drag: Drag = .none,
     press: ?Control = null,
     hover_clip: ?usize = null,
+    /// The timeline edge under the pointer: a clip's trim handle or a track's resize grip.
+    hover_edge: ?Edge = null,
     /// New project, Open project, or the recent projects list.
     welcome_focus: usize = 0,
     recent: Recent = .{ .allocator = allocator },
@@ -284,6 +300,12 @@ pub const App = struct {
     pub fn duration(self: *const App) i64 {
         const t = self.timeline() orelse return 0;
         return t.duration();
+    }
+
+    /// The timeline edge being dragged, or else the one under the pointer.
+    pub fn activeEdge(self: *const App) ?Edge {
+        if (Edge.ofDrag(self.drag)) |edge| return edge;
+        return if (self.drag == .none) self.hover_edge else null;
     }
 
     /// Zooms the timeline by `factor` around `x`, within the timeline's bounds.

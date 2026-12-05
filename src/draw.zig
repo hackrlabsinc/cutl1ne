@@ -445,8 +445,11 @@ fn drawTimeline(a: *const App, c: Canvas) void {
             tracks_clip.typeAt(head.x + 10, head.y + 28, std.fmt.bufPrintSentinel(&sp, "{d}×", .{track.speed}, 0) catch "", t.ink, 12, false);
         }
         if (selected_track and a.keyboard_focus and a.focus == .timeline) tracks_clip.pill(.{ .x = head.x + 3, .y = head.y + 8, .w = 3, .h = head.h - 16 }, t.ring);
-        // The grip for resizing sits under each header.
-        tracks_clip.pill(.{ .x = head.x + @divTrunc(head.w, 2) - 10, .y = head.y + head.h - 4, .w = 20, .h = 2 }, ui.blend(t.panel, t.muted, 0.5));
+        // The grip for resizing sits under each header, and lights up while in use.
+        const grip = Rect{ .x = head.x + @divTrunc(head.w, 2) - 10, .y = head.y + head.h - 4, .w = 20, .h = 2 };
+        const resizing = if (a.activeEdge()) |edge| edge == .resize and edge.resize == ti else false;
+        if (resizing) tracks_clip.glow(.{ .x = grip.x - 2, .y = grip.y - 1, .w = grip.w + 4, .h = grip.h + 2 }, 3, trim_color, 0.4);
+        tracks_clip.pill(grip, if (resizing) trim_color else ui.blend(t.panel, t.muted, 0.5));
         const lanes = tv.View.lanes(r);
         tracks_clip.rounded(.{ .x = lanes.x, .y = row.y, .w = lanes.w, .h = row.h }, 6, ui.blend(t.panel, t.background, 0.3));
         const lane_clip = tracks_clip.clipTo(.{ .x = lanes.x, .y = row.y, .w = lanes.w, .h = row.h });
@@ -459,7 +462,6 @@ fn drawTimeline(a: *const App, c: Canvas) void {
             if (chosen) lane_clip.rounded(.{ .x = cr.x - 2, .y = cr.y - 2, .w = cr.w + 4, .h = cr.h + 4 }, 7, t.ink);
             lane_clip.rounded(cr, 5, fill);
             const inner = lane_clip.clipTo(.{ .x = cr.x + 1, .y = cr.y, .w = @max(0, cr.w - 2), .h = cr.h });
-            defer inner.unclip(lane_clip);
             var x = cr.x + 8;
             const name = p.media[clip.media].name;
             const thumb_h = cr.h - 8;
@@ -474,6 +476,11 @@ fn drawTimeline(a: *const App, c: Canvas) void {
                 };
             }
             inner.typeAt(x, cr.y + 4, name, t.ink, 12, false);
+            inner.unclip(lane_clip);
+            if (a.activeEdge()) |edge| switch (edge) {
+                .trim => |e| if (e.track == ti and e.clip == ci) drawTrimEdge(lane_clip, cr, e.start),
+                .resize => {},
+            };
         }
     }
 
@@ -484,6 +491,27 @@ fn drawTimeline(a: *const App, c: Canvas) void {
         c.rounded(.{ .x = x - 5, .y = ruler.y + 14, .w = 11, .h = 10 }, 3, t.ink);
         c.fill(.{ .x = x, .y = ruler.y + 20, .w = 1, .h = area.y + area.h - ruler.y - 20 }, t.ink);
     }
+}
+
+/// Trim handles glow amber, as trim tools commonly do in editors.
+const trim_color: u24 = 0xf2b84b;
+
+/// A bar along the clip edge being trimmed or about to be, with a glow that
+/// fades into the clip and never spills outside it.
+fn drawTrimEdge(c: Canvas, clip: Rect, start: bool) void {
+    const w = 3;
+    // Inset from the clip's rounded corners.
+    const bar = Rect{ .x = if (start) clip.x + 1 else clip.x + clip.w - w - 1, .y = clip.y + 4, .w = w, .h = clip.h - 8 };
+    const reach = @min(10, @divTrunc(clip.w, 3));
+    var faint = c;
+    for (0..@intCast(@max(0, reach))) |i| {
+        const step: i32 = @intCast(i);
+        const fade = 1 - @as(f32, @floatFromInt(step)) / @as(f32, @floatFromInt(reach));
+        faint.opacity = c.opacity * 0.4 * fade * fade;
+        const x = if (start) bar.x + w + step else bar.x - 1 - step;
+        faint.fill(.{ .x = x, .y = bar.y, .w = 1, .h = bar.h }, trim_color);
+    }
+    c.pill(bar, trim_color);
 }
 
 fn drawMediaGhost(a: *const App, c: Canvas) void {

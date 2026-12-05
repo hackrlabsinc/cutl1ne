@@ -14,6 +14,7 @@ const draw = @import("draw.zig");
 const app_mod = @import("app.zig");
 const accessibility = @import("accessibility.zig");
 const shortcut = @import("shortcut.zig");
+const Cursors = @import("ui/cursors.zig").Cursors;
 const App = app_mod.App;
 const Control = app_mod.Control;
 const Region = layout.Region;
@@ -240,6 +241,8 @@ fn runEditor(args: []const [:0]const u8, capture: bool, smoke: bool) !u8 {
 
     var acc = accessibility.Accessibility.init(&app);
     defer acc.tree.deinit();
+    var cursors = Cursors.init();
+    defer cursors.deinit();
     var dirty = true;
     var previous = s.SDL_GetTicks();
     var checked_file: u64 = 0;
@@ -305,6 +308,7 @@ fn runEditor(args: []const [:0]const u8, capture: bool, smoke: bool) !u8 {
             accessibility.pending_value = null;
             dirty = true;
         }
+        cursors.show(app.activeEdge());
     }
 }
 
@@ -621,6 +625,20 @@ fn press(app: *App, x: i32, y: i32, clicks: u8) void {
     }
 }
 
+fn edgeAt(app: *const App, x: i32, y: i32) ?app_mod.Edge {
+    const timeline = app.timeline() orelse return null;
+    if (app.settings_open) return null;
+    const hit = app.view.hit(app.view_layout().timeline, timeline.*, x, y) orelse return null;
+    return switch (hit) {
+        .clip => |c| switch (c.part) {
+            .start, .end => .{ .trim = .{ .track = c.track, .clip = c.clip, .start = c.part == .start } },
+            .body => null,
+        },
+        .resize => |track| .{ .resize = track },
+        else => null,
+    };
+}
+
 fn motion(app: *App, x: i32, y: i32) bool {
     const r = app.view_layout().timeline;
     switch (app.drag) {
@@ -632,8 +650,10 @@ fn motion(app: *App, x: i32, y: i32) bool {
                 return changed;
             }
             const over = app.bin.hit(draw.binRect(app), x, y);
-            const changed = !std.meta.eql(over, app.hover_clip);
+            const edge = edgeAt(app, x, y);
+            const changed = !std.meta.eql(over, app.hover_clip) or !std.meta.eql(edge, app.hover_edge);
             app.hover_clip = over;
+            app.hover_edge = edge;
             return changed;
         },
         .scrub => app.seek(app.view.frameAt(r, x)),
@@ -772,7 +792,10 @@ fn handle(app: *App, event: *s.SDL_Event) bool {
             return true;
         },
         s.SDL_EVENT_MOUSE_BUTTON_UP => if (event.button.button == s.SDL_BUTTON_LEFT and s.SDL_ConvertEventToRenderCoordinates(renderer, event)) {
-            release(app, @intFromFloat(event.button.x), @intFromFloat(event.button.y));
+            const x: i32 = @intFromFloat(event.button.x);
+            const y: i32 = @intFromFloat(event.button.y);
+            release(app, x, y);
+            app.hover_edge = edgeAt(app, x, y);
             return true;
         },
         s.SDL_EVENT_MOUSE_MOTION => if (s.SDL_ConvertEventToRenderCoordinates(renderer, event)) {
@@ -781,7 +804,11 @@ fn handle(app: *App, event: *s.SDL_Event) bool {
             const revealed = app.drag == .none and app.pointWindowControls(.{ x, y });
             return motion(app, x, y) or revealed;
         },
-        s.SDL_EVENT_WINDOW_MOUSE_LEAVE => return app.pointWindowControls(null),
+        s.SDL_EVENT_WINDOW_MOUSE_LEAVE => {
+            const had_edge = app.hover_edge != null;
+            app.hover_edge = null;
+            return app.pointWindowControls(null) or had_edge;
+        },
         s.SDL_EVENT_MOUSE_WHEEL => if (s.SDL_ConvertEventToRenderCoordinates(renderer, event)) {
             const x: i32 = @intFromFloat(event.wheel.mouse_x);
             const y: i32 = @intFromFloat(event.wheel.mouse_y);
