@@ -13,6 +13,7 @@ const tv = @import("ui/timeline_view.zig");
 const draw = @import("draw.zig");
 const app_mod = @import("app.zig");
 const accessibility = @import("accessibility.zig");
+const shortcut = @import("shortcut.zig");
 const App = app_mod.App;
 const Control = app_mod.Control;
 const Region = layout.Region;
@@ -231,6 +232,8 @@ fn runEditor(args: []const [:0]const u8, capture: bool, smoke: bool) !u8 {
     if (capture and args.len >= 6) app.theme = if (std.mem.eql(u8, args[5], "light")) ui.Theme.light else ui.Theme.dark;
     const reduced = s.SDL_getenv("CUTL1NE_REDUCED_MOTION");
     app.reduced_motion = reduced != null and std.mem.eql(u8, std.mem.span(reduced), "1");
+    // Captures and smoke tests show the list but don't add to it.
+    app.loadRecent(!(capture or smoke));
     if (project_arg) |path| app.openProject(path);
 
     if (smoke or capture) return renderOnce(&app, surface, &canvas, density, capture_frame, if (capture) args[2] else null);
@@ -243,6 +246,7 @@ fn runEditor(args: []const [:0]const u8, capture: bool, smoke: bool) !u8 {
     while (true) {
         const now = s.SDL_GetTicks();
         var animating = app.bin.advance(draw.binRect(&app), now - previous, app.reduced_motion);
+        if (app.recent_list.advance(draw.recentRect(&app), now - previous, app.reduced_motion)) animating = true;
         const reveal = app.window_controls.reveal.value;
         if (app.window_controls.advance(now - previous, app.reduced_motion)) animating = true;
         if (reveal != app.window_controls.reveal.value) dirty = true;
@@ -335,6 +339,7 @@ fn renderOnce(app: *App, surface: backend.Surface, canvas: *backend.Canvas, dens
     }
     _ = s.SDL_SetRenderScale(surface.renderer, density, density);
     _ = app.bin.advance(draw.binRect(app), 0, true);
+    _ = app.recent_list.advance(draw.recentRect(app), 0, true);
     draw.draw(app, canvas.*);
     if (output) |path| {
         const shot = s.SDL_RenderReadPixels(surface.renderer, null) orelse return backend.fail();
@@ -360,7 +365,9 @@ fn actOn(app: *App, id: c_uint) void {
         ids.open_project => app.showDialog(.open),
         ids.import => app.showDialog(.import),
         else => {
-            if (id >= ids.speed and id < ids.speed + app_mod.speeds.len) {
+            if (id >= ids.recent and id < ids.recent + app.recent.paths.items.len) {
+                app.openRecent(id - ids.recent);
+            } else if (id >= ids.speed and id < ids.speed + app_mod.speeds.len) {
                 if (app.selection.track) |t| app.setSpeed(t, app_mod.speeds[id - ids.speed]);
             } else if (id >= ids.media_item and id < ids.clip) {
                 app.bin.select(draw.binRect(app), id - ids.media_item);
@@ -415,6 +422,7 @@ fn trackOrder(app: *const App, buffer: []usize) []usize {
 fn key(app: *App, code: s.SDL_Keycode, mods: u16) bool {
     const shift = mods & s.SDL_KMOD_SHIFT != 0;
     const ctrl = mods & s.SDL_KMOD_CTRL != 0;
+    const command = mods & shortcut.modifier != 0;
     if (app.settings_open) {
         switch (code) {
             s.SDLK_ESCAPE => app.settings_open = false,
@@ -422,12 +430,12 @@ fn key(app: *App, code: s.SDL_Keycode, mods: u16) bool {
             s.SDLK_BACKSPACE, s.SDLK_DELETE => app.editor_field.erase(code == s.SDLK_BACKSPACE),
             s.SDLK_LEFT, s.SDLK_RIGHT => app.editor_field.step(code == s.SDLK_RIGHT, shift, ctrl),
             s.SDLK_HOME, s.SDLK_END => app.editor_field.edge(code == s.SDLK_END, shift, true),
-            s.SDLK_A => if (ctrl) app.editor_field.selectAll(),
+            s.SDLK_A => if (command) app.editor_field.selectAll(),
             else => return false,
         }
         return true;
     }
-    if (ctrl) switch (code) {
+    if (command) switch (code) {
         s.SDLK_N => app.showDialog(.create),
         s.SDLK_O => app.showDialog(.open),
         s.SDLK_I => if (app.doc != null) app.showDialog(.import),
@@ -443,12 +451,49 @@ fn key(app: *App, code: s.SDL_Keycode, mods: u16) bool {
             if (doc.redo() catch false) app.projectChanged();
         },
         else => return false,
-    } else if (app.doc == null) switch (code) {
-        s.SDLK_TAB, s.SDLK_LEFT, s.SDLK_RIGHT => app.welcome_focus = 1 - app.welcome_focus,
-        s.SDLK_RETURN, s.SDLK_SPACE => app.showDialog(if (app.welcome_focus == 0) .create else .open),
-        else => return false,
+    } else if (app.doc == null) {
+        if (!keyOnWelcome(app, code, shift)) return false;
     } else if (!keyInProject(app, code, shift)) return false;
     app.keyboard_focus = true;
+    return true;
+}
+
+/// Tab moves between New project, Open project, and the recent projects list.
+fn keyOnWelcome(app: *App, code: s.SDL_Keycode, shift: bool) bool {
+    const stops: usize = if (app.recent.paths.items.len > 0) 3 else 2;
+    const list = draw.recentRect(app);
+    const in_list = app.welcome_focus == 2;
+    switch (code) {
+        s.SDLK_TAB => app.welcome_focus = (app.welcome_focus + if (shift) stops - 1 else 1) % stops,
+        s.SDLK_LEFT, s.SDLK_RIGHT => {
+            if (in_list) return false;
+            app.welcome_focus = 1 - app.welcome_focus;
+        },
+        s.SDLK_RETURN, s.SDLK_KP_ENTER, s.SDLK_SPACE => switch (app.welcome_focus) {
+            0 => app.showDialog(.create),
+            1 => app.showDialog(.open),
+            else => if (app.recent_list.selected) |i| app.openRecent(i),
+        },
+        s.SDLK_DOWN => {
+            if (in_list) app.recent_list.key(list, .down) else if (stops == 3) app.welcome_focus = 2 else return false;
+        },
+        s.SDLK_UP => {
+            if (!in_list) return false;
+            // Up from the first project returns to the buttons.
+            if (app.recent_list.selected == 0) app.welcome_focus = 0 else app.recent_list.key(list, .up);
+        },
+        s.SDLK_PAGEUP, s.SDLK_PAGEDOWN, s.SDLK_HOME, s.SDLK_END => {
+            if (!in_list) return false;
+            app.recent_list.key(list, switch (code) {
+                s.SDLK_PAGEUP => .page_up,
+                s.SDLK_PAGEDOWN => .page_down,
+                s.SDLK_HOME => .home,
+                else => .end,
+            });
+        },
+        else => return false,
+    }
+    if (app.welcome_focus == 2 and app.recent_list.selected == null) app.recent_list.select(list, 0);
     return true;
 }
 
@@ -518,7 +563,11 @@ fn keyInProject(app: *App, code: s.SDL_Keycode, shift: bool) bool {
 fn press(app: *App, x: i32, y: i32, clicks: u8) void {
     if (app.settings_open) return;
     app.press = controlAt(app, x, y);
-    if (app.press != null or app.doc == null) return;
+    if (app.press != null) return;
+    if (app.doc == null) {
+        app.pressed_recent = app.recent_list.hit(draw.recentRect(app), x, y);
+        return;
+    }
     const l = app.view_layout();
     if (l.regionAt(x, y)) |region| {
         app.focus = region;
@@ -575,6 +624,12 @@ fn motion(app: *App, x: i32, y: i32) bool {
     const r = app.view_layout().timeline;
     switch (app.drag) {
         .none => {
+            if (app.doc == null) {
+                const over = app.recent_list.hit(draw.recentRect(app), x, y);
+                const changed = !std.meta.eql(over, app.hover_recent);
+                app.hover_recent = over;
+                return changed;
+            }
             const over = app.bin.hit(draw.binRect(app), x, y);
             const changed = !std.meta.eql(over, app.hover_clip);
             app.hover_clip = over;
@@ -663,6 +718,11 @@ fn release(app: *App, x: i32, y: i32) void {
         if (controlAt(app, x, y) == pressed) activateControl(app, pressed);
         return;
     }
+    if (app.pressed_recent) |pressed| {
+        app.pressed_recent = null;
+        if (app.recent_list.hit(draw.recentRect(app), x, y) == pressed) app.openRecent(pressed);
+        return;
+    }
     const drag = app.drag;
     app.drag = .none;
     switch (drag) {
@@ -721,9 +781,13 @@ fn handle(app: *App, event: *s.SDL_Event) bool {
             return motion(app, x, y) or revealed;
         },
         s.SDL_EVENT_WINDOW_MOUSE_LEAVE => return app.pointWindowControls(null),
-        s.SDL_EVENT_MOUSE_WHEEL => if (app.doc != null and s.SDL_ConvertEventToRenderCoordinates(renderer, event)) {
+        s.SDL_EVENT_MOUSE_WHEEL => if (s.SDL_ConvertEventToRenderCoordinates(renderer, event)) {
             const x: i32 = @intFromFloat(event.wheel.mouse_x);
             const y: i32 = @intFromFloat(event.wheel.mouse_y);
+            if (app.doc == null) {
+                if (draw.recentRect(app).contains(x, y)) app.recent_list.wheel(draw.recentRect(app), event.wheel.y);
+                return true;
+            }
             const r = app.view_layout().timeline;
             if (draw.binRect(app).contains(x, y)) {
                 app.bin.wheel(draw.binRect(app), event.wheel.y);
@@ -767,6 +831,8 @@ test {
     _ = @import("media/stream.zig");
     _ = @import("render/compose.zig");
     _ = @import("project/document.zig");
+    _ = @import("project/recent.zig");
+    _ = draw;
     _ = @import("code_editor.zig");
     _ = @import("engine/playback.zig");
     _ = @import("ui/timeline_view.zig");

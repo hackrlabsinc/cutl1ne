@@ -83,7 +83,11 @@ The file is ordinary code, so it can compute the timeline with functions and loo
 
 ## Using the editor
 
+The start screen lists the 16 most recently opened projects; click one or press Enter on it to open it.
+
 Every change is saved to the project file at once. Ctrl+Z and Ctrl+Shift+Z undo and redo, including changes made in a code editor.
+
+On macOS, use Command (⌘) in place of Ctrl for the shortcuts below, except Ctrl+scroll.
 
 | Action | How |
 | --- | --- |

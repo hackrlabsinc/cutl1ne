@@ -3,11 +3,11 @@
     "chezui": {
       "flake": false,
       "locked": {
-        "lastModified": 1796348578,
-        "narHash": "sha256-aUgPoE2jgl2lPFbwWdFJFTCJIYE8J9lsOAGmm9J3cOs=",
+        "lastModified": 1796459476,
+        "narHash": "sha256-cOx4jS5fGGbXuwpoArpS4hqFFPX+Dqjoz09sT0KhJgM=",
         "ref": "refs/heads/main",
-        "rev": "c2d8dec4bc7b938960926aed26c30587a8d1ecba",
-        "revCount": 43,
+        "rev": "80e67402f9d146de176d14bdbdfe06acac3fa330",
+        "revCount": 44,
         "type": "git",
         "url": "ssh://git@github.com/hackrlabsinc/chezui"
       },

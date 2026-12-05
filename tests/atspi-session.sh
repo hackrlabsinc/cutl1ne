@@ -10,6 +10,9 @@ ffmpeg -v error -f lavfi -i testsrc2=size=1920x1080:rate=24:duration=3 -f lavfi 
 ffmpeg -v error -f lavfi -i sine=frequency=220:duration=95 -ar 48000 "$work/Room tone.wav"
 printf 'not media' > "$work/Notes.mp4"
 
+# The recent projects list goes in the work folder, not the user's.
+export XDG_DATA_HOME="$work/data"
+
 # A stand-in code editor that records the file it was asked to open.
 export XDG_CONFIG_HOME="$work/config"
 mkdir -p "$XDG_CONFIG_HOME/cutl1ne"
@@ -31,6 +34,8 @@ CUTL1NE_WORK="$work" python tests/atspi.py
 kill "$editor"
 wait "$editor" || true
 editor=
+grep -qx "$(realpath "$work/demo.c1")" "$XDG_DATA_HOME/cutl1ne/recent" || { echo "recent projects: demo.c1 wasn't recorded" >&2; exit 1; }
+echo "cutl1ne recent projects: opening a project records it"
 
 # The project the editor saved renders the same way from the command line.
 rm "$work/demo.mp4"

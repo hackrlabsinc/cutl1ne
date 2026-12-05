@@ -25,6 +25,7 @@ pub const ids = struct {
     pub const open_project = 27;
     pub const import = 29;
     pub const speed = 40; // 40–48
+    pub const recent = 60; // 60–75, one per recent project
     pub const media_item = 100; // one per media file
     pub const clip = 1000; // 1000 + track × 100 + clip
 };
@@ -51,6 +52,7 @@ pub const Accessibility = struct {
         h.update(std.mem.asBytes(&@as(u8, @intFromBool(app.doc != null))));
         h.update(std.mem.asBytes(&@as(u8, @intFromBool(app.exporting))));
         h.update(std.mem.asBytes(&@as(u8, @intFromBool(app.statusText() != null))));
+        h.update(std.mem.asBytes(&app.recent.paths.items.len));
         if (app.currentProject()) |p| h.update(std.mem.asBytes(&p.media.len));
         if (app.timeline()) |t| for (t.tracks.items) |track| h.update(std.mem.asBytes(&track.clips.items.len));
         var info = draw.Inspector{};
@@ -95,9 +97,16 @@ pub const Accessibility = struct {
         const w = self.tree.window;
         const kb = focused;
         if (app.doc == null) {
-            const labels = [_][:0]const u8{ "New project…", "Open project…" };
-            for (labels, 0..) |label, i| self.topNode(&b, w, .{ .name = label, .role = .button, .disabled = false, .focused = kb and app.welcome_focus == i }, if (i == 0) ids.new_project else ids.open_project);
+            for (draw.welcome_buttons, 0..) |button, i| self.topNode(&b, w, .{ .name = button.label, .role = .button, .disabled = false, .focused = kb and app.welcome_focus == i }, if (i == 0) ids.new_project else ids.open_project);
             if (app.statusText()) |text| self.status(&b, w, text);
+            if (app.recent.paths.items.len > 0) {
+                const list = b.node(w, app.recent_list.node(), 0);
+                if (rebuild) self.top.append(std.heap.c_allocator, list) catch {};
+                for (app.recent.paths.items, 0..) |path, i| {
+                    const n = b.node(list, app.recent_list.child(i, sentinel(std.fs.path.stem(path)), kb and app.welcome_focus == 2), @intCast(ids.recent + i));
+                    access.chez_description(n, path);
+                }
+            }
             return;
         }
         self.topNode(&b, w, .{ .name = "Edit as code", .role = .button, .disabled = false, .focused = false }, ids.code);

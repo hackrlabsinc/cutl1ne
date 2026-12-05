@@ -9,6 +9,7 @@ const layout = @import("layout.zig");
 const media = @import("media/library.zig");
 const model = @import("timeline/model.zig");
 const tv = @import("ui/timeline_view.zig");
+const shortcut = @import("shortcut.zig");
 const app_mod = @import("app.zig");
 const App = app_mod.App;
 const Control = app_mod.Control;
@@ -34,10 +35,32 @@ pub fn controlRect(a: *const App, control: Control) Rect {
     };
 }
 
+const welcome_button_width = 200;
+const welcome_width = 2 * welcome_button_width + 12;
+/// From the top of the wordmark to the top of the buttons.
+const welcome_above_buttons = 104;
+/// From the top of the buttons to the top of the recent projects list.
+const welcome_above_list = 40 + 32 + 28;
+
+/// The top of the welcome buttons. The wordmark, buttons, and recent projects
+/// are centered together, and the list scrolls when the window is too short.
+fn welcomeTop(a: *const App) i32 {
+    const count = a.recent.paths.items.len;
+    if (count == 0) return @divTrunc(a.height, 2) + 20;
+    const list = @as(i32, @intCast(count)) * a.recent_list.row_height + 2 * a.recent_list.padding;
+    const total = welcome_above_buttons + welcome_above_list + list;
+    return @max(32, @divTrunc(a.height - total, 2)) + welcome_above_buttons;
+}
+
 pub fn welcomeButton(a: *const App, i: usize) Rect {
-    const w = 200;
-    const x = @divTrunc(a.width, 2) - w - 6 + @as(i32, @intCast(i)) * (w + 12);
-    return .{ .x = x, .y = @divTrunc(a.height, 2) + 20, .w = w, .h = 40 };
+    const x = @divTrunc(a.width - welcome_width, 2) + @as(i32, @intCast(i)) * (welcome_button_width + 12);
+    return .{ .x = x, .y = welcomeTop(a), .w = welcome_button_width, .h = 40 };
+}
+
+pub fn recentRect(a: *const App) Rect {
+    const y = welcomeTop(a) + welcome_above_list;
+    const list = @as(i32, @intCast(a.recent.paths.items.len)) * a.recent_list.row_height + 2 * a.recent_list.padding;
+    return .{ .x = @divTrunc(a.width - welcome_width, 2), .y = y, .w = welcome_width, .h = @max(0, @min(list, a.height - 24 - y)) };
 }
 
 pub fn binRect(a: *const App) Rect {
@@ -90,33 +113,99 @@ pub fn draw(a: *const App, c: Canvas) void {
 }
 
 fn button(c: Canvas, r: Rect, label: [:0]const u8, t: ui.Theme, primary: bool, down: bool) void {
-    var b = ui.Button{ .label = label, .down = down };
-    if (!primary) {
-        // Secondary buttons use a raised neutral face rather than the primary color.
-        ui.raisedFace(c, r, 8, if (down) t.panel else t.raised, t, 1.5);
-        c.center(r, label, t.ink);
-        return;
-    }
-    b.draw(c, r, t, false);
+    (ui.Button{ .label = label, .down = down, .secondary = !primary }).draw(c, r, t, false);
 }
+
+pub const welcome_buttons = [_]struct { label: [:0]const u8, control: Control, shortcut: ui.Kbd }{
+    .{ .label = "New project", .control = .new_project, .shortcut = .{ .keys = &.{ shortcut.cap, "N" }, .spoken = shortcut.name(false, "N") } },
+    .{ .label = "Open project", .control = .open_project, .shortcut = .{ .keys = &.{ shortcut.cap, "O" }, .spoken = shortcut.name(false, "O") } },
+};
 
 fn drawWelcome(a: *const App, c: Canvas) void {
     const t = a.theme;
-    const cx = @divTrunc(a.width, 2);
-    const cy = @divTrunc(a.height, 2);
-    c.typeAt(cx, cy - 64, "cutl1ne", t.ink, 34, true);
-    c.centerSized(.{ .x = 0, .y = cy - 32, .w = a.width, .h = 30 }, "Edit video in the editor or in code. Projects are .c1 files.", t.muted, 15);
-    for ([_][:0]const u8{ "New project…", "Open project…" }, 0..) |label, i| {
-        const r = welcomeButton(a, i);
-        if (a.keyboard_focus and a.welcome_focus == i) c.rounded(.{ .x = r.x - 3, .y = r.y - 3, .w = r.w + 6, .h = r.h + 6 }, 11, t.ring);
-        button(c, r, label, t, i == 0, a.press == (if (i == 0) Control.new_project else Control.open_project));
+    const top = welcomeTop(a);
+    c.typeAt(@divTrunc(a.width, 2), top - 84, "cutl1ne", t.ink, 34, true);
+    c.centerSized(.{ .x = 0, .y = top - 52, .w = a.width, .h = 30 }, "Edit video in the editor or in code. Projects are .c1 files.", t.muted, 15);
+    for (welcome_buttons, 0..) |b, i| {
+        const welcome_button = ui.Button{ .label = b.label, .down = a.press == b.control, .secondary = i != 0, .shortcut = b.shortcut };
+        welcome_button.draw(c, welcomeButton(a, i), t, a.keyboard_focus and a.welcome_focus == i);
     }
-    c.centerSized(.{ .x = 0, .y = cy + 74, .w = a.width, .h = 24 }, "Ctrl+N   New       Ctrl+O   Open", t.muted, 13);
     if (a.statusText()) |text| {
         var buffer: [256]u8 = undefined;
         var line: [260]u8 = undefined;
-        c.centerSized(.{ .x = 0, .y = cy + 110, .w = a.width, .h = 24 }, terminated(&line, ui.fitText(c, text, a.width - 80, &buffer)), if (a.status_error) t.error_ink else t.muted, 13);
+        c.centerSized(.{ .x = 0, .y = top + 48, .w = a.width, .h = 20 }, terminated(&line, ui.fitText(c, text, a.width - 80, &buffer)), if (a.status_error) t.error_ink else t.muted, 13);
     }
+    if (a.recent.paths.items.len > 0) drawRecent(a, c);
+}
+
+fn drawRecent(a: *const App, c: Canvas) void {
+    const t = a.theme;
+    const body = recentRect(a);
+    const focused = a.keyboard_focus and a.welcome_focus == 2;
+    c.typeAt(body.x + 16, body.y - 24, "Recent projects", t.muted, 13, false);
+    const home = s.SDL_GetUserFolder(s.SDL_FOLDER_HOME);
+    const list = c.clipTo(body);
+    defer list.unclip(c);
+    const range = a.recent_list.visible(body);
+    for (range[0]..range[1]) |i| {
+        const path = a.recent.paths.items[i];
+        const row = a.recent_list.rowRect(body, i);
+        a.recent_list.drawRow(list, row, t, focused and a.recent_list.selected == i, focused, a.hover_recent == i);
+        const text_w = row.w - 24;
+        var buffer: [256]u8 = undefined;
+        list.text(row.x + 12, row.y + 6, ui.fitText(list, std.fs.path.stem(path), text_w, &buffer), t.ink);
+        var folder_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        var fitted: [std.fs.max_path_bytes]u8 = undefined;
+        // Canvas.measure is for 14-point text; the folder is drawn at 12.
+        const folder = fitFolder(list, folderName(path, home, &folder_buffer), @divTrunc(text_w * 14, 12), &fitted);
+        list.typeAt(row.x + 12, row.y + 27, folder, t.muted, 12, false);
+    }
+    a.recent_list.drawScrollbar(list, body, t);
+}
+
+/// `folder` fitted to `width` by replacing its leading folders with "…", since
+/// the folders nearest the project say the most about it.
+fn fitFolder(c: anytype, folder: []const u8, width: i32, buffer: []u8) []const u8 {
+    if (c.measure(folder) <= width) return folder;
+    var rest = folder;
+    while (std.mem.indexOfAnyPos(u8, rest, 1, "/\\")) |i| {
+        rest = rest[i..];
+        const shortened = std.fmt.bufPrint(buffer, "…{s}", .{rest}) catch return folder;
+        if (c.measure(shortened) <= width) return shortened;
+    }
+    return std.fmt.bufPrint(buffer, "…{s}", .{rest}) catch folder;
+}
+
+test "long folders keep their last folders" {
+    const Measure = struct {
+        // Every byte is one unit wide.
+        pub fn measure(_: @This(), text: []const u8) i32 {
+            return @intCast(text.len);
+        }
+    };
+    var buffer: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("~/films", fitFolder(Measure{}, "~/films", 10, &buffer));
+    // "…" is three bytes.
+    try std.testing.expectEqualStrings("…/c/films", fitFolder(Measure{}, "/a/b/c/films", 11, &buffer));
+    try std.testing.expectEqualStrings("…/films", fitFolder(Measure{}, "/a/b/c/films", 2, &buffer));
+}
+
+/// The folder holding `path`, with the home folder written as `~`.
+fn folderName(path: []const u8, home: ?[*:0]const u8, buffer: []u8) []const u8 {
+    const dir = std.fs.path.dirname(path) orelse return path;
+    const prefix = std.mem.trimEnd(u8, std.mem.span(home orelse return dir), "/\\");
+    if (prefix.len == 0 or !std.mem.startsWith(u8, dir, prefix)) return dir;
+    const rest = dir[prefix.len..];
+    if (rest.len > 0 and rest[0] != '/' and rest[0] != '\\') return dir;
+    return std.fmt.bufPrint(buffer, "~{s}", .{rest}) catch dir;
+}
+
+test "folders under home are written with a tilde" {
+    var buffer: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("~/films", folderName("/home/ana/films/a.c1", "/home/ana/", &buffer));
+    try std.testing.expectEqualStrings("~", folderName("/home/ana/a.c1", "/home/ana/", &buffer));
+    try std.testing.expectEqualStrings("/home/anabel", folderName("/home/anabel/a.c1", "/home/ana/", &buffer));
+    try std.testing.expectEqualStrings("/srv", folderName("/srv/a.c1", null, &buffer));
 }
 
 fn drawHeader(a: *const App, c: Canvas) void {
@@ -150,7 +239,7 @@ fn drawMedia(a: *const App, c: Canvas) void {
     (ui.Button{ .label = "Import", .down = false }).draw(c, importRect(a), t, false);
     const body = binRect(a);
     if (p.media.len == 0) {
-        (ui.Empty{ .title = "No media", .description = "Drop files here, or press Ctrl+I." }).draw(c, body, t);
+        (ui.Empty{ .title = "No media", .description = "Drop files here, or press " ++ shortcut.name(false, "I") ++ "." }).draw(c, body, t);
         return;
     }
     const list = c.clipTo(body);

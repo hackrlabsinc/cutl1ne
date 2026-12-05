@@ -14,6 +14,8 @@ const compose = @import("render/compose.zig");
 const Engine = @import("engine/playback.zig").Engine;
 const View = @import("ui/timeline_view.zig").View;
 const code_editor = @import("code_editor.zig");
+const Recent = @import("project/recent.zig").Recent;
+const shortcut = @import("shortcut.zig");
 const Rect = ui.Rect;
 const Region = layout.Region;
 
@@ -81,7 +83,12 @@ pub const App = struct {
     drag: Drag = .none,
     press: ?Control = null,
     hover_clip: ?usize = null,
+    /// New project, Open project, or the recent projects list.
     welcome_focus: usize = 0,
+    recent: Recent = .{ .allocator = allocator },
+    recent_list: ui.ListBox = .{ .name = "Recent projects", .row_height = 48 },
+    hover_recent: ?usize = null,
+    pressed_recent: ?usize = null,
 
     exporting: bool = false,
     progress: compose.Progress = .{},
@@ -107,6 +114,7 @@ pub const App = struct {
         }
         if (self.draft) |*d| d.deinit(allocator);
         if (self.doc) |*d| d.deinit();
+        self.recent.deinit();
         if (self.texture) |t| s.SDL_DestroyTexture(t);
         self.library.deinit();
     }
@@ -120,6 +128,8 @@ pub const App = struct {
         };
         if (self.doc) |*old| old.deinit();
         self.doc = doc;
+        self.recent.add(path);
+        self.recent_list.setCount(self.recent.paths.items.len);
         self.selection = .{};
         self.playhead = 0;
         self.view = .{};
@@ -133,6 +143,19 @@ pub const App = struct {
         }
         self.projectChanged();
         if (self.doc.?.problem) |problem| self.say(true, "{s}", .{problem});
+    }
+
+    pub fn loadRecent(self: *App, remember: bool) void {
+        self.recent.deinit();
+        self.recent = Recent.load(allocator, remember);
+        self.recent_list.setCount(self.recent.paths.items.len);
+    }
+
+    pub fn openRecent(self: *App, i: usize) void {
+        if (i >= self.recent.paths.items.len) return;
+        var path: [std.fs.max_path_bytes]u8 = undefined;
+        // Opening reorders the list, so open a copy of the path.
+        self.openProject(std.fmt.bufPrint(&path, "{s}", .{self.recent.paths.items[i]}) catch return);
     }
 
     pub fn createProject(self: *App, path: []const u8) void {
@@ -228,7 +251,7 @@ pub const App = struct {
     fn explain(self: *App, err: anyerror) void {
         const name = if (self.doc) |*d| d.fileName() else "the project";
         switch (err) {
-            error.Generated => self.say(true, "The timeline in {s} is built by code, so change it there (Ctrl+Shift+E)", .{name}),
+            error.Generated => self.say(true, "The timeline in {s} is built by code, so change it there (" ++ shortcut.name(true, "E") ++ ")", .{name}),
             error.Broken, error.ParseError => self.say(true, "Fix the error in {s} first", .{name}),
             error.WriteFailed => self.say(true, "Couldn't save {s}", .{name}),
             else => self.say(true, "That change couldn't be made: {t}", .{err}),
