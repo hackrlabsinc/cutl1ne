@@ -25,6 +25,7 @@ pub const ids = struct {
     pub const open_project = 27;
     pub const import = 29;
     pub const speed = 40; // 40–48
+    pub const menu_item = 50; // 50–59, the open menu's items
     pub const recent = 60; // 60–75, one per recent project
     pub const media_item = 100; // one per media file
     pub const clip = 1000; // 1000 + track × 100 + clip
@@ -53,6 +54,7 @@ pub const Accessibility = struct {
         h.update(std.mem.asBytes(&@as(u8, @intFromBool(app.exporting))));
         h.update(std.mem.asBytes(&@as(u8, @intFromBool(app.statusText() != null))));
         h.update(std.mem.asBytes(&app.recent.paths.items.len));
+        h.update(std.mem.asBytes(&@as(u8, @intFromBool(app.menuOpen()))));
         if (app.currentProject()) |p| h.update(std.mem.asBytes(&p.media.len));
         if (app.timeline()) |t| for (t.tracks.items) |track| h.update(std.mem.asBytes(&track.clips.items.len));
         var info = draw.Inspector{};
@@ -172,6 +174,13 @@ pub const Accessibility = struct {
                 var len: [16]u8 = undefined;
                 var cd: [80]u8 = undefined;
                 access.chez_description(n, std.fmt.bufPrintSentinel(&cd, "Starts {s}, length {s}", .{ model.formatTime(&at, clip.at, p.rate), model.formatTime(&len, track.length(clip), p.rate) }, 0) catch "");
+            }
+        }
+        if (app.menuOpen()) {
+            const menu = b.node(w, .{ .name = "Track menu", .role = .menu, .disabled = false, .focused = false }, 0);
+            if (rebuild) self.top.append(std.heap.c_allocator, menu) catch {};
+            for (app.track_menu.labels, 0..) |label, i| {
+                _ = b.node(menu, .{ .name = label, .role = .menu_item, .disabled = false, .focused = app.track_menu.active == i }, @intCast(ids.menu_item + i));
             }
         }
     }

@@ -124,6 +124,7 @@ pub fn draw(a: *const App, c: Canvas) void {
     if (divider) |d| ui.Dock.drawDivider(c, a.dock.dividerRect(a.dock.rects(area), d), a.dock.axis(d), t);
     if (moving != null) if (a.dock_drop) |drop| ui.Dock.drawDrop(c, a.dock.previewRect(area, drop), t);
     if (a.drag == .media) drawMediaGhost(a, c);
+    a.track_menu.draw(c, a.viewport(), t);
     if (a.settings_open) drawSettings(a, c);
 }
 

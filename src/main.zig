@@ -393,6 +393,7 @@ fn actOn(app: *App, id: c_uint) void {
         ids.new_project => app.showDialog(.create),
         ids.open_project => app.showDialog(.open),
         ids.import => app.showDialog(.import),
+        ids.menu_item...ids.menu_item + 9 => app.chooseMenu(id - ids.menu_item),
         else => {
             if (id >= ids.recent and id < ids.recent + app.recent.paths.items.len) {
                 app.openRecent(id - ids.recent);
@@ -452,6 +453,21 @@ fn key(app: *App, code: s.SDL_Keycode, mods: u16) bool {
     const shift = mods & s.SDL_KMOD_SHIFT != 0;
     const ctrl = mods & s.SDL_KMOD_CTRL != 0;
     const command = mods & shortcut.modifier != 0;
+    // An open menu takes the keyboard until it closes.
+    if (app.menuOpen()) {
+        switch (code) {
+            s.SDLK_UP, s.SDLK_DOWN => app.track_menu.move(code == s.SDLK_DOWN),
+            s.SDLK_RETURN, s.SDLK_KP_ENTER, s.SDLK_SPACE => app.chooseMenu(app.track_menu.active),
+            else => app.closeMenu(),
+        }
+        app.keyboard_focus = true;
+        return true;
+    }
+    if (app.doc != null and (code == s.SDLK_APPLICATION or (code == s.SDLK_F10 and shift))) {
+        if (!openMenuFromKeyboard(app)) return false;
+        app.keyboard_focus = true;
+        return true;
+    }
     // Alt+Shift and an arrow docks the focused panel along that edge of the window.
     if (mods & s.SDL_KMOD_ALT != 0 and shift and app.doc != null and !app.settings_open) {
         const side: ui.Dock.Side = switch (code) {
@@ -604,6 +620,11 @@ fn keyInProject(app: *App, code: s.SDL_Keycode, shift: bool) bool {
 
 fn press(app: *App, x: i32, y: i32, clicks: u8) void {
     if (app.settings_open) return;
+    // With a menu open, a click chooses an item or dismisses the menu, and does nothing else.
+    if (app.menuOpen()) {
+        if (app.menuItemAt(x, y)) |i| app.chooseMenu(i) else app.closeMenu();
+        return;
+    }
     app.press = controlAt(app, x, y);
     if (app.press != null) return;
     if (app.doc == null) {
@@ -671,6 +692,25 @@ fn press(app: *App, x: i32, y: i32, clicks: u8) void {
     }
 }
 
+/// Right-clicking a track's header opens its menu.
+fn rightPress(app: *App, x: i32, y: i32) void {
+    if (app.settings_open or app.doc == null) return;
+    app.closeMenu();
+    const timeline = app.timeline() orelse return;
+    const hit = app.view.hit(app.view_layout().timeline, timeline.*, x, y) orelse return;
+    if (hit == .head) app.openTrackMenu(hit.head, x, y);
+}
+
+/// Shift+F10 or the Menu key opens the selected track's menu beside its header.
+fn openMenuFromKeyboard(app: *App) bool {
+    const track = app.selection.track orelse return false;
+    if (app.selection.clip != null) return false;
+    const timeline = app.timeline() orelse return false;
+    const row = app.view.row(app.view_layout().timeline, timeline.*, track);
+    app.openTrackMenu(track, row.x + 24, row.y + @divTrunc(row.h, 2));
+    return true;
+}
+
 fn edgeAt(app: *const App, x: i32, y: i32) ?app_mod.Edge {
     const timeline = app.timeline() orelse return null;
     if (app.settings_open) return null;
@@ -693,6 +733,12 @@ fn motion(app: *App, x: i32, y: i32) bool {
                 const over = app.recent_list.hit(draw.recentRect(app), x, y);
                 const changed = !std.meta.eql(over, app.hover_recent);
                 app.hover_recent = over;
+                return changed;
+            }
+            if (app.menuOpen()) {
+                const item = app.menuItemAt(x, y) orelse return false;
+                const changed = item != app.track_menu.active;
+                app.track_menu.active = item;
                 return changed;
             }
             const over = app.bin.hit(draw.binRect(app), x, y);
@@ -852,8 +898,14 @@ fn handle(app: *App, event: *s.SDL_Event) bool {
             app.editor_field.insert(std.mem.span(event.text.text)) catch {};
             return true;
         },
-        s.SDL_EVENT_MOUSE_BUTTON_DOWN => if (event.button.button == s.SDL_BUTTON_LEFT and s.SDL_ConvertEventToRenderCoordinates(renderer, event)) {
-            press(app, @intFromFloat(event.button.x), @intFromFloat(event.button.y), event.button.clicks);
+        s.SDL_EVENT_MOUSE_BUTTON_DOWN => if (s.SDL_ConvertEventToRenderCoordinates(renderer, event)) {
+            const x: i32 = @intFromFloat(event.button.x);
+            const y: i32 = @intFromFloat(event.button.y);
+            switch (event.button.button) {
+                s.SDL_BUTTON_LEFT => press(app, x, y, event.button.clicks),
+                s.SDL_BUTTON_RIGHT => rightPress(app, x, y),
+                else => return false,
+            }
             return true;
         },
         s.SDL_EVENT_MOUSE_BUTTON_UP => if (event.button.button == s.SDL_BUTTON_LEFT and s.SDL_ConvertEventToRenderCoordinates(renderer, event)) {

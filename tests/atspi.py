@@ -159,6 +159,20 @@ wait(lambda: track("V1").description == "Video track, 2× speed, 2 clips" and st
 wait(lambda: "speed = 2," in source() and "to = \"00:00:01:12\"" in source(), "clip positions scale with the speed")
 assert track("V1")[1].description == "Starts 00:00:00:18, length 00:00:00:18"
 
+# Track menu: a new track's menu deletes it, and undo brings it back.
+act(find(panel("Timeline"), "Add video track"))
+wait(lambda: track("V2") is not None, "Add video track adds V2")
+keys("shift+F10")
+menu = wait(lambda: find(window, "Track menu"), "Shift+F10 opens the selected track's menu")
+assert [item.name for item in menu] == ["Delete track"]
+keys("Return")
+wait(lambda: track("V2") is None and find(window, "Track menu") is None, "Delete track removes V2 and closes the menu")
+wait(lambda: notice() == "Deleted V2", "deleting a track says so")
+keys("ctrl+z")
+wait(lambda: track("V2") is not None, "Ctrl+Z brings the track back")
+keys("ctrl+shift+z")
+wait(lambda: track("V2") is None, "Ctrl+Shift+Z deletes it again")
+
 # Project files: Edit as code opens the file; edits made there reload, including mistakes.
 act(find(window, "Edit as code"))
 wait(lambda: os.path.exists(os.path.join(work, "opened")), "the code editor starts")

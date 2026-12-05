@@ -12,7 +12,8 @@ const Document = @import("project/document.zig").Document;
 const document = @import("project/document.zig");
 const compose = @import("render/compose.zig");
 const Engine = @import("engine/playback.zig").Engine;
-const View = @import("ui/timeline_view.zig").View;
+const timeline_view = @import("ui/timeline_view.zig");
+const View = timeline_view.View;
 const code_editor = @import("code_editor.zig");
 const user_files = @import("user_files.zig");
 const cursors = @import("ui/cursors.zig");
@@ -22,6 +23,9 @@ const Rect = ui.Rect;
 const Region = layout.Region;
 
 pub const allocator = std.heap.c_allocator;
+
+/// What a track's menu offers, in order; see `chooseMenu`.
+const track_actions = [_][:0]const u8{"Delete track"};
 
 /// Track speeds offered by Shift+[ and Shift+], and by the Inspector.
 pub const speeds = [_]f64{ 0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4 };
@@ -113,6 +117,9 @@ pub const App = struct {
     hover_divider: ?ui.Dock.Divider = null,
     /// Where a moved panel would land if dropped now.
     dock_drop: ?ui.Dock.Drop = null,
+    /// The menu a track's header opens on right-click, and the track it's for.
+    track_menu: ui.Menu = .{ .labels = &track_actions },
+    menu_track: ?usize = null,
     /// New project, Open project, or the recent projects list.
     welcome_focus: usize = 0,
     recent: Recent = .{ .allocator = allocator },
@@ -403,20 +410,88 @@ pub const App = struct {
         self.say(false, "Cut {d} clip{s} at {s}", .{ count, if (count == 1) "" else "s", self.timecode(self.playhead) });
     }
 
+    /// Deletes the selected clip, or the selected track when no clip is selected.
     pub fn deleteSelected(self: *App) void {
         const track = self.selection.track orelse return;
-        const clip = self.selection.clip orelse return;
+        const clip = self.selection.clip orelse return self.deleteTrack(track);
         var next = self.editable() orelse return;
         _ = next.tracks.items[track].clips.orderedRemove(clip);
         self.commit(&next);
         self.selection.clip = null;
     }
 
+    /// Removes a track and its clips. Undo brings both back.
+    pub fn deleteTrack(self: *App, track: usize) void {
+        var next = self.editable() orelse return;
+        if (track >= next.tracks.items.len) return next.deinit(allocator);
+        var label: [8]u8 = undefined;
+        const name = allocator.dupe(u8, timeline_view.trackLabel(&label, next, track)) catch return next.deinit(allocator);
+        defer allocator.free(name);
+        var removed = next.tracks.orderedRemove(track);
+        const clips = removed.clips.items.len;
+        removed.clips.deinit(allocator);
+        self.commit(&next);
+        self.selection = .{};
+        if (clips == 0) self.say(false, "Deleted {s}", .{name}) else self.say(false, "Deleted {s} and its {d} clip{s}", .{ name, clips, if (clips == 1) "" else "s" });
+    }
+
+    // --- Track menu ----------------------------------------------------------
+
+    pub fn menuOpen(self: *const App) bool {
+        return self.track_menu.anchor != null;
+    }
+
+    /// Opens the track menu for `track` at (x, y), selecting the track.
+    pub fn openTrackMenu(self: *App, track: usize, x: i32, y: i32) void {
+        self.selection = .{ .track = track };
+        self.focus = .timeline;
+        self.menu_track = track;
+        // The menu covers what was hovered, so nothing beneath it stays highlighted.
+        self.hover_edge = null;
+        self.hover_divider = null;
+        _ = self.dock.hoverTitle(null);
+        ui.ContextMenu.open(&self.track_menu, x, y);
+    }
+
+    pub fn closeMenu(self: *App) void {
+        self.track_menu.anchor = null;
+        self.menu_track = null;
+    }
+
+    /// Runs track menu item `i` and closes the menu.
+    pub fn chooseMenu(self: *App, i: usize) void {
+        const track = self.menu_track orelse return self.closeMenu();
+        self.closeMenu();
+        switch (i) {
+            0 => self.deleteTrack(track),
+            else => {},
+        }
+    }
+
+    /// The whole window, which menus stay inside.
+    pub fn viewport(self: *const App) ui.Rect {
+        return .{ .x = 0, .y = 0, .w = self.width, .h = self.height };
+    }
+
+    /// The track menu item at (x, y), when the menu is open.
+    pub fn menuItemAt(self: *const App, x: i32, y: i32) ?usize {
+        if (!self.menuOpen()) return null;
+        for (0..self.track_menu.labels.len) |i| if (self.track_menu.row(self.viewport(), i).contains(x, y)) return i;
+        return null;
+    }
+
     pub fn addTrack(self: *App, kind: model.Kind) void {
         var next = self.editable() orelse return;
         next.tracks.append(allocator, .{ .kind = kind }) catch {};
-        self.selection = .{ .track = next.tracks.items.len - 1 };
         self.commit(&next);
+        // The file lists video tracks before audio ones, so the new track's index
+        // is only known after the commit: it's the last track of its kind.
+        const current = self.timeline() orelse return;
+        var last: ?usize = null;
+        for (current.tracks.items, 0..) |track, i| if (track.kind == kind) {
+            last = i;
+        };
+        self.selection = .{ .track = last };
     }
 
     /// Steps the selected track's speed through `speeds`.
