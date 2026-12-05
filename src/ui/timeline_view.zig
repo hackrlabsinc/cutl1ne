@@ -11,6 +11,9 @@ pub const head_width = 92;
 /// Grab zone for trimming at each clip edge, and for resizing below each track.
 pub const edge = 6;
 pub const resize_zone = 5;
+/// The height of a lane showing one clip property under an expanded track.
+pub const property_height = 40;
+const property_gap = 2;
 
 pub const View = struct {
     /// Pixels per frame.
@@ -57,22 +60,70 @@ pub const View = struct {
         return buffer[0..n];
     }
 
-    /// The row a track occupies: header and lane share it.
+    /// The row of a track's clips: header and lane share it. Property lanes, when
+    /// the track is expanded, follow below it.
     pub fn row(self: View, r: Rect, timeline: model.Timeline, track: usize) Rect {
         var buffer: [64]usize = undefined;
         const area = trackArea(r);
         var y = area.y - self.vscroll;
         for (order(timeline, &buffer)) |i| {
-            const h = timeline.tracks.items[i].height;
-            if (i == track) return .{ .x = area.x, .y = y, .w = area.w, .h = h };
-            y += h + 4;
+            const t = timeline.tracks.items[i];
+            if (i == track) return .{ .x = area.x, .y = y, .w = area.w, .h = t.height };
+            y += block(t) + 4;
         }
         return .{ .x = area.x, .y = y, .w = area.w, .h = 0 };
     }
 
+    /// A track's whole height: its row, and its property lanes when expanded.
+    pub fn block(track: model.Track) i32 {
+        if (!track.expanded) return track.height;
+        const lanes_shown: i32 = @intCast(model.Property.of(track.kind).len);
+        return track.height + lanes_shown * (property_height + property_gap);
+    }
+
+    /// The lane for the `i`th of an expanded track's properties.
+    pub fn propertyRow(self: View, r: Rect, timeline: model.Timeline, track: usize, i: usize) Rect {
+        const main = self.row(r, timeline, track);
+        return .{ .x = main.x, .y = main.y + main.h + property_gap + @as(i32, @intCast(i)) * (property_height + property_gap), .w = main.w, .h = property_height };
+    }
+
+    /// The button in a track's header that shows or hides its property lanes.
+    pub fn expandRect(main: Rect) Rect {
+        return .{ .x = main.x + head_width - 26, .y = main.y + 6, .w = 20, .h = 20 };
+    }
+
+    /// Where `value` of `property` sits in a lane: the bottom is the lowest value.
+    pub fn curveY(lane: Rect, property: model.Property, value: f32) i32 {
+        const range = property.range();
+        const t = (value - range[0]) / (range[1] - range[0]);
+        const inner: f32 = @floatFromInt(lane.h - 8);
+        return lane.y + 4 + @as(i32, @intFromFloat(@round((1 - t) * inner)));
+    }
+
+    /// The value of `property` at height `y` in a lane, within its range.
+    pub fn valueAt(lane: Rect, property: model.Property, y: i32) f32 {
+        const range = property.range();
+        const inner: f32 = @floatFromInt(@max(1, lane.h - 8));
+        const t = 1 - @as(f32, @floatFromInt(y - lane.y - 4)) / inner;
+        return std.math.clamp(range[0] + t * (range[1] - range[0]), range[0], range[1]);
+    }
+
+    /// Where a clip's source frame `frame` sits on the timeline, in pixels.
+    pub fn pointX(self: View, r: Rect, track: model.Track, clip: model.Clip, frame: f64) i32 {
+        const at = @as(f64, @floatFromInt(clip.at)) + (frame - @as(f64, @floatFromInt(clip.from))) / track.speed;
+        return lanes(r).x + @as(i32, @intFromFloat(@round((at - self.scroll) * self.zoom)));
+    }
+
+    /// The clip source frame under `x` on a track, for placing curve points.
+    pub fn sourceAt(self: View, r: Rect, track: model.Track, clip: model.Clip, x: i32) i64 {
+        const at = @as(f64, @floatFromInt(x - lanes(r).x)) / self.zoom + self.scroll;
+        const source = @as(f64, @floatFromInt(clip.from)) + (at - @as(f64, @floatFromInt(clip.at))) * track.speed;
+        return std.math.clamp(@as(i64, @intFromFloat(@round(source))), clip.from, clip.to - 1);
+    }
+
     pub fn contentHeight(timeline: model.Timeline) i32 {
         var h: i32 = 0;
-        for (timeline.tracks.items) |track| h += track.height + 4;
+        for (timeline.tracks.items) |track| h += block(track) + 4;
         return h;
     }
 
@@ -108,6 +159,10 @@ pub const View = struct {
         resize: usize,
         clip: struct { track: usize, clip: usize, part: Part },
         lane: struct { track: usize, frame: i64 },
+        /// The button that shows or hides a track's property lanes.
+        expand: usize,
+        /// A property lane: the clip there, if any, and the point near the pointer.
+        curve: struct { track: usize, property: model.Property, clip: ?usize },
     };
 
     pub fn hit(self: View, r: Rect, timeline: model.Timeline, x: i32, y: i32) ?Hit {
@@ -117,10 +172,18 @@ pub const View = struct {
         var buffer: [64]usize = undefined;
         for (order(timeline, &buffer)) |i| {
             const rr = self.row(r, timeline, i);
+            const track = timeline.tracks.items[i];
+            if (expandRect(rr).contains(x, y)) return .{ .expand = i };
             if (y >= rr.y + rr.h - resize_zone and y < rr.y + rr.h + 3 and x < lanes(r).x) return .{ .resize = i };
+            if (track.expanded) for (model.Property.of(track.kind), 0..) |property, pi| {
+                const lane = self.propertyRow(r, timeline, i, pi);
+                if (!lane.contains(x, y)) continue;
+                if (x < lanes(r).x) return .{ .head = i };
+                const frame = self.frameAt(r, x);
+                return .{ .curve = .{ .track = i, .property = property, .clip = track.clipAt(frame) } };
+            };
             if (y < rr.y or y >= rr.y + rr.h) continue;
             if (x < lanes(r).x) return .{ .head = i };
-            const track = timeline.tracks.items[i];
             for (track.clips.items, 0..) |_, ci| {
                 const cr = self.clipRect(r, timeline, i, ci);
                 if (x < cr.x - 2 or x >= cr.x + cr.w + 2) continue;

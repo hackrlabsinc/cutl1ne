@@ -76,7 +76,8 @@ A project returns `cutl1ne.project { ... }` with:
 
 - `name`, `width`, `height`, and `fps`, which is a number or a string such as `"30000/1001"`.
 - `media`: names for files, relative to the project folder.
-- `timeline`: `video` and `audio` lists of tracks. Each track has `clips`, and optionally `speed` and `height`. A clip has `media`, `at`, `from`, and `to`. Times are timecodes (`"00:01:02:12"`), durations such as `"1m30s"`, `"2.5s"`, or `"48f"`, or numbers of seconds.
+- `timeline`: `video` and `audio` lists of tracks. Each track has `clips`, and optionally `speed`, `height`, and `expanded`. A clip has `media`, `at`, `from`, and `to`. Times are timecodes (`"00:01:02:12"`), durations such as `"1m30s"`, `"2.5s"`, or `"48f"`, or numbers of seconds.
+- Clip properties, optionally: `volume` for audio clips, from 0 to 2; `opacity`, from 0 to 1, and `brightness`, from -1 to 1, for video clips. Each is a number, or a list of up to 16 `{ time, value }` points, such as `volume = { { "00:00:01:00", 1 }, { "00:00:03:00", 0 } }`, which glides from one to the next. Point times are in the clip's media, so a curve stays on the same pictures and sounds when the clip is trimmed, cut, or sped up.
 - `export`: `path`, `video` (`"h264"`, `"hevc"`, `"av1"`, `"vp9"`, or `"prores"`), `audio` (`"aac"`, `"opus"`, `"flac"`, or `"mp3"`), and `quality`, from 0 (best) to 51.
 
 The file is ordinary code, so it can compute the timeline with functions and loops. The editor keeps your comments and formatting when it saves. If the timeline is built by code, the editor leaves it alone and asks you to change it in the file.
@@ -100,6 +101,7 @@ On macOS, use Command (⌘) in place of Ctrl for the shortcuts below, except Ctr
 | Delete | Delete removes the selected clip |
 | Tracks | **Video track** and **Audio track** in the Timeline add tracks; drag the grip under a track's name to resize it; ↑ and ↓ select tracks. Right-click a track's name, or press Shift+F10, for **Delete track**; Delete also removes a selected track and its clips |
 | Speed | Shift+[ and Shift+] slow down or speed up the selected track, or choose a speed in the Inspector. Audio keeps its pitch |
+| Clip properties | The arrow beside a track's name shows a lane for each property of its clips: volume, or opacity and brightness. Click a lane to add a point, drag points to change them, and double-click or right-click a point to remove it. The Inspector's sliders set the selected clip's properties at the playhead; with the Inspector focused, ↑ and ↓ choose a property and ← and → change it |
 | Zoom | Ctrl+scroll, or + and − |
 | Export | **Export** or Ctrl+E |
 | Edit as code | **Edit as code** or Ctrl+Shift+E |

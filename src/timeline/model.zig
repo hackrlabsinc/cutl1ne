@@ -69,9 +69,129 @@ pub const Clip = struct {
     /// The source range used, in source frames at the project rate.
     from: i64,
     to: i64,
+    /// How each property changes over the clip; see `Property`.
+    curves: std.EnumArray(Property, Curve) = .initFill(.{}),
 
     pub fn sourceLength(self: Clip) i64 {
         return self.to - self.from;
+    }
+
+    /// Property `property` at source frame `frame`.
+    pub fn value(self: *const Clip, property: Property, frame: f64) f32 {
+        return self.curves.getPtrConst(property).at(frame, property.default());
+    }
+};
+
+/// What a clip's curves can change: volume for sound, opacity and brightness for pictures.
+pub const Property = enum {
+    volume,
+    opacity,
+    brightness,
+
+    pub fn default(self: Property) f32 {
+        return switch (self) {
+            .volume, .opacity => 1,
+            .brightness => 0,
+        };
+    }
+
+    /// The lowest and highest values: volume up to twice as loud, brightness
+    /// from black to white.
+    pub fn range(self: Property) [2]f32 {
+        return switch (self) {
+            .volume => .{ 0, 2 },
+            .opacity => .{ 0, 1 },
+            .brightness => .{ -1, 1 },
+        };
+    }
+
+    pub fn label(self: Property) [:0]const u8 {
+        return switch (self) {
+            .volume => "Volume",
+            .opacity => "Opacity",
+            .brightness => "Brightness",
+        };
+    }
+
+    /// The properties clips on a track of `kind` have.
+    pub fn of(kind: Kind) []const Property {
+        return switch (kind) {
+            .audio => &.{.volume},
+            .video => &.{ .opacity, .brightness },
+        };
+    }
+};
+
+/// A value at a source frame of a clip's media.
+pub const Point = struct { frame: i64 = 0, value: f32 = 0 };
+
+/// A property over time: points at source frames, with straight lines between
+/// them. Before the first point and after the last, the value holds. With no
+/// points the property keeps its default; one point sets it for the whole clip.
+/// Points mark the source, so cutting, trimming, moving, or speeding up a clip
+/// leaves its curve on the same pictures and sounds.
+pub const Curve = struct {
+    /// Points are kept in the clip itself, so clips copy and compare as values.
+    pub const capacity = 16;
+    len: u8 = 0,
+    points: [capacity]Point = @splat(.{}),
+
+    pub fn slice(self: *const Curve) []const Point {
+        return self.points[0..self.len];
+    }
+
+    /// A curve that holds `v` throughout.
+    pub fn constant(v: f32) Curve {
+        var curve = Curve{};
+        curve.points[0] = .{ .value = v };
+        curve.len = 1;
+        return curve;
+    }
+
+    pub fn at(self: *const Curve, frame: f64, default: f32) f32 {
+        const points = self.slice();
+        if (points.len == 0) return default;
+        if (frame <= @as(f64, @floatFromInt(points[0].frame))) return points[0].value;
+        for (points[1..], 1..) |point, i| {
+            const right: f64 = @floatFromInt(point.frame);
+            if (frame >= right) continue;
+            const before = points[i - 1];
+            const left: f64 = @floatFromInt(before.frame);
+            const t: f32 = @floatCast((frame - left) / (right - left));
+            return before.value + (point.value - before.value) * t;
+        }
+        return points[points.len - 1].value;
+    }
+
+    /// Sets the value at `frame`, replacing a point already there. Returns the
+    /// point's index, or null when the curve is full.
+    pub fn set(self: *Curve, frame: i64, v: f32) ?usize {
+        var i: usize = 0;
+        while (i < self.len and self.points[i].frame < frame) i += 1;
+        if (i < self.len and self.points[i].frame == frame) {
+            self.points[i].value = v;
+            return i;
+        }
+        if (self.len == capacity) return null;
+        std.mem.copyBackwards(Point, self.points[i + 1 .. self.len + 1], self.points[i..self.len]);
+        self.points[i] = .{ .frame = frame, .value = v };
+        self.len += 1;
+        return i;
+    }
+
+    pub fn remove(self: *Curve, i: usize) void {
+        if (i >= self.len) return;
+        std.mem.copyForwards(Point, self.points[i .. self.len - 1], self.points[i + 1 .. self.len]);
+        self.len -= 1;
+        self.points[self.len] = .{};
+    }
+
+    /// Moves point `i`, keeping it between its neighbors so the order holds.
+    pub fn move(self: *Curve, i: usize, frame: i64, v: f32) void {
+        if (i >= self.len) return;
+        const low = if (i > 0) self.points[i - 1].frame + 1 else std.math.minInt(i64);
+        const high = if (i + 1 < self.len) self.points[i + 1].frame - 1 else std.math.maxInt(i64);
+        self.points[i] = .{ .frame = std.math.clamp(frame, low, @max(low, high)), .value = v };
     }
 };
 
@@ -87,6 +207,8 @@ pub const Track = struct {
     speed: f64 = 1,
     /// Display height in the timeline, in logical pixels.
     height: i32 = default_track_height,
+    /// Whether the timeline shows a lane for each of the clips' properties under the track.
+    expanded: bool = false,
     /// Sorted by `at`, without overlaps.
     clips: std.ArrayList(Clip) = .empty,
 
@@ -137,7 +259,11 @@ pub const Track = struct {
         const cut = clip.from + @as(i64, @intFromFloat(@round(@as(f64, @floatFromInt(t - clip.at)) * self.speed)));
         if (cut <= clip.from or cut >= clip.to) return false;
         self.clips.items[i].to = cut;
-        try self.clips.insert(allocator, i + 1, .{ .media = clip.media, .at = t, .from = cut, .to = clip.to });
+        // The second half keeps everything else, its curves included.
+        var second = clip;
+        second.at = t;
+        second.from = cut;
+        try self.clips.insert(allocator, i + 1, second);
         return true;
     }
 
@@ -233,6 +359,7 @@ pub fn write(writer: anytype, timeline: Timeline, media_names: []const []const u
             try writer.writeAll("{");
             if (track.speed != 1) try writer.print(" speed = {d},", .{track.speed});
             if (track.height != default_track_height) try writer.print(" height = {d},", .{track.height});
+            if (track.expanded) try writer.writeAll(" expanded = true,");
             if (track.clips.items.len == 0) {
                 try writer.writeAll(" clips = {} },\n");
                 continue;
@@ -243,7 +370,9 @@ pub fn write(writer: anytype, timeline: Timeline, media_names: []const []const u
                 var b: [16]u8 = undefined;
                 var c: [16]u8 = undefined;
                 try tabs(writer, indent + 3);
-                try writer.print("{{ media = \"{s}\", at = \"{s}\", from = \"{s}\", to = \"{s}\" }},\n", .{ media_names[clip.media], formatTime(&a, clip.at, rate), formatTime(&b, clip.from, rate), formatTime(&c, clip.to, rate) });
+                try writer.print("{{ media = \"{s}\", at = \"{s}\", from = \"{s}\", to = \"{s}\"", .{ media_names[clip.media], formatTime(&a, clip.at, rate), formatTime(&b, clip.from, rate), formatTime(&c, clip.to, rate) });
+                try writeCurves(writer, clip, rate);
+                try writer.writeAll(" },\n");
             }
             try tabs(writer, indent + 2);
             try writer.writeAll("} },\n");
@@ -253,6 +382,33 @@ pub fn write(writer: anytype, timeline: Timeline, media_names: []const []const u
     }
     try tabs(writer, indent);
     try writer.writeAll("}");
+}
+
+/// A clip's properties after its times: `volume = 0.5` for one value, or a list
+/// of `{ time, value }` points at source times.
+fn writeCurves(writer: anytype, clip: Clip, rate: Rate) !void {
+    for (std.enums.values(Property)) |property| {
+        const points = clip.curves.getPtrConst(property).slice();
+        if (points.len == 0) continue;
+        try writer.print(", {t} = ", .{property});
+        if (points.len == 1) {
+            try writeValue(writer, points[0].value);
+            continue;
+        }
+        try writer.writeAll("{");
+        for (points, 0..) |point, i| {
+            var time: [16]u8 = undefined;
+            try writer.print("{s} {{ \"{s}\", ", .{ if (i == 0) "" else ",", formatTime(&time, point.frame, rate) });
+            try writeValue(writer, point.value);
+            try writer.writeAll(" }");
+        }
+        try writer.writeAll(" }");
+    }
+}
+
+/// A value to three decimal places, without trailing zeros.
+fn writeValue(writer: anytype, v: f32) !void {
+    try writer.print("{d}", .{@round(@as(f64, v) * 1000) / 1000});
 }
 
 fn tabs(writer: anytype, n: usize) !void {
@@ -317,6 +473,50 @@ test "changing speed keeps touching clips touching, never overlapping" {
     }
     // Back at 1×, everything is where it started.
     try std.testing.expectEqual(@as(i64, 1900), track.clips.items[3].at);
+}
+
+test "curves hold before and after their points and glide between them" {
+    var curve = Curve{};
+    try std.testing.expectEqual(@as(f32, 0.7), curve.at(10, 0.7));
+    _ = curve.set(100, 1);
+    try std.testing.expectEqual(@as(f32, 1), curve.at(0, 0.7));
+    _ = curve.set(200, 0);
+    _ = curve.set(50, 0.5);
+    try std.testing.expectEqual(@as(usize, 3), curve.len);
+    try std.testing.expectEqual(@as(i64, 50), curve.points[0].frame);
+    try std.testing.expectEqual(@as(f32, 0.75), curve.at(75, 0));
+    try std.testing.expectEqual(@as(f32, 0.5), curve.at(150, 0));
+    try std.testing.expectEqual(@as(f32, 0), curve.at(1000, 1));
+    // Setting a point where one is replaces it.
+    _ = curve.set(100, 0.2);
+    try std.testing.expect(curve.len == 3 and curve.points[1].value == 0.2);
+    // Points stay between their neighbors.
+    curve.move(1, 500, 0.3);
+    try std.testing.expectEqual(@as(i64, 199), curve.points[1].frame);
+    curve.remove(0);
+    try std.testing.expect(curve.len == 2 and curve.points[0].frame == 199);
+    try std.testing.expectEqual(@as(f32, 0.4), Curve.constant(0.4).at(12345, 1));
+    // A full curve takes no more points, but can still change the ones it has.
+    var full = Curve{};
+    for (0..Curve.capacity) |i| _ = full.set(@intCast(i * 10), 1);
+    try std.testing.expect(full.set(5, 0) == null and full.set(10, 0) != null);
+}
+
+test "a clip's curve stays on its source when the clip is cut or its track sped up" {
+    const a = std.testing.allocator;
+    var track = Track{ .kind = .audio };
+    defer track.clips.deinit(a);
+    var clip = Clip{ .media = 0, .at = 0, .from = 0, .to = 200 };
+    _ = clip.curves.getPtr(.volume).set(150, 0);
+    _ = clip.curves.getPtr(.volume).set(50, 1);
+    try track.clips.append(a, clip);
+    try std.testing.expect(try track.split(a, 0, 100));
+    track.setSpeed(2);
+    // The second half shows source frame 150 at timeline frame 50 + 25.
+    const second = track.clips.items[1];
+    try std.testing.expectEqual(@as(i64, 75), second.at + @divTrunc(150 - second.from, 2));
+    try std.testing.expectEqual(@as(f32, 0), second.value(.volume, 150));
+    try std.testing.expectEqual(@as(f32, 0.5), track.clips.items[0].value(.volume, 100));
 }
 
 test "the timeline writes as a Luau table literal" {

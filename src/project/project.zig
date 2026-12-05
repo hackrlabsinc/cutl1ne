@@ -288,6 +288,38 @@ fn timeAt(L: *c.lua_State, index: c_int, rate: model.Rate) ?i64 {
     };
 }
 
+/// Reads a clip property at the top of the stack: a number for one value throughout,
+/// or a list of `{ time, value }` points at times in the clip's source.
+fn readCurve(L: *c.lua_State, property: model.Property, rate: model.Rate, problem: *[200]u8, kind_name: []const u8, ti: usize, ci: usize) error{Invalid}!model.Curve {
+    const range = property.range();
+    if (c.lua_type(L, -1) == c.LUA_TNUMBER) {
+        const v: f32 = @floatCast(c.lua_tonumberx(L, -1, null));
+        if (!(v >= range[0] and v <= range[1])) return complain(problem, "timeline.{s}[{d}].clips[{d}].{t} must be from {d} to {d}", .{ kind_name, ti, ci, property, range[0], range[1] });
+        return model.Curve.constant(v);
+    }
+    const shape = "a number, or a list of {{ time, value }} points such as {{ {{ \"00:00:01:00\", 0.5 }} }}";
+    if (c.lua_type(L, -1) != c.LUA_TTABLE) return complain(problem, "timeline.{s}[{d}].clips[{d}].{t} must be " ++ shape, .{ kind_name, ti, ci, property });
+    var curve = model.Curve{};
+    const count = c.lua_objlen(L, -1);
+    if (count > model.Curve.capacity) return complain(problem, "timeline.{s}[{d}].clips[{d}].{t} has more than {d} points", .{ kind_name, ti, ci, property, model.Curve.capacity });
+    for (1..@as(usize, @intCast(count)) + 1) |pi| {
+        _ = c.lua_rawgeti(L, -1, @intCast(pi));
+        defer c.lua_settop(L, -2);
+        if (c.lua_type(L, -1) != c.LUA_TTABLE) return complain(problem, "timeline.{s}[{d}].clips[{d}].{t} must be " ++ shape, .{ kind_name, ti, ci, property });
+        _ = c.lua_rawgeti(L, -1, 1);
+        const frame = timeAt(L, -1, rate);
+        c.lua_settop(L, -2);
+        _ = c.lua_rawgeti(L, -1, 2);
+        const is_number = c.lua_type(L, -1) == c.LUA_TNUMBER;
+        const v: f32 = if (is_number) @floatCast(c.lua_tonumberx(L, -1, null)) else 0;
+        c.lua_settop(L, -2);
+        if (frame == null or !is_number) return complain(problem, "timeline.{s}[{d}].clips[{d}].{t}[{d}] must be a {{ time, value }} point", .{ kind_name, ti, ci, property, pi });
+        if (!(v >= range[0] and v <= range[1])) return complain(problem, "timeline.{s}[{d}].clips[{d}].{t}[{d}] must have a value from {d} to {d}", .{ kind_name, ti, ci, property, pi, range[0], range[1] });
+        _ = curve.set(frame.?, v);
+    }
+    return curve;
+}
+
 /// Reads `timeline = { video = { track, ... }, audio = { track, ... } }` from the project table at the top.
 fn readTimeline(allocator: std.mem.Allocator, L: *c.lua_State, project: *const Project, problem: *[200]u8) !model.Timeline {
     var timeline = model.Timeline{};
@@ -324,6 +356,9 @@ fn readTimeline(allocator: std.mem.Allocator, L: *c.lua_State, project: *const P
                 _ = c.lua_getfield(L, -1, "height");
                 if (c.lua_type(L, -1) == c.LUA_TNUMBER) track.height = std.math.clamp(@as(i32, @intFromFloat(c.lua_tonumberx(L, -1, null))), model.min_track_height, model.max_track_height);
                 c.lua_settop(L, -2);
+                _ = c.lua_getfield(L, -1, "expanded");
+                track.expanded = c.lua_toboolean(L, -1) != 0;
+                c.lua_settop(L, -2);
                 _ = c.lua_getfield(L, -1, "clips");
                 defer c.lua_settop(L, -2);
                 if (c.lua_type(L, -1) == c.LUA_TTABLE) {
@@ -342,7 +377,16 @@ fn readTimeline(allocator: std.mem.Allocator, L: *c.lua_State, project: *const P
                             times[fi] = timeAt(L, -1, project.rate) orelse return complain(problem, "timeline.{s}[{d}].clips[{d}].{s} must be a time such as \"00:00:02:00\" or \"2.5s\"", .{ kind_name, ti, ci, field });
                             c.lua_settop(L, -2);
                         }
-                        const clip = model.Clip{ .media = media, .at = times[0], .from = times[1], .to = times[2] };
+                        var clip = model.Clip{ .media = media, .at = times[0], .from = times[1], .to = times[2] };
+                        for (std.enums.values(model.Property)) |property| {
+                            _ = c.lua_getfield(L, -1, @tagName(property).ptr);
+                            defer c.lua_settop(L, -2);
+                            if (c.lua_type(L, -1) == c.LUA_TNIL) continue;
+                            if (std.mem.indexOfScalar(model.Property, model.Property.of(track.kind), property) == null) {
+                                return complain(problem, "timeline.{s}[{d}].clips[{d}].{t}: {s} clips don't have {t}", .{ kind_name, ti, ci, property, kind_name, property });
+                            }
+                            clip.curves.set(property, try readCurve(L, property, project.rate, problem, kind_name, ti, ci));
+                        }
                         if (clip.from < 0 or clip.to <= clip.from) return complain(problem, "timeline.{s}[{d}].clips[{d}] must end after it starts", .{ kind_name, ti, ci });
                         if (!track.fits(clip, null)) return complain(problem, "timeline.{s}[{d}].clips[{d}] overlaps another clip on its track", .{ kind_name, ti, ci });
                         try track.clips.append(allocator, clip);
@@ -516,4 +560,40 @@ test "timelines and export settings are read with precise error paths" {
     try expectFailure("return cutl1ne.project({ width = 1, height = 1, fps = 24, media = { a = \"a\" }, timeline = { audio = { { clips = { { media = \"a\", at = 0, from = \"soon\", to = 1 } } } } } })", "timeline.audio[1].clips[1].from must be a time");
     try expectFailure("return cutl1ne.project({ width = 1, height = 1, fps = 24, media = { a = \"a\" }, timeline = { video = { { clips = { { media = \"a\", at = 0, from = 0, to = 2 }, { media = \"a\", at = 1, from = 0, to = 2 } } } } } })", "overlaps another clip");
     try expectFailure("return cutl1ne.project({ width = 1, height = 1, fps = 24, export = { video = \"divx\" } })", "export.video must be one of \"h264\", \"hevc\", \"av1\", \"vp9\", \"prores\"");
+}
+
+test "clip properties read as values or points, and write back the same" {
+    const source =
+        \\return cutl1ne.project({ width = 1920, height = 1080, fps = 24,
+        \\  media = { intro = "intro.mp4", tone = "tone.wav" },
+        \\  timeline = {
+        \\    video = { { clips = { { media = "intro", at = 0, from = 0, to = "4s", opacity = 0.5 } } } },
+        \\    audio = { { clips = { { media = "tone", at = 0, from = 0, to = "4s", volume = { { "00:00:03:00", 0 }, { "1s", 1.5 } } } } } },
+        \\  } })
+    ;
+    var result = evaluate(std.testing.allocator, source, "cut.c1", "/p");
+    defer switch (result) {
+        .ok => |*p| p.deinit(),
+        .failed => |f| std.testing.allocator.free(f.message),
+    };
+    if (result == .failed) std.debug.print("{s}\n", .{result.failed.message});
+    const p = result.ok;
+    const picture = p.timeline.tracks.items[0].clips.items[0];
+    try std.testing.expectEqual(@as(f32, 0.5), picture.value(.opacity, 50));
+    try std.testing.expectEqual(@as(f32, 0), picture.value(.brightness, 50));
+    // Points come back in order, and the volume glides from 1.5 down to 0.
+    const sound = p.timeline.tracks.items[1].clips.items[0];
+    try std.testing.expectEqual(@as(f32, 0.75), sound.value(.volume, 48));
+
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var media_names: [2][]const u8 = undefined;
+    try model.write(&out.writer, p.timeline, p.mediaNames(&media_names), p.rate, 0);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "to = \"00:00:04:00\", opacity = 0.5 },") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "volume = { { \"00:00:01:00\", 1.5 }, { \"00:00:03:00\", 0 } } },") != null);
+
+    const base = "return cutl1ne.project({ width = 1, height = 1, fps = 24, media = { a = \"a\" }, timeline = { ";
+    try expectFailure(base ++ "video = { { clips = { { media = \"a\", at = 0, from = 0, to = 2, volume = 1 } } } } } })", "timeline.video[1].clips[1].volume: video clips don't have volume");
+    try expectFailure(base ++ "video = { { clips = { { media = \"a\", at = 0, from = 0, to = 2, opacity = 3 } } } } } })", "opacity must be from 0 to 1");
+    try expectFailure(base ++ "audio = { { clips = { { media = \"a\", at = 0, from = 0, to = 2, volume = { { 0 } } } } } } } })", "volume[1] must be a { time, value } point");
 }

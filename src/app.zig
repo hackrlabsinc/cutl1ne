@@ -26,6 +26,21 @@ const Region = layout.Region;
 
 pub const allocator = std.heap.c_allocator;
 
+/// A property's place among the lanes of a track of `kind`.
+pub fn propertyIndex(kind: model.Kind, property: model.Property) usize {
+    return std.mem.indexOfScalar(model.Property, model.Property.of(kind), property) orelse 0;
+}
+
+/// A property value for people: volume and opacity as percentages, brightness
+/// as a signed change.
+pub fn formatValue(buffer: []u8, property: model.Property, v: f32) []const u8 {
+    const percent: i32 = @intFromFloat(@round(v * 100));
+    return switch (property) {
+        .volume, .opacity => std.fmt.bufPrint(buffer, "{d}%", .{percent}),
+        .brightness => if (percent > 0) std.fmt.bufPrint(buffer, "+{d}%", .{percent}) else std.fmt.bufPrint(buffer, "{d}%", .{percent}),
+    } catch "";
+}
+
 /// What a track's menu offers, in order; see `chooseMenu`.
 const track_actions = [_][:0]const u8{"Delete track"};
 
@@ -87,6 +102,10 @@ pub const Drag = union(enum) {
     media: struct { media: u32 },
     move: struct { track: usize, clip: usize, grab: i64, original: model.Clip, current_track: usize },
     trim: struct { track: usize, clip: usize, start: bool, original: model.Clip },
+    /// A point on a clip's property curve, being dragged.
+    point: struct { track: usize, clip: usize, property: model.Property, index: usize },
+    /// A property slider in the Inspector.
+    slider: model.Property,
     resize: struct { track: usize, y: i32, height: i32 },
     /// A panel picked up by its title, which moves once the pointer travels.
     panel: struct { panel: ui.Dock.Panel, x: i32, y: i32, moving: bool },
@@ -161,6 +180,10 @@ pub const App = struct {
     dock: ui.Dock = layout.dock(null),
     /// Where the arrangement is saved, or null to keep it for this run only.
     dock_file: ?[:0]u8 = null,
+    /// The selected clip's property the Inspector's keyboard focus is on.
+    inspector_property: usize = 0,
+    /// The track whose property-lanes button is under the pointer.
+    hover_expand: ?usize = null,
     /// The gap between panels under the pointer.
     hover_divider: ?ui.Dock.Divider = null,
     /// Where a moved panel would land if dropped now.
@@ -685,6 +708,158 @@ pub const App = struct {
     }
 
     // --- Drags ---------------------------------------------------------------
+
+    // --- Clip properties ------------------------------------------------------
+
+    /// Shows or hides a track's property lanes.
+    pub fn toggleExpanded(self: *App, track: usize) void {
+        var next = self.editable() orelse return;
+        if (track >= next.tracks.items.len) return next.deinit(allocator);
+        next.tracks.items[track].expanded = !next.tracks.items[track].expanded;
+        self.commit(&next);
+    }
+
+    /// The point of `property` within reach of (x, y) on a clip, if any.
+    pub fn pointAt(self: *const App, track: usize, clip: usize, property: model.Property, x: i32, y: i32) ?usize {
+        const current = self.timeline() orelse return null;
+        const t = current.tracks.items[track];
+        const c = t.clips.items[clip];
+        const r = self.view_layout().timeline;
+        const lane = self.view.propertyRow(r, current.*, track, propertyIndex(t.kind, property));
+        const reach = 6;
+        for (c.curves.getPtrConst(property).slice(), 0..) |point, i| {
+            const px = self.view.pointX(r, t, c, @floatFromInt(point.frame));
+            const py = View.curveY(lane, property, point.value);
+            if (@abs(px - x) <= reach and @abs(py - y) <= reach) return i;
+        }
+        return null;
+    }
+
+    /// Starts dragging the point under (x, y), or a new one placed there.
+    pub fn beginPoint(self: *App, track: usize, clip: usize, property: model.Property, x: i32, y: i32) void {
+        const existing = self.pointAt(track, clip, property, x, y);
+        if (!self.beginDraft()) return;
+        const t = self.draft.?.tracks.items[track];
+        const c = &self.draft.?.tracks.items[track].clips.items[clip];
+        const curve = c.curves.getPtr(property);
+        const index = existing orelse blk: {
+            const r = self.view_layout().timeline;
+            const lane = self.view.propertyRow(r, self.draft.?, track, propertyIndex(t.kind, property));
+            // The first point of a curve sets the clip's whole value; keep where it was.
+            break :blk curve.set(self.view.sourceAt(r, t, c.*, x), View.valueAt(lane, property, y)) orelse {
+                self.endDraft(false);
+                return self.say(true, "A clip's {s} curve holds at most {d} points", .{ property.label(), model.Curve.capacity });
+            };
+        };
+        self.selection = .{ .track = track, .clip = clip };
+        self.drag = .{ .point = .{ .track = track, .clip = clip, .property = property, .index = index } };
+        self.draft_changed = true;
+        self.sayValue(property, curve.points[index].value);
+    }
+
+    /// Moves the dragged point to (x, y), within its clip and between its neighbors.
+    pub fn dragPoint(self: *App, x: i32, y: i32) void {
+        const p = self.drag.point;
+        var d = &(self.draft orelse return);
+        const t = d.tracks.items[p.track];
+        const c = &d.tracks.items[p.track].clips.items[p.clip];
+        const r = self.view_layout().timeline;
+        const lane = self.view.propertyRow(r, d.*, p.track, propertyIndex(t.kind, p.property));
+        const v = View.valueAt(lane, p.property, y);
+        c.curves.getPtr(p.property).move(p.index, self.view.sourceAt(r, t, c.*, x), v);
+        self.draft_changed = true;
+        self.sayValue(p.property, v);
+    }
+
+    /// Removes a point from a clip's curve.
+    pub fn removePoint(self: *App, track: usize, clip: usize, property: model.Property, index: usize) void {
+        var next = self.editable() orelse return;
+        next.tracks.items[track].clips.items[clip].curves.getPtr(property).remove(index);
+        self.commit(&next);
+    }
+
+    /// The selected clip's track kind, when a clip is selected.
+    pub fn selectedClipKind(self: *const App) ?model.Kind {
+        const t = self.timeline() orelse return null;
+        const ti = self.selection.track orelse return null;
+        if (self.selection.clip == null or ti >= t.tracks.items.len) return null;
+        return t.tracks.items[ti].kind;
+    }
+
+    /// The source frame the Inspector shows a clip's properties at: under the
+    /// playhead when it's over the clip, or else the clip's first.
+    fn inspectedFrame(track: model.Track, ci: usize, playhead: i64) i64 {
+        const clip = track.clips.items[ci];
+        if (playhead >= clip.at and playhead < track.end(clip)) return track.sourceFrame(ci, playhead);
+        return clip.from;
+    }
+
+    /// The selected clip's value of `property`, as the Inspector shows it.
+    pub fn inspectedValue(self: *const App, property: model.Property) ?f32 {
+        const t = self.timeline() orelse return null;
+        const ti = self.selection.track orelse return null;
+        const ci = self.selection.clip orelse return null;
+        const track = t.tracks.items[ti];
+        return track.clips.items[ci].value(property, @floatFromInt(inspectedFrame(track, ci, self.playhead)));
+    }
+
+    /// Sets the selected clip's `property` in `timeline`: the whole clip's value
+    /// when its curve has at most one point, or a point at the inspected frame.
+    fn applyProperty(self: *App, target: *model.Timeline, property: model.Property, v: f32) bool {
+        const ti = self.selection.track orelse return false;
+        const ci = self.selection.clip orelse return false;
+        const track = target.tracks.items[ti];
+        const curve = target.tracks.items[ti].clips.items[ci].curves.getPtr(property);
+        const range = property.range();
+        const value = std.math.clamp(v, range[0], range[1]);
+        if (curve.len <= 1) {
+            curve.* = model.Curve.constant(value);
+            return true;
+        }
+        if (curve.set(inspectedFrame(track, ci, self.playhead), value) == null) {
+            self.say(true, "A clip's {s} curve holds at most {d} points", .{ property.label(), model.Curve.capacity });
+            return false;
+        }
+        return true;
+    }
+
+    /// Sets the selected clip's `property` now, as one change to the file.
+    pub fn setProperty(self: *App, property: model.Property, v: f32) void {
+        var next = self.editable() orelse return;
+        if (!self.applyProperty(&next, property, v)) return next.deinit(allocator);
+        self.commit(&next);
+        self.sayValue(property, v);
+    }
+
+    /// Nudges the focused property by 5%, or 1% with `fine`.
+    pub fn stepProperty(self: *App, up: bool, fine: bool) void {
+        const kind = self.selectedClipKind() orelse return;
+        const properties = model.Property.of(kind);
+        const property = properties[@min(self.inspector_property, properties.len - 1)];
+        const current = self.inspectedValue(property) orelse return;
+        const step: f32 = if (fine) 0.01 else 0.05;
+        self.setProperty(property, current + if (up) step else -step);
+    }
+
+    /// Starts dragging an Inspector slider; the file changes once, on release.
+    pub fn beginSlider(self: *App, property: model.Property, v: f32) void {
+        if (!self.beginDraft()) return;
+        self.drag = .{ .slider = property };
+        self.dragSlider(v);
+    }
+
+    pub fn dragSlider(self: *App, v: f32) void {
+        const property = self.drag.slider;
+        const d = &(self.draft orelse return);
+        if (self.applyProperty(d, property, v)) self.draft_changed = true;
+        self.sayValue(property, std.math.clamp(v, property.range()[0], property.range()[1]));
+    }
+
+    /// Shows a property's value in the header, as it's dragged.
+    fn sayValue(self: *App, property: model.Property, v: f32) void {
+        var buffer: [16]u8 = undefined;
+        self.say(false, "{s} {s}", .{ property.label(), formatValue(&buffer, property, v) });
+    }
 
     pub fn beginDraft(self: *App) bool {
         if (self.draft != null) return true;

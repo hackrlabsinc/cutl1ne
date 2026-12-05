@@ -195,6 +195,17 @@ wait(lambda: track("V2") is not None, "Ctrl+Z brings the track back")
 keys("ctrl+shift+z")
 wait(lambda: track("V2") is None, "Ctrl+Shift+Z deletes it again")
 
+# Clip properties: the Inspector's sliders, in percent, set a selected clip's opacity and volume.
+act(track("V1")[0])
+opacity = wait(lambda: find(panel("Inspector"), "Opacity"), "a selected video clip shows its opacity")
+assert opacity.queryValue().currentValue == 100
+opacity.queryValue().currentValue = 50
+wait(lambda: "opacity = 0.5" in source(), "setting the opacity saves it")
+act(track("A1")[0])
+volume = wait(lambda: find(panel("Inspector"), "Volume"), "a selected audio clip shows its volume")
+volume.queryValue().currentValue = 150
+wait(lambda: "volume = 1.5" in source(), "setting the volume saves it")
+
 # Project files: Edit as code opens the file; edits made there reload, including mistakes.
 act(find(window, "Edit as code"))
 wait(lambda: os.path.exists(os.path.join(work, "opened")), "the code editor starts")

@@ -448,6 +448,43 @@ fn drawInspector(a: *const App, c: Canvas) void {
         return;
     }
     (ui.PropertyList{ .entries = info.entries[0..info.count] }).draw(c, .{ .x = body.x, .y = body.y + 32, .w = body.w, .h = body.h - 32 }, t);
+    if (info.mode == .clip) drawClipProperties(a, c, info.count);
+}
+
+/// The selected clip's properties in the Inspector, below its details: each
+/// property's name and value over a slider.
+fn drawClipProperties(a: *const App, c: Canvas, entries: usize) void {
+    const t = a.theme;
+    const kind = a.selectedClipKind() orelse return;
+    const first = propertySliderRect(a, entries, 0);
+    c.text(first.x + 10, first.y - 46, "Properties", t.muted);
+    for (model.Property.of(kind), 0..) |property, i| {
+        const r = propertySliderRect(a, entries, i);
+        const value = a.inspectedValue(property) orelse continue;
+        var buffer: [16]u8 = undefined;
+        const text = app_mod.formatValue(&buffer, property, value);
+        c.typeAt(r.x + 10, r.y - 18, property.label(), t.ink, 13, false);
+        c.typeAt(r.x + r.w - 10 - @divTrunc(c.measure(text) * 13, 14), r.y - 18, text, t.muted, 13, false);
+        const range = property.range();
+        const slider = ui.Slider{ .label = property.label(), .range = .{ .min = range[0], .max = range[1], .value = value } };
+        slider.draw(c, r, t, a.keyboard_focus and a.focus == .inspector and a.inspector_property == i);
+    }
+}
+
+/// The Inspector's slider for the selected clip's `i`th property, below its
+/// `entries` details.
+pub fn propertySliderRect(a: *const App, entries: usize, i: usize) Rect {
+    const r = a.view_layout().inspector;
+    const top = r.y + 44 + 32 + @as(i32, @intCast(entries)) * 30 + 70;
+    return .{ .x = r.x + 4, .y = top + @as(i32, @intCast(i)) * 56, .w = r.w - 8, .h = 28 };
+}
+
+/// The value a slider at `r` gives for `property` at pointer `x`.
+pub fn sliderValue(r: Rect, property: model.Property, x: i32) f32 {
+    const range = property.range();
+    var slider = ui.Slider{ .label = "", .range = .{ .min = range[0], .max = range[1] }, .step = 0 };
+    _ = slider.begin(r, x, r.y);
+    return @floatCast(slider.range.value);
 }
 
 fn drawTimeline(a: *const App, c: Canvas) void {
@@ -494,6 +531,9 @@ fn drawTimeline(a: *const App, c: Canvas) void {
             tracks_clip.typeAt(head.x + 10, head.y + 28, std.fmt.bufPrintSentinel(&sp, "{d}×", .{track.speed}, 0) catch "", t.ink, 12, false);
         }
         if (selected_track and a.keyboard_focus and a.focus == .timeline) tracks_clip.pill(.{ .x = head.x + 3, .y = head.y + 8, .w = 3, .h = head.h - 16 }, t.ring);
+        // Shows or hides the lanes of the clips' properties.
+        const expand = tv.View.expandRect(row);
+        tracks_clip.icon(if (track.expanded) ui.Icon.lucide.chevron_down else ui.Icon.lucide.chevron_right, .{ .x = expand.x + 2, .y = expand.y + 2, .w = 16, .h = 16 }, if (a.hover_expand == ti) t.ink else t.muted);
         // The grip for resizing sits under each header, and lights up while in use.
         const grip = Rect{ .x = head.x + @divTrunc(head.w, 2) - 10, .y = head.y + head.h - 4, .w = 20, .h = 2 };
         const resizing = if (a.activeEdge()) |edge| edge == .resize and edge.resize == ti else false;
@@ -535,6 +575,7 @@ fn drawTimeline(a: *const App, c: Canvas) void {
             };
         }
     }
+    for (tv.View.order(timeline.*, &order_buffer)) |ti| drawProperties(a, tracks_clip, r, timeline, ti, area);
 
     // Playhead.
     const x = view.xAt(r, a.playhead);
@@ -542,6 +583,88 @@ fn drawTimeline(a: *const App, c: Canvas) void {
     if (x >= lanes.x and x <= lanes.x + lanes.w) {
         c.rounded(.{ .x = x - 5, .y = ruler.y + 14, .w = 11, .h = 10 }, 3, t.ink);
         c.fill(.{ .x = x, .y = ruler.y + 20, .w = 1, .h = area.y + area.h - ruler.y - 20 }, t.ink);
+    }
+}
+
+/// A color for each kind of track's clips.
+fn kindColor(kind: model.Kind) u24 {
+    return if (kind == .video) 0x5b7fb8 else 0x4f9a6c;
+}
+
+/// An expanded track's property lanes: each property's name and its value at
+/// the playhead at the left, and every clip's curve across the lane.
+fn drawProperties(a: *const App, c: Canvas, r: Rect, timeline: *const model.Timeline, ti: usize, area: Rect) void {
+    const t = a.theme;
+    const track = timeline.tracks.items[ti];
+    if (!track.expanded) return;
+    const lanes = tv.View.lanes(r);
+    for (model.Property.of(track.kind), 0..) |property, pi| {
+        const lane = a.view.propertyRow(r, timeline.*, ti, pi);
+        if (lane.y + lane.h < area.y or lane.y > area.y + area.h) continue;
+        const head = Rect{ .x = lane.x, .y = lane.y, .w = tv.head_width, .h = lane.h };
+        c.rounded(head, 6, ui.blend(t.panel, t.background, 0.25));
+        c.typeAt(head.x + 10, head.y + 5, property.label(), t.muted, 11, false);
+        if (track.clipAt(a.playhead)) |ci| {
+            const value = track.clips.items[ci].value(property, @floatFromInt(track.sourceFrame(ci, a.playhead)));
+            var buffer: [16]u8 = undefined;
+            c.typeAt(head.x + 10, head.y + 20, app_mod.formatValue(&buffer, property, value), t.ink, 12, false);
+        }
+        const body = Rect{ .x = lanes.x, .y = lane.y, .w = lanes.w, .h = lane.h };
+        c.rounded(body, 6, ui.blend(t.panel, t.background, 0.2));
+        const clipped = c.clipTo(body);
+        defer clipped.unclip(c);
+        for (track.clips.items, 0..) |clip, ci| {
+            const cr = a.view.clipRect(r, timeline.*, ti, ci);
+            if (cr.x > body.x + body.w or cr.x + cr.w < body.x) continue;
+            clipped.rounded(.{ .x = cr.x, .y = lane.y + 2, .w = cr.w, .h = lane.h - 4 }, 5, ui.blend(t.panel, kindColor(track.kind), 0.16));
+            drawCurve(a, clipped, r, lane, body, track, clip, property, ti, ci);
+        }
+    }
+}
+
+/// A clip's curve in a property lane: a tinted area under a line, drawn as
+/// narrow columns in two batches, with a dot at each point. A curve without
+/// points shows its default value, dimmer.
+fn drawCurve(a: *const App, c: Canvas, r: Rect, lane: Rect, visible: Rect, track: model.Track, clip: model.Clip, property: model.Property, ti: usize, ci: usize) void {
+    const t = a.theme;
+    const cr = a.view.clipRect(r, a.timeline().?.*, ti, ci);
+    const x0 = @max(cr.x, visible.x);
+    const x1 = @min(cr.x + cr.w, visible.x + visible.w);
+    if (x1 <= x0) return;
+    const curve = clip.curves.getPtrConst(property);
+    const color = kindColor(track.kind);
+    const line_color = ui.blend(color, 0xffffff, if (curve.len == 0) 0.2 else 0.55);
+    const step = 2;
+    const bottom = lane.y + lane.h - 3;
+    var fill: [1024]s.SDL_FRect = undefined;
+    var line: [1024]s.SDL_FRect = undefined;
+    var n: usize = 0;
+    var previous: ?i32 = null;
+    var x = x0;
+    while (x < x1 and n < fill.len) : (x += step) {
+        const frame = @as(f64, @floatFromInt(clip.from)) + @as(f64, @floatFromInt(x - a.view.xAt(r, clip.at))) / a.view.zoom * track.speed;
+        const y = tv.View.curveY(lane, property, curve.at(frame, property.default()));
+        fill[n] = c.rect(.{ .x = x, .y = y, .w = step, .h = @max(0, bottom - y) });
+        // Each column of the line reaches the last one's height, so steep slopes stay joined.
+        const from = previous orelse y;
+        line[n] = c.rect(.{ .x = x, .y = @min(from, y) - 1, .w = step, .h = @as(i32, @intCast(@abs(from - y))) + 2 });
+        previous = y;
+        n += 1;
+    }
+    var area = c;
+    area.opacity *= 0.3;
+    area.color(color);
+    _ = s.SDL_RenderFillRects(c.renderer, &fill, @intCast(n));
+    c.color(line_color);
+    _ = s.SDL_RenderFillRects(c.renderer, &line, @intCast(n));
+    const dragged: ?usize = if (a.drag == .point and a.drag.point.track == ti and a.drag.point.clip == ci and a.drag.point.property == property) a.drag.point.index else null;
+    for (curve.slice(), 0..) |point, i| {
+        const px = a.view.pointX(r, track, clip, @floatFromInt(point.frame));
+        const py = tv.View.curveY(lane, property, point.value);
+        const size: i32 = if (dragged == i) 10 else 8;
+        const dot = Rect{ .x = px - @divTrunc(size, 2), .y = py - @divTrunc(size, 2), .w = size, .h = size };
+        c.pill(dot, 0xffffff);
+        c.outline(dot, @divTrunc(size, 2), if (dragged == i) 2 else 1, if (dragged == i) t.ring else ui.blend(color, 0x000000, 0.4));
     }
 }
 
@@ -587,6 +710,7 @@ fn drawWaveform(a: *const App, c: Canvas, area: Rect, visible: Rect, track_index
     const clip_x = a.view.xAt(r, clip.at);
     const seconds_per_pixel = rate.seconds(1) / a.view.zoom * track.speed;
     const source_start = rate.seconds(clip.from);
+    const fps = @as(f64, @floatFromInt(rate.num)) / @as(f64, @floatFromInt(rate.den));
     const step = 2;
     const x0 = @max(area.x, visible.x);
     const x1 = @min(area.x + area.w, visible.x + visible.w);
@@ -597,7 +721,9 @@ fn drawWaveform(a: *const App, c: Canvas, area: Rect, visible: Rect, track_index
     var x = x0;
     while (x < x1 and n < columns.len) : (x += step) {
         const from = source_start + @as(f64, @floatFromInt(x - clip_x)) * seconds_per_pixel;
-        const level = peaks.level(from, from + step * seconds_per_pixel);
+        // The clip's volume shapes the waveform, so fades show on the clip itself.
+        const gain = clip.value(.volume, from * fps);
+        const level = @min(1, peaks.level(from, from + step * seconds_per_pixel) * gain);
         // A square root keeps quiet passages visible.
         const half: i32 = @intFromFloat(@max(1, @round(@sqrt(level) * reach)));
         columns[n] = c.rect(.{ .x = x, .y = @as(i32, @intFromFloat(@round(middle))) - half, .w = step - 1, .h = 2 * half });

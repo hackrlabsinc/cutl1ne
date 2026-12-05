@@ -46,10 +46,13 @@ pub const Snapshot = struct {
 /// Open decoders, by media file and, for audio, by speed.
 pub const Sources = struct {
     allocator: std.mem.Allocator,
-    videos: std.AutoHashMapUnmanaged(u32, ?*stream.Video) = .empty,
+    videos: std.AutoHashMapUnmanaged(VideoKey, ?*stream.Video) = .empty,
     audios: std.AutoHashMapUnmanaged(AudioKey, ?*stream.Audio) = .empty,
     scratch: []f32 = &.{},
+    /// A layer's pixels before they're blended into the frame.
+    layer: []u8 = &.{},
 
+    const VideoKey = struct { media: u32, track: usize };
     const AudioKey = struct { media: u32, speed: u64, track: usize };
 
     pub fn init(allocator: std.mem.Allocator) Sources {
@@ -64,10 +67,13 @@ pub const Sources = struct {
         self.videos.deinit(self.allocator);
         self.audios.deinit(self.allocator);
         self.allocator.free(self.scratch);
+        self.allocator.free(self.layer);
     }
 
-    fn video(self: *Sources, snapshot: *const Snapshot, media: u32) ?*stream.Video {
-        const entry = self.videos.getOrPut(self.allocator, media) catch return null;
+    /// Each track keeps its own video readers too, so layers showing the same
+    /// file at different times don't seek against each other.
+    fn video(self: *Sources, snapshot: *const Snapshot, media: u32, track: usize) ?*stream.Video {
+        const entry = self.videos.getOrPut(self.allocator, .{ .media = media, .track = track }) catch return null;
         if (!entry.found_existing) entry.value_ptr.* = stream.Video.open(snapshot.paths[media]);
         return entry.value_ptr.*;
     }
@@ -81,24 +87,66 @@ pub const Sources = struct {
         return entry.value_ptr.*;
     }
 
-    /// Renders timeline frame `t` into `rgba`: the topmost video clip at that
-    /// time, fitted inside `width` × `height`, or black. Returns whether a clip showed.
+    /// Renders timeline frame `t` into `rgba`, `width` × `height`: the video
+    /// clips at that time, each fitted inside the frame, with later tracks over
+    /// earlier ones as V2 covers V1. A clip below full opacity lets the tracks
+    /// under it show through. Returns whether any clip showed.
     pub fn frame(self: *Sources, snapshot: *const Snapshot, t: i64, width: u32, height: u32, rgba: []u8) bool {
+        const pixels = rgba[0 .. width * height * 4];
+        // The layers that can show, from the top down to the first opaque one.
+        var layers: [16]Layer = undefined;
+        var count: usize = 0;
         const tracks = snapshot.timeline.tracks.items;
         var i = tracks.len;
-        // Later video tracks sit above earlier ones, as V2 covers V1.
-        while (i > 0) {
+        while (i > 0 and count < layers.len) {
             i -= 1;
             const track = tracks[i];
             if (track.kind != .video) continue;
-            const clip = track.clipAt(t) orelse continue;
-            const media = track.clips.items[clip].media;
-            const reader = self.video(snapshot, media) orelse continue;
-            const seconds = snapshot.rate.seconds(track.sourceFrame(clip, t));
-            if (reader.frame(seconds, width, height, rgba)) return true;
+            const ci = track.clipAt(t) orelse continue;
+            const source = track.sourceFrame(ci, t);
+            const clip = &track.clips.items[ci];
+            const layer = Layer{ .track = i, .media = clip.media, .source = source, .opacity = clip.value(.opacity, @floatFromInt(source)), .brightness = clip.value(.brightness, @floatFromInt(source)) };
+            if (layer.opacity <= 0) continue;
+            layers[count] = layer;
+            count += 1;
+            if (layer.opacity >= 1) break;
         }
-        black(rgba[0 .. width * height * 4]);
-        return false;
+        if (count == 0) {
+            black(pixels);
+            return false;
+        }
+        // The bottom layer goes straight into the frame when nothing shows under it.
+        var shown = false;
+        var next = count;
+        const bottom = layers[count - 1];
+        if (bottom.opacity >= 1) {
+            next -= 1;
+            shown = self.render(snapshot, bottom, width, height, pixels);
+            if (!shown) black(pixels);
+            brighten(pixels, bottom.brightness);
+        } else black(pixels);
+        if (next == 0) return shown;
+        if (self.layer.len < pixels.len) {
+            self.allocator.free(self.layer);
+            self.layer = self.allocator.alloc(u8, pixels.len) catch return shown;
+        }
+        const scratch = self.layer[0..pixels.len];
+        while (next > 0) {
+            next -= 1;
+            const layer = layers[next];
+            if (!self.render(snapshot, layer, width, height, scratch)) continue;
+            brighten(scratch, layer.brightness);
+            blend(pixels, scratch, layer.opacity);
+            shown = true;
+        }
+        return shown;
+    }
+
+    const Layer = struct { track: usize, media: u32, source: i64, opacity: f32, brightness: f32 };
+
+    fn render(self: *Sources, snapshot: *const Snapshot, layer: Layer, width: u32, height: u32, pixels: []u8) bool {
+        const reader = self.video(snapshot, layer.media, layer.track) orelse return false;
+        return reader.frame(snapshot.rate.seconds(layer.source), width, height, pixels);
     }
 
     /// Mixes every audio track over `out.len / 2` stereo frames starting at
@@ -126,12 +174,116 @@ pub const Sources = struct {
                 const source = snapshot.rate.seconds(clip.from) + (from - start) * track.speed;
                 const part = self.scratch[0 .. (last - first) * 2];
                 reader.read(source, part);
+                applyVolume(part, &clip, snapshot.rate, source, track.speed);
                 for (part, out[first * 2 .. last * 2]) |s, *o| o.* += s;
             }
         }
         for (out) |*s| s.* = std.math.clamp(s.*, -1, 1);
     }
 };
+
+/// Scales interleaved stereo `samples`, which start at `source` seconds of the
+/// clip's file, by the clip's volume. The gain is worked out every 64 frames and
+/// glides between, which follows any curve closely without costing a lookup per sample.
+fn applyVolume(samples: []f32, clip: *const model.Clip, rate: model.Rate, source: f64, speed: f64) void {
+    const curve = clip.curves.getPtrConst(.volume);
+    if (curve.len == 0) return;
+    const fps = @as(f64, @floatFromInt(rate.num)) / @as(f64, @floatFromInt(rate.den));
+    // Source frames advance by this much per output sample.
+    const step = speed * fps / stream.sample_rate;
+    const start = source * fps;
+    if (curve.len == 1) {
+        const gain = curve.points[0].value;
+        for (samples) |*sample| sample.* *= gain;
+        return;
+    }
+    const block = 64;
+    const frames = samples.len / 2;
+    var first: usize = 0;
+    while (first < frames) : (first += block) {
+        const last = @min(frames, first + block);
+        const from = curve.at(start + @as(f64, @floatFromInt(first)) * step, 1);
+        const to = curve.at(start + @as(f64, @floatFromInt(last)) * step, 1);
+        const span: f32 = @floatFromInt(last - first);
+        for (first..last) |k| {
+            const gain = from + (to - from) * (@as(f32, @floatFromInt(k - first)) / span);
+            samples[k * 2] *= gain;
+            samples[k * 2 + 1] *= gain;
+        }
+    }
+}
+
+const lanes = 64;
+const Bytes = @Vector(lanes, u8);
+const Wide = @Vector(lanes, u16);
+
+/// Brightens toward white, or darkens toward black, by `amount` from -1 to 1.
+/// Works on whole vectors of bytes; alpha bytes change too, which the frame
+/// doesn't use.
+fn brighten(rgba: []u8, amount: f32) void {
+    if (amount == 0) return;
+    const scale: u16 = @intFromFloat(@round(@abs(amount) * 256));
+    const k: Wide = @splat(scale);
+    const full: Wide = @splat(256);
+    const white: Wide = @splat(255);
+    var i: usize = 0;
+    while (i + lanes <= rgba.len) : (i += lanes) {
+        const v: Wide = rgba[i..][0..lanes].*;
+        const out = if (amount > 0) v + (((white - v) * k) >> @splat(8)) else (v * (full - k)) >> @splat(8);
+        const narrow: Bytes = @truncate(out);
+        rgba[i..][0..lanes].* = narrow;
+    }
+    for (rgba[i..]) |*b| {
+        const v: u16 = b.*;
+        b.* = @truncate(if (amount > 0) v + (((255 - v) * scale) >> 8) else (v * (256 - scale)) >> 8);
+    }
+}
+
+/// Lays `layer` over `base` at `opacity` from 0 to 1.
+fn blend(base: []u8, layer: []const u8, opacity: f32) void {
+    const a: u16 = @intFromFloat(@round(std.math.clamp(opacity, 0, 1) * 256));
+    const k: Wide = @splat(a);
+    const rest: Wide = @splat(256 - a);
+    var i: usize = 0;
+    while (i + lanes <= base.len) : (i += lanes) {
+        const under: Wide = base[i..][0..lanes].*;
+        const over: Wide = layer[i..][0..lanes].*;
+        const mixed: Bytes = @truncate((under * rest + over * k) >> @splat(8));
+        base[i..][0..lanes].* = mixed;
+    }
+    for (base[i..], layer[i..]) |*b, l| b.* = @truncate((@as(u16, b.*) * (256 - a) + @as(u16, l) * a) >> 8);
+}
+
+test "brightness and opacity mix pixels as expected" {
+    var pixels: [160]u8 = undefined;
+    for (0..40) |i| pixels[i * 4 ..][0..4].* = .{ 0, 100, 200, 255 };
+    brighten(&pixels, 0.5);
+    try std.testing.expectEqualSlices(u8, &.{ 127, 177, 227, 255 }, pixels[0..4]);
+    try std.testing.expectEqualSlices(u8, &.{ 127, 177, 227, 255 }, pixels[156..160]);
+    brighten(&pixels, -1);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, pixels[0..4]);
+    var base: [130]u8 = @splat(200);
+    const top: [130]u8 = @splat(0);
+    blend(&base, &top, 0.25);
+    try std.testing.expectEqual(@as(u8, 150), base[0]);
+    try std.testing.expectEqual(@as(u8, 150), base[129]);
+}
+
+test "volume follows the clip's curve through a block of samples" {
+    var clip = model.Clip{ .media = 0, .at = 0, .from = 0, .to = 100 };
+    _ = clip.curves.getPtr(.volume).set(0, 0);
+    _ = clip.curves.getPtr(.volume).set(24, 1);
+    var samples: [2 * stream.sample_rate]f32 = @splat(1);
+    // One second at 24 fps: silent at the start, full by the end of it.
+    applyVolume(&samples, &clip, .{ .num = 24, .den = 1 }, 0, 1);
+    try std.testing.expectEqual(@as(f32, 0), samples[0]);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), samples[stream.sample_rate], 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 1), samples[2 * stream.sample_rate - 1], 0.01);
+    clip.curves.set(.volume, model.Curve.constant(0.5));
+    var half = [_]f32{ 1, -1 };
+    applyVolume(&half, &clip, .{ .num = 24, .den = 1 }, 0, 1);
+    try std.testing.expectEqualSlices(f32, &.{ 0.5, -0.5 }, &half);
+}
 
 fn black(rgba: []u8) void {
     var i: usize = 0;

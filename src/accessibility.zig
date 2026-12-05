@@ -30,6 +30,7 @@ pub const ids = struct {
     pub const speed_menu = 33;
     pub const speed = 40; // 40–48
     pub const menu_item = 50; // 50–59, the open menu's items
+    pub const property = 70; // 70–79, the selected clip's property sliders
     pub const recent = 60; // 60–75, one per recent project
     pub const media_item = 100; // one per media file
     pub const clip = 1000; // 1000 + track × 100 + clip
@@ -37,7 +38,8 @@ pub const ids = struct {
 
 /// Accessibility actions queued for the UI thread.
 pub var pending: std.ArrayList(c_uint) = .empty;
-pub var pending_value: ?f64 = null;
+/// A value an assistive technology set, for the UI thread: the playhead, or a property slider.
+pub var pending_value: ?struct { id: c_uint, value: f64 } = null;
 
 pub const Accessibility = struct {
     tree: access.Tree,
@@ -65,6 +67,9 @@ pub const Accessibility = struct {
         info.fill(app);
         h.update(std.mem.asBytes(&info.mode));
         h.update(std.mem.asBytes(&info.count));
+        // A selected clip has a slider per property, which depends on its kind.
+        const kind: u8 = if (app.selectedClipKind()) |k| @as(u8, @backingInt(k)) + 1 else 0;
+        h.update(std.mem.asBytes(&kind));
         return h.final();
     }
 
@@ -165,6 +170,13 @@ pub const Accessibility = struct {
             var name: [160]u8 = undefined;
             _ = b.node(panels[2], .{ .name = ui.PropertyList.entryName(entry, &name), .role = .label, .disabled = false, .focused = false }, 0);
         }
+        // The selected clip's properties, in percent: Volume 0 to 200, Brightness -100 to 100.
+        if (info.mode == .clip) if (app.selectedClipKind()) |kind| for (model.Property.of(kind), 0..) |property, i| {
+            const range = property.range();
+            const value = app.inspectedValue(property) orelse continue;
+            const slider = ui.AccessibleNode{ .name = property.label(), .role = .slider, .disabled = false, .focused = kb and app.focus == .inspector and app.inspector_property == i, .range = .{ .min = range[0] * 100, .max = range[1] * 100, .value = @round(value * 100) }, .increment = 5 };
+            _ = b.node(panels[2], slider, @intCast(ids.property + i));
+        };
         if (info.mode == .track) for (app_mod.speeds, 0..) |speed, i| {
             var label: [16]u8 = undefined;
             const active = @abs(info.speed - speed) < 1e-6;
@@ -217,8 +229,8 @@ pub const Accessibility = struct {
     }
 
     fn setValue(_: *anyopaque, id: c_uint, value: f64) callconv(.c) void {
-        if (id != ids.playhead) return;
-        pending_value = value;
+        if (id != ids.playhead and !(id >= ids.property and id < ids.property + 10)) return;
+        pending_value = .{ .id = id, .value = value };
         wake();
     }
 

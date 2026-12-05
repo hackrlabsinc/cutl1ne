@@ -330,8 +330,14 @@ fn runEditor(args: []const [:0]const u8, capture: bool, smoke: bool) !u8 {
         for (accessibility.pending.items) |id| actOn(&app, id);
         if (accessibility.pending.items.len > 0) dirty = true;
         accessibility.pending.clearRetainingCapacity();
-        if (accessibility.pending_value) |v| {
-            app.seek(@intFromFloat(@round(v)));
+        if (accessibility.pending_value) |set| {
+            if (set.id == accessibility.ids.playhead) {
+                app.seek(@intFromFloat(@round(set.value)));
+            } else if (app.selectedClipKind()) |kind| {
+                const properties = model.Property.of(kind);
+                const i = set.id - accessibility.ids.property;
+                if (i < properties.len) app.setProperty(properties[i], @floatCast(set.value / 100));
+            }
             accessibility.pending_value = null;
             dirty = true;
         }
@@ -611,7 +617,14 @@ fn keyInProject(app: *App, code: s.SDL_Keycode, shift: bool) bool {
                 s.SDLK_RETURN, s.SDLK_KP_ENTER => if (app.bin.selected) |i| app.place(@intCast(i), app.playhead, app.selection.track),
                 else => return false,
             },
-            .inspector => switch (code) {
+            // With a clip selected, Up and Down choose one of its properties and Left
+            // and Right change it; with a track, Left and Right change its speed.
+            .inspector => if (app.selectedClipKind()) |kind| switch (code) {
+                s.SDLK_UP => app.inspector_property -|= 1,
+                s.SDLK_DOWN => app.inspector_property = @min(app.inspector_property + 1, model.Property.of(kind).len - 1),
+                s.SDLK_LEFT, s.SDLK_RIGHT => app.stepProperty(code == s.SDLK_RIGHT, shift),
+                else => return false,
+            } else switch (code) {
                 s.SDLK_LEFT, s.SDLK_RIGHT => app.stepSpeed(code == s.SDLK_RIGHT),
                 else => return false,
             },
@@ -677,6 +690,14 @@ fn press(app: *App, x: i32, y: i32, clicks: u8) void {
         app.drag = .{ .panel = .{ .panel = layout.panel(region), .x = x, .y = y, .moving = false } };
         return;
     }
+    // The selected clip's property sliders in the Inspector.
+    if (app.selectedClipKind()) |kind| for (model.Property.of(kind), 0..) |property, i| {
+        const r = inspectorSlider(app, property);
+        if (!r.contains(x, y)) continue;
+        app.inspector_property = i;
+        app.beginSlider(property, draw.sliderValue(r, property, x));
+        return;
+    };
     if (app.focus == .inspector) for (app_mod.speeds, 0..) |speed, i| {
         if (app.selection.track != null and app.selection.clip == null and draw.speedRect(app, i).contains(x, y)) {
             app.setSpeed(app.selection.track.?, speed);
@@ -699,6 +720,13 @@ fn press(app: *App, x: i32, y: i32, clicks: u8) void {
             app.seek(app.view.frameAt(r, x));
         },
         .head => |t| app.selection = .{ .track = t },
+        .expand => |t| app.toggleExpanded(t),
+        // In a property lane: a double click removes a point; otherwise a point
+        // is picked up, or added where the press is.
+        .curve => |curve| if (curve.clip) |ci| {
+            if (clicks >= 2) if (app.pointAt(curve.track, ci, curve.property, x, y)) |i| return app.removePoint(curve.track, ci, curve.property, i);
+            app.beginPoint(curve.track, ci, curve.property, x, y);
+        },
         .lane => |lane| {
             app.selection = .{ .track = lane.track };
             app.engine.pause();
@@ -731,7 +759,12 @@ fn rightPress(app: *App, x: i32, y: i32) void {
     };
     const timeline = app.timeline() orelse return;
     const hit = app.view.hit(app.view_layout().timeline, timeline.*, x, y) orelse return;
-    if (hit == .head) app.openTrackMenu(hit.head, x, y);
+    switch (hit) {
+        .head => |track| app.openTrackMenu(track, x, y),
+        // Right-clicking a curve point removes it.
+        .curve => |curve| if (curve.clip) |ci| if (app.pointAt(curve.track, ci, curve.property, x, y)) |i| app.removePoint(curve.track, ci, curve.property, i),
+        else => {},
+    }
 }
 
 /// Shift+F10 or the Menu key opens a menu: in the Viewer, how far the jump
@@ -748,6 +781,14 @@ fn openMenuFromKeyboard(app: *App) bool {
     const row = app.view.row(app.view_layout().timeline, timeline.*, track);
     app.openTrackMenu(track, row.x + 24, row.y + @divTrunc(row.h, 2));
     return true;
+}
+
+/// Where the Inspector draws the selected clip's slider for `property`.
+fn inspectorSlider(app: *const App, property: model.Property) Rect {
+    var info = draw.Inspector{};
+    info.fill(app);
+    const kind = app.selectedClipKind() orelse .video;
+    return draw.propertySliderRect(app, info.count, app_mod.propertyIndex(kind, property));
 }
 
 fn edgeAt(app: *const App, x: i32, y: i32) ?app_mod.Edge {
@@ -785,13 +826,18 @@ fn motion(app: *App, x: i32, y: i32) bool {
             const divider = app.dock.dividerAt(app.dockArea(), x, y);
             const title = if (divider == null) app.titleAt(x, y) else null;
             const titled = app.dock.hoverTitle(if (title) |region| layout.panel(region) else null);
-            const changed = titled or !std.meta.eql(over, app.hover_clip) or !std.meta.eql(edge, app.hover_edge) or !std.meta.eql(divider, app.hover_divider);
+            const expand: ?usize = if (app.timeline()) |t| (if (app.view.hit(app.view_layout().timeline, t.*, x, y)) |h| (if (h == .expand) h.expand else null) else null) else null;
+            const expand_changed = !std.meta.eql(expand, app.hover_expand);
+            app.hover_expand = expand;
+            const changed = expand_changed or titled or !std.meta.eql(over, app.hover_clip) or !std.meta.eql(edge, app.hover_edge) or !std.meta.eql(divider, app.hover_divider);
             app.hover_clip = over;
             app.hover_edge = edge;
             app.hover_divider = divider;
             return changed;
         },
         .scrub => app.seek(app.view.frameAt(r, x)),
+        .point => app.dragPoint(x, y),
+        .slider => |property| app.dragSlider(draw.sliderValue(inspectorSlider(app, property), property, x)),
         .panel => |*held| {
             if (!held.moving and @abs(x - held.x) + @abs(y - held.y) > 4) held.moving = true;
             if (!held.moving) return false;
@@ -904,7 +950,7 @@ fn release(app: *App, x: i32, y: i32) void {
             const unchanged = app.draft != null and std.meta.eql(app.draft.?.tracks.items[mv.current_track].clips.items[mv.clip], mv.original) and mv.current_track == mv.track;
             app.endDraft(!unchanged);
         },
-        .trim, .resize => app.endDraft(true),
+        .trim, .resize, .point, .slider => app.endDraft(true),
         .panel => |held| {
             if (held.moving) if (app.dock_drop) |drop| app.dock.move(app.dockArea(), held.panel, drop);
             app.dock_drop = null;
