@@ -166,7 +166,7 @@ keys("ctrl+z")
 wait(lambda: clips("V1") == ["interview_a"] * 2, "and Ctrl+Z restores it again")
 
 # Track resizing: dragging the grip under V1's header makes it 40 px taller.
-pointer("mousemove", "--window", wid, "60", "676", "mousedown", "1", "mousemove", "--window", wid, "60", "696", "mousemove", "--window", wid, "60", "716", "mouseup", "1")
+pointer("mousemove", "--window", wid, "60", "704", "mousedown", "1", "mousemove", "--window", wid, "60", "724", "mousemove", "--window", wid, "60", "744", "mouseup", "1")
 wait(lambda: "height = 96" in source(), "the new track height is saved")
 
 # Speed: Shift+] speeds up the selected track; the Inspector's choices set it directly.
