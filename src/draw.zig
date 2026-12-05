@@ -322,7 +322,8 @@ fn drawViewer(a: *const App, c: Canvas) void {
     const buttons = [_]ui.Button{
         .{ .label = "Jump back", .icon = lucide.rotate_ccw, .secondary = true },
         .{ .label = "Play backwards", .icon = if (backward) lucide.pause else lucide.play.mirrored(), .label_hidden = true, .secondary = true },
-        .{ .label = "Play", .icon = if (forward) lucide.pause else lucide.play, .label_hidden = true, .secondary = true },
+        // Play is the bar's primary action.
+        .{ .label = "Play", .icon = if (forward) lucide.pause else lucide.play, .label_hidden = true },
         .{ .label = "Jump forward", .icon = lucide.rotate_cw, .secondary = true },
         .{ .label = app_mod.speed_labels[a.transport_speed], .icon = lucide.gauge, .secondary = true },
     };
