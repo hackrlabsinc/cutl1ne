@@ -14,6 +14,7 @@ const settings_mod = @import("../settings.zig");
 const Exports = @import("../render/exports.zig").Exports;
 const Job = @import("../render/exports.zig").Job;
 const form = @import("form.zig");
+const cursors = @import("cursors.zig");
 const Rect = ui.Rect;
 
 pub const video_options = [_]ui.Select.Option{ .{ .label = "H.264" }, .{ .label = "HEVC (H.265)" }, .{ .label = "AV1" }, .{ .label = "VP9" }, .{ .label = "ProRes" } };
@@ -174,6 +175,20 @@ pub fn hit(a: *const App, x: i32, y: i32) ?Hit {
         return if (jobs[i].state == .running) .{ .cancel_job = i } else .{ .show_job = i };
     }
     return .panel;
+}
+
+/// The pointer's shape at (x, y) in the panel: a hand over buttons that
+/// respond, an I-beam over the quality field. Null outside the panel.
+pub fn pointerShape(a: *const App, x: i32, y: i32) ?cursors.Shape {
+    const h = hit(a, x, y) orelse return null;
+    return switch (h) {
+        .change_path, .video, .audio, .quality_step, .cancel_job, .show_job => .pointer,
+        .quality => .text,
+        .start => if (startable(a)) .pointer else .default,
+        .cancel_all => if (a.exports.running() > 0) .pointer else .default,
+        .clear => if (a.exports.jobs.items.len > a.exports.running()) .pointer else .default,
+        .video_option, .audio_option, .panel => .default,
+    };
 }
 
 // --- Changes -----------------------------------------------------------------

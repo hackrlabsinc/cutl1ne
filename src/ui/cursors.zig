@@ -1,12 +1,13 @@
-//! Pointer cursors: a bracket with arrows for trimming a clip's start or end, and
-//! the system's resize and move cursors for tracks and panels.
+//! Pointer cursors: a bracket with arrows for trimming a clip's start or end,
+//! the system's resize and move cursors for tracks and panels, its hand for
+//! buttons, and its I-beam for text fields.
 const std = @import("std");
 const ui = @import("chezui");
 const backend = @import("chezui-sdl");
 const s = backend.c;
 
 /// What the pointer is over or dragging.
-pub const Shape = enum { default, trim_start, trim_end, rows, columns, move };
+pub const Shape = enum { default, trim_start, trim_end, rows, columns, move, pointer, text };
 
 /// "]" with arrows both ways: trims a clip's end. Flipped, it trims a start.
 const trim_end = ui.CursorShape{
@@ -37,6 +38,8 @@ pub const Cursors = struct {
         result.cursors[@backingInt(Shape.rows)] = s.SDL_CreateSystemCursor(s.SDL_SYSTEM_CURSOR_NS_RESIZE);
         result.cursors[@backingInt(Shape.columns)] = s.SDL_CreateSystemCursor(s.SDL_SYSTEM_CURSOR_EW_RESIZE);
         result.cursors[@backingInt(Shape.move)] = s.SDL_CreateSystemCursor(s.SDL_SYSTEM_CURSOR_MOVE);
+        result.cursors[@backingInt(Shape.pointer)] = s.SDL_CreateSystemCursor(s.SDL_SYSTEM_CURSOR_POINTER);
+        result.cursors[@backingInt(Shape.text)] = s.SDL_CreateSystemCursor(s.SDL_SYSTEM_CURSOR_TEXT);
         return result;
     }
 

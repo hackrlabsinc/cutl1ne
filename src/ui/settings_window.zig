@@ -16,6 +16,7 @@ const code_editor = @import("../code_editor.zig");
 const about = @import("../about.zig");
 const export_panel = @import("export_panel.zig");
 const form = @import("form.zig");
+const cursors = @import("cursors.zig");
 const Rect = ui.Rect;
 const Action = keymap.Action;
 
@@ -541,6 +542,21 @@ pub fn hit(a: *const App, x: i32, y: i32) ?Hit {
         return .{ .target = target };
     }
     return .panel;
+}
+
+/// The pointer's shape at (x, y): a hand over buttons and lists of choices that
+/// respond, an I-beam over text fields.
+pub fn pointerShape(a: *const App, x: i32, y: i32) cursors.Shape {
+    const h = hit(a, x, y) orelse return .default;
+    return switch (h) {
+        .section, .appearance, .slot, .reset, .step => .pointer,
+        .target => |target| switch (target) {
+            .width, .height, .quality, .layout_name, .editor => .text,
+            .shortcuts, .layouts, .about, .sections => .default,
+            else => if (enabled(a, target)) .pointer else .default,
+        },
+        .layout, .option, .panel => .default,
+    };
 }
 
 // --- Changes -----------------------------------------------------------------

@@ -352,7 +352,7 @@ fn runEditor(args: []const [:0]const u8, capture: bool, smoke: bool) !u8 {
             dirty = true;
         }
         syncTextInput(&app);
-        cursors.show(app.pointerShape());
+        cursors.show(pointerShape(&app));
     }
 }
 
@@ -811,6 +811,25 @@ fn inspectorSlider(app: *const App, property: model.Property) Rect {
     info.fill(app);
     const kind = app.selectedClipKind() orelse .video;
     return draw.propertySliderRect(app, info.count, app_mod.propertyIndex(kind, property));
+}
+
+/// The pointer's shape: what a drag or an edge under it calls for, then a hand
+/// over buttons and an I-beam over text fields.
+fn pointerShape(app: *const App) @import("ui/cursors.zig").Shape {
+    const shape = app.pointerShape();
+    if (shape != .default or app.drag != .none) return shape;
+    const x = app.pointer[0];
+    const y = app.pointer[1];
+    if (app.settings_window.open) return settings_window.pointerShape(app, x, y);
+    if (app.export_panel.open) if (export_panel.pointerShape(app, x, y)) |inside| return inside;
+    if (app.menuOpen()) return .default;
+    if (controlAt(app, x, y) != null) return .pointer;
+    if (app.doc == null) return .default;
+    if (draw.importRect(app).contains(x, y) or app.hover_expand != null) return .pointer;
+    if (app.selection.track != null and app.selection.clip == null) for (0..app_mod.speeds.len) |i| {
+        if (draw.speedRect(app, i).contains(x, y)) return .pointer;
+    };
+    return .default;
 }
 
 fn edgeAt(app: *const App, x: i32, y: i32) ?app_mod.Edge {
