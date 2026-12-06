@@ -10,9 +10,8 @@ pub const version = build_info.version;
 
 /// cutl1ne's license, in brief.
 pub const license =
-    "cutl1ne is source-available. It's free for individuals and for organizations " ++
-    "with under US$100,000 in annual recurring revenue. Organizations at or above " ++
-    "that need a paid license, which funds cutl1ne's development.";
+    "cutl1ne is free for everyone, people and companies alike. Donations are " ++
+    "appreciated and fund its development.";
 
 pub const Notice = struct {
     name: []const u8,
