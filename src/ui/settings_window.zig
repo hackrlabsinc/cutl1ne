@@ -995,7 +995,8 @@ pub fn draw(a: *const App, c: Canvas) void {
         c.text(r.x + 38, r.y + 8, section.label(), ink);
     }
 
-    const clipped = c.clipTo(g.content);
+    // The clip reaches past the controls, so focus rings at the edges stay whole.
+    const clipped = c.clipTo(g.content.withFocusRoom());
     defer clipped.unclip(c);
     heading(clipped, g, w.section.label(), t);
     switch (w.section) {
