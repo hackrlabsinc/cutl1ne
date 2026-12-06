@@ -116,6 +116,8 @@ pub const Drag = union(enum) {
     panel: struct { panel: ui.Dock.Panel, x: i32, y: i32, moving: bool },
     /// The gap between two panels, resizing them.
     divider: ui.Dock.Divider,
+    /// A scrollbar, held to scroll its view.
+    scrollbar: @import("ui/scrollbars.zig").Id,
 };
 
 pub const Edge = union(enum) {
@@ -216,6 +218,8 @@ pub const App = struct {
     export_panel: export_panel.ExportPanel = .{},
     /// Where the pointer last was, for hover that waits, such as the exports card.
     pointer: [2]i32 = .{ -1, -1 },
+    /// The timeline's tracks scroll with this when they don't all fit.
+    timeline_bar: ui.Scrollbar = .{},
     /// The name of the header button the pointer rests on, shown after a moment.
     tip: ui.HoverIntent = .{},
     tip_for: ?Control = null,
@@ -266,6 +270,8 @@ pub const App = struct {
         self.playhead = 0;
         self.view = .{};
         self.bin = .{ .name = "Media files", .list = .{ .item_height = 56, .padding = 4 } };
+        // The project's scrollbars show as it appears, then fade.
+        self.timeline_bar.show();
         self.focus = .media;
         if (self.window) |w| {
             var title: [300]u8 = undefined;

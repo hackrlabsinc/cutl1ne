@@ -17,6 +17,7 @@ const about = @import("../about.zig");
 const export_panel = @import("export_panel.zig");
 const form = @import("form.zig");
 const cursors = @import("cursors.zig");
+const scrollbars = @import("scrollbars.zig");
 const Rect = ui.Rect;
 const Action = keymap.Action;
 
@@ -174,6 +175,9 @@ pub const SettingsWindow = struct {
     about_scroll: i32 = 0,
     /// How tall About's content was when last drawn, which wrapping decides.
     about_height: i32 = 0,
+    shortcuts_bar: ui.Scrollbar = .{},
+    layouts_bar: ui.Scrollbar = .{},
+    about_bar: ui.Scrollbar = .{},
     hover: ?Hit = null,
 
     pub fn deinit(self: *SettingsWindow) void {
@@ -232,6 +236,7 @@ pub fn show(a: *App, section: ?Section) void {
     w.focus = .sections;
     w.recording = false;
     w.note_len = 0;
+    showBars(w);
     sync(a);
 }
 
@@ -621,7 +626,10 @@ fn activate(a: *App, h: Hit) void {
     const w = &a.settings_window;
     switch (h) {
         .section => |section| {
-            if (w.section != section) commitEditor(a);
+            if (w.section != section) {
+                commitEditor(a);
+                showBars(w);
+            }
             w.section = section;
             w.focus = .sections;
             w.renaming = false;
@@ -737,6 +745,7 @@ pub fn motion(a: *App, x: i32, y: i32) bool {
 
 pub fn wheel(a: *App, x: i32, y: i32, steps: f32) void {
     const w = &a.settings_window;
+    showBars(w);
     switch (w.section) {
         .shortcuts => if (rect(a, .shortcuts).contains(x, y)) scrollShortcuts(a, w.shortcuts_scroll - @as(i32, @intFromFloat(steps * 40))),
         .layouts => if (rect(a, .layouts).contains(x, y)) {
@@ -749,7 +758,34 @@ pub fn wheel(a: *App, x: i32, y: i32, steps: f32) void {
     }
 }
 
+/// Shows the lists' scrollbars, as their section appears or scrolls.
+fn showBars(w: *SettingsWindow) void {
+    w.shortcuts_bar.show();
+    w.layouts_bar.show();
+    w.about_bar.show();
+}
+
+pub fn shortcutsHeight() i32 {
+    return @intCast(rows.len * row_height);
+}
+
+pub fn layoutsHeight(a: *const App) i32 {
+    return @intCast(layoutCount(a) * layout_row_height);
+}
+
+pub fn layoutsOffset(a: *const App) i32 {
+    return @intCast(a.settings_window.layouts_scroll * layout_row_height);
+}
+
+/// Scrolls the layouts to the one nearest `pixels` down.
+pub fn scrollLayoutsTo(a: *App, pixels: i32) void {
+    const visible: usize = @intCast(@divTrunc(rect(a, .layouts).h, layout_row_height));
+    const most = layoutCount(a) -| visible;
+    a.settings_window.layouts_scroll = @min(most, @as(usize, @intCast(@divTrunc(@max(0, pixels) + layout_row_height / 2, layout_row_height))));
+}
+
 fn scrollShortcuts(a: *App, to: i32) void {
+    a.settings_window.shortcuts_bar.show();
     const list = rect(a, .shortcuts);
     const most = @max(0, @as(i32, @intCast(rows.len)) * row_height - list.h);
     a.settings_window.shortcuts_scroll = std.math.clamp(to, 0, most);
@@ -898,6 +934,7 @@ fn focusedKey(a: *App, code: s.SDL_Keycode, mods: u16) void {
                     else => page,
                 };
                 w.about_scroll = std.math.clamp(w.about_scroll + delta, 0, aboutTravel(a));
+                w.about_bar.show();
             },
             else => {},
         },
@@ -1063,7 +1100,7 @@ fn drawShortcuts(a: *const App, c: Canvas, g: Geometry) void {
         }
     }
     inside.unclip(c);
-    (ui.ScrollIndicator{ .content = @intCast(rows.len * row_height), .offset = @floatFromInt(w.shortcuts_scroll) }).draw(c, list, t);
+    scrollbars.drawBar(a, c, .shortcuts);
     drawButton(a, c, .reset_shortcuts, "Reset all shortcuts", false);
     const note: []const u8 = if (w.recording) "Press the new keys, or Escape to keep the old ones." else w.note[0..w.note_len];
     const reset = rect(a, .reset_shortcuts);
@@ -1137,7 +1174,7 @@ fn drawLayouts(a: *const App, c: Canvas) void {
         inside.typeAt(r.x + 90, r.y + 29, kind, t.muted, 12, false);
     }
     inside.unclip(c);
-    (ui.ScrollIndicator{ .content = @intCast(layoutCount(a) * layout_row_height), .offset = @floatFromInt(w.layouts_scroll * layout_row_height) }).draw(c, list, t);
+    scrollbars.drawBar(a, c, .layouts);
     drawButton(a, c, .layout_apply, "Use", true);
     drawButton(a, c, .layout_rename, "Rename", false);
     drawButton(a, c, .layout_delete, "Delete", false);
@@ -1221,7 +1258,7 @@ fn drawAbout(a: *const App, c: Canvas) void {
     const window = @constCast(w);
     window.about_height = y + w.about_scroll - r.y;
     window.about_scroll = @min(w.about_scroll, aboutTravel(a));
-    (ui.ScrollIndicator{ .content = w.about_height + 16, .offset = @floatFromInt(w.about_scroll) }).draw(c, r, t);
+    scrollbars.drawBar(a, c, .about);
 }
 
 /// Draws `text` wrapped to `width` at 13 px, returning the y below it.

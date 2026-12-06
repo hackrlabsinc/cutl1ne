@@ -12,6 +12,7 @@ const model = @import("timeline/model.zig");
 const tv = @import("ui/timeline_view.zig");
 const shortcut = @import("shortcut.zig");
 const export_panel = @import("ui/export_panel.zig");
+const scrollbars = @import("ui/scrollbars.zig");
 const keymap = @import("keymap.zig");
 const settings_window = @import("ui/settings_window.zig");
 const app_mod = @import("app.zig");
@@ -622,7 +623,7 @@ fn drawTimeline(a: *const App, c: Canvas) void {
         tracks_clip.text(box.x + 10, box.y + 8, label, ui.blend(t.muted, t.ink, hover));
     }
     // Shows when the tracks don't all fit, so a row cut off at the edge reads as scrollable.
-    (ui.ScrollIndicator{ .content = tv.View.contentHeight(timeline.*), .offset = @floatFromInt(view.vscroll) }).draw(tracks_clip, area, t);
+    scrollbars.drawBar(a, tracks_clip, .timeline);
 
     // Playhead.
     const x = view.xAt(r, a.playhead);

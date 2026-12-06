@@ -16,6 +16,7 @@ const accessibility = @import("accessibility.zig");
 const Settings = @import("settings.zig").Settings;
 const keymap = @import("keymap.zig");
 const export_panel = @import("ui/export_panel.zig");
+const scrollbars = @import("ui/scrollbars.zig");
 const settings_window = @import("ui/settings_window.zig");
 const shortcut = @import("shortcut.zig");
 const Cursors = @import("ui/cursors.zig").Cursors;
@@ -267,6 +268,7 @@ fn runEditor(args: []const [:0]const u8, capture: bool, smoke: bool) !u8 {
         if (app.recent_list.advance(draw.recentRect(&app), now - previous, app.reduced_motion)) animating = true;
         if (app.dock.advance(app.heldPanel(), now - previous, app.reduced_motion)) animating = true;
         if (app.settings_window.advance(now - previous, app.reduced_motion)) animating = true;
+        if (scrollbars.advance(&app, now - previous, app.reduced_motion)) animating = true;
         const reveal = app.window_controls.reveal.value;
         if (app.window_controls.advance(now - previous, app.reduced_motion)) animating = true;
         if (reveal != app.window_controls.reveal.value) dirty = true;
@@ -677,6 +679,8 @@ fn keyInProject(app: *App, code: s.SDL_Keycode, shift: bool) bool {
 }
 
 fn press(app: *App, x: i32, y: i32, clicks: u8) void {
+    // A press on a scrollbar picks it up, in front of whatever it's over.
+    if (!app.menuOpen() and scrollbars.begin(app, x, y)) return;
     if (app.settings_window.open) return settings_window.pressAt(app, x, y);
     // The Export panel takes presses while it's open; the Export button closes it.
     if (app.export_panel.open) {
@@ -895,6 +899,7 @@ fn motion(app: *App, x: i32, y: i32) bool {
             return changed;
         },
         .divider => |divider| app.dock.resize(app.dockArea(), divider, x, y),
+        .scrollbar => |id| scrollbars.drag(app, id, y),
         .media_pending => |m| if (@abs(x - m.x) + @abs(y - m.y) > 4) {
             app.drag = .{ .media = .{ .media = m.media } };
         },
@@ -990,6 +995,7 @@ fn release(app: *App, x: i32, y: i32) void {
     }
     const drag = app.drag;
     app.drag = .none;
+    if (drag == .scrollbar) return scrollbars.end(app, drag.scrollbar);
     switch (drag) {
         .media => |m| {
             const r = app.view_layout().timeline;
@@ -1063,10 +1069,15 @@ fn handle(app: *App, event: *s.SDL_Event) bool {
             const x: i32 = @intFromFloat(event.motion.x);
             const y: i32 = @intFromFloat(event.motion.y);
             app.pointer = .{ x, y };
-            if (app.settings_window.open) return settings_window.motion(app, x, y);
-            if (app.export_panel.open) return export_panel.motion(app, x, y);
+            if (app.drag == .scrollbar) {
+                scrollbars.drag(app, app.drag.scrollbar, y);
+                return true;
+            }
+            const bars = scrollbars.point(app, x, y);
+            if (app.settings_window.open) return settings_window.motion(app, x, y) or bars;
+            if (app.export_panel.open) return export_panel.motion(app, x, y) or bars;
             const revealed = app.drag == .none and app.pointWindowControls(.{ x, y });
-            return motion(app, x, y) or revealed;
+            return motion(app, x, y) or revealed or bars;
         },
         s.SDL_EVENT_WINDOW_MOUSE_LEAVE => {
             const had_edge = app.hover_edge != null;
@@ -1097,6 +1108,7 @@ fn handle(app: *App, event: *s.SDL_Event) bool {
                     if (event.wheel.y != 0) app.zoomTimeline(x, if (event.wheel.y > 0) 1.25 else 0.8);
                 } else if (mods & s.SDL_KMOD_SHIFT != 0) {
                     app.view.vscroll -= @intFromFloat(event.wheel.y * 30);
+                    app.timeline_bar.show();
                 } else {
                     app.view.scroll -= (event.wheel.y - event.wheel.x) * 40 / app.view.zoom;
                 }

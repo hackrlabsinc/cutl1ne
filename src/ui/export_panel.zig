@@ -15,6 +15,7 @@ const Exports = @import("../render/exports.zig").Exports;
 const Job = @import("../render/exports.zig").Job;
 const form = @import("form.zig");
 const cursors = @import("cursors.zig");
+const scrollbars = @import("scrollbars.zig");
 const Rect = ui.Rect;
 
 pub const video_options = [_]ui.Select.Option{ .{ .label = "H.264" }, .{ .label = "HEVC (H.265)" }, .{ .label = "AV1" }, .{ .label = "VP9" }, .{ .label = "ProRes" } };
@@ -59,6 +60,8 @@ pub const ExportPanel = struct {
     hover: ?Hit = null,
     /// The card listing exports while the pointer rests on the Export button.
     card: ui.HoverIntent = .{},
+    /// Scrolls the exports when more than fit.
+    bar: ui.Scrollbar = .{},
 
     /// Opens the panel on the project's export settings.
     pub fn show(self: *ExportPanel, p: *const project.Project) void {
@@ -70,6 +73,7 @@ pub const ExportPanel = struct {
         self.open = true;
         self.focus = .start;
         self.card.reset();
+        self.bar.show();
     }
 
     pub fn close(self: *ExportPanel) void {
@@ -189,6 +193,18 @@ pub fn pointerShape(a: *const App, x: i32, y: i32) ?cursors.Shape {
         .clear => if (a.exports.jobs.items.len > a.exports.running()) .pointer else .default,
         .video_option, .audio_option, .panel => .default,
     };
+}
+
+/// What the exports' scrollbar scrolls.
+pub fn barView(a: *const App) ui.Scrollbar.View {
+    const g = geometry(a);
+    return .{ .r = g.list, .content = @intCast(a.exports.jobs.items.len * job_height), .offset = @floatFromInt(a.export_panel.scroll * job_height) };
+}
+
+/// Scrolls the exports to the one nearest `pixels` down.
+pub fn scrollTo(a: *App, pixels: i32) void {
+    const most = a.exports.jobs.items.len -| visible_jobs;
+    a.export_panel.scroll = @min(most, @as(usize, @intCast(@divTrunc(@max(0, pixels) + job_height / 2, job_height))));
 }
 
 // --- Changes -----------------------------------------------------------------
@@ -314,6 +330,7 @@ pub fn motion(a: *App, x: i32, y: i32) bool {
 
 pub fn wheel(a: *App, steps: f32) void {
     const panel = &a.export_panel;
+    panel.bar.show();
     const most = a.exports.jobs.items.len -| visible_jobs;
     if (steps < 0) panel.scroll = @min(most, panel.scroll + 1) else panel.scroll -|= 1;
 }
@@ -510,7 +527,7 @@ pub fn draw(a: *const App, c: Canvas) void {
         } else false;
         drawJob(a, c, r, jobs[i], keyboard and panel.focus == .job and panel.job == i, hovered, true);
     }
-    (ui.ScrollIndicator{ .content = @intCast(jobs.len * job_height), .offset = @floatFromInt(panel.scroll * job_height) }).draw(c, g.list, t);
+    scrollbars.drawBar(a, c, .exports);
     // Lists of options open over everything else.
     if (panel.video.opened) panel.video.drawPopup(c, panel.video.popup(g.video, a.height - 8), t);
     if (panel.audio.opened) panel.audio.drawPopup(c, panel.audio.popup(g.audio, a.height - 8), t);
