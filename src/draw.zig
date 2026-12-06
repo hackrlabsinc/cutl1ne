@@ -11,6 +11,7 @@ const filmstrip = @import("media/filmstrip.zig");
 const model = @import("timeline/model.zig");
 const tv = @import("ui/timeline_view.zig");
 const shortcut = @import("shortcut.zig");
+const export_panel = @import("ui/export_panel.zig");
 const app_mod = @import("app.zig");
 const App = app_mod.App;
 const Control = app_mod.Control;
@@ -22,9 +23,10 @@ const Region = layout.Region;
 pub fn controlRect(a: *const App, control: Control) Rect {
     const l = a.view_layout();
     return switch (control) {
-        .export_project => .{ .x = l.header.w - 8 - 96, .y = 9, .w = 96, .h = 30 },
-        .cancel_export => .{ .x = l.header.w - 8 - 80, .y = 9, .w = 80, .h = 30 },
-        .code => .{ .x = l.header.w - 8 - 96 - 8 - 132, .y = 9, .w = 132, .h = 30 },
+        // Icon buttons at the right of the header: Settings, Edit as code, then Export.
+        .export_project => .{ .x = l.header.w - 8 - 48, .y = 8, .w = 48, .h = 32 },
+        .code => .{ .x = l.header.w - 8 - 48 - 8 - 40, .y = 8, .w = 40, .h = 32 },
+        .settings => .{ .x = l.header.w - 8 - 48 - 8 - 40 - 6 - 40, .y = 8, .w = 40, .h = 32 },
         .play, .play_backward, .jump_back, .jump_forward, .speed => transportRect(l.viewer, control),
         .add_video, .add_audio => addTrackRect(a, if (control == .add_video) .video else .audio),
         .new_project => welcomeButton(a, 0),
@@ -132,6 +134,7 @@ pub fn draw(a: *const App, c: Canvas) void {
     if (moving != null) if (a.dock_drop) |drop| ui.Dock.drawDrop(c, a.dock.previewRect(area, drop), t);
     if (a.drag == .media) drawMediaGhost(a, c);
     a.menu.draw(c, a.viewport(), t);
+    export_panel.draw(a, c);
     if (a.settings_open) drawSettings(a, c);
 }
 
@@ -241,19 +244,15 @@ fn drawHeader(a: *const App, c: Canvas) void {
     c.text(112 + shift, 15, name, t.muted);
     if (a.statusText()) |text| {
         const x = 112 + shift + c.measure(name) + 24;
-        const right = controlRect(a, .code).x - 16;
+        const right = controlRect(a, .settings).x - 16;
         var buffer: [256]u8 = undefined;
         const is_error = doc.problem != null or a.status_error;
         c.text(x, 15, ui.fitText(c, text, right - x, &buffer), if (is_error) t.error_ink else t.muted);
     }
-    button(c, controlRect(a, .code), "Edit as code", t, false, a.press == .code);
-    if (a.exporting) {
-        const bar = Rect{ .x = controlRect(a, .code).x + 140, .y = 20, .w = 0, .h = 8 };
-        _ = bar;
-        const progress_rect = Rect{ .x = controlRect(a, .cancel_export).x - 8 - 120, .y = 20, .w = 120, .h = 8 };
-        (ui.Progress{ .fraction = a.exportFraction() }).draw(c, progress_rect, t);
-        button(c, controlRect(a, .cancel_export), "Cancel", t, false, a.press == .cancel_export);
-    } else button(c, controlRect(a, .export_project), "Export", t, true, a.press == .export_project);
+    // Screen readers hear these buttons' labels; see accessibility.zig.
+    (ui.Button{ .label = "Settings", .icon = ui.Icon.lucide.settings, .label_hidden = true, .secondary = true, .down = a.press == .settings }).draw(c, controlRect(a, .settings), t, false);
+    (ui.Button{ .label = "Edit as code", .icon = ui.Icon.lucide.code, .label_hidden = true, .secondary = true, .down = a.press == .code }).draw(c, controlRect(a, .code), t, false);
+    export_panel.drawButton(a, c, controlRect(a, .export_project));
 }
 
 fn drawMedia(a: *const App, c: Canvas) void {

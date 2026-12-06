@@ -61,9 +61,11 @@ pub const Project = struct {
         return null;
     }
 
-    pub fn mediaNames(self: Project, buffer: [][]const u8) [][]const u8 {
-        for (self.media, 0..) |m, i| buffer[i] = m.name;
-        return buffer[0..self.media.len];
+    /// Each media file's name, in order. The caller frees the list.
+    pub fn mediaNames(self: Project, allocator: std.mem.Allocator) ![][]const u8 {
+        const result = try allocator.alloc([]const u8, self.media.len);
+        for (self.media, result) |m, *name| name.* = m.name;
+        return result;
     }
 };
 
@@ -622,8 +624,9 @@ test "clip properties read as values or points, and write back the same" {
 
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
-    var media_names: [2][]const u8 = undefined;
-    try model.write(&out.writer, p.timeline, p.mediaNames(&media_names), p.rate, 0);
+    const media_names = try p.mediaNames(std.testing.allocator);
+    defer std.testing.allocator.free(media_names);
+    try model.write(&out.writer, p.timeline, media_names, p.rate, 0);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "to = \"00:00:04:00\", opacity = 0.5 },") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "volume = { { \"00:00:01:00\", 1.5 }, { \"00:00:03:00\", 0 } } },") != null);
 

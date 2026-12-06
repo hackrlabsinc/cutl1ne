@@ -220,10 +220,21 @@ with open(project, "w") as file:
 wait(lambda: notice() == "Reloaded demo.c1", "the corrected file reloads")
 assert clips("V1") == ["interview_a"] * 2
 
-# Exporting: Export encodes the timeline in the background.
+# Exporting: the Export button opens the Export panel, whose Export button
+# encodes the timeline in the background, and which lists each export.
+def export_panel():
+    return next((child for child in window if child and child.getRole() == spi.ROLE_DIALOG and child.name == "Export"), None)
+
+
 act(find(window, "Export"))
-wait(lambda: find(window, "Cancel export") or notice().startswith("Exported"), "the export starts")
+wait(export_panel, "the Export button opens the Export panel")
+assert find(export_panel(), "Video codec") and find(export_panel(), "Quality")
+act(find(export_panel(), "Export"))
+wait(lambda: find(window, "Export progress") or notice().startswith("Exported"), "the export starts")
 wait(lambda: notice() == "Exported " + os.path.join(work, "demo.mp4"), "the export finishes", seconds=120)
+wait(lambda: find(find(export_panel(), "Exports"), "demo.mp4, done"), "the panel lists the finished export")
+act(find(window, "Export"))
+wait(lambda: export_panel() is None, "the Export button closes the panel")
 duration = float(subprocess.check_output(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", os.path.join(work, "demo.mp4")], text=True))
 assert abs(duration - 3) < 0.2, duration
 assert re.search(r"video = \"h264\"", source())

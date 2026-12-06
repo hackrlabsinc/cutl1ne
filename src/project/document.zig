@@ -146,13 +146,28 @@ pub const Document = struct {
     pub fn setTimeline(self: *Document, timeline: model.Timeline) Error!void {
         const current = self.current orelse return error.Broken;
         if (self.problem != null) return error.Broken;
-        var names_buffer: [512][]const u8 = undefined;
-        if (current.media.len > names_buffer.len) return error.OutOfMemory;
-        const names = current.mediaNames(&names_buffer);
+        const names = try current.mediaNames(self.allocator);
+        defer self.allocator.free(names);
         var text: std.Io.Writer.Allocating = .init(self.allocator);
         defer text.deinit();
         model.write(&text.writer, timeline, names, current.rate, 1) catch return error.OutOfMemory;
         const source = try edit.setField(self.allocator, self.source, "timeline", text.written());
+        errdefer self.allocator.free(source);
+        try self.replace(source);
+    }
+
+    /// Writes the project's export settings: where to, and how. A path inside
+    /// the project folder is written relative to it.
+    pub fn setExport(self: *Document, path: []const u8, video: project.VideoCodec, audio: project.AudioCodec, quality: u8) Error!void {
+        if (self.current == null or self.problem != null) return error.Broken;
+        const relative = if (std.mem.startsWith(u8, path, self.dir) and path.len > self.dir.len and path[self.dir.len] == '/') path[self.dir.len + 1 ..] else path;
+        var text: std.Io.Writer.Allocating = .init(self.allocator);
+        defer text.deinit();
+        const w = &text.writer;
+        w.writeAll("{ path = ") catch return error.OutOfMemory;
+        edit.quote(w, relative) catch return error.OutOfMemory;
+        w.print(", video = \"{t}\", audio = \"{t}\", quality = {d} }}", .{ video, audio, quality }) catch return error.OutOfMemory;
+        const source = try edit.setField(self.allocator, self.source, "export", text.written());
         errdefer self.allocator.free(source);
         try self.replace(source);
     }
@@ -234,6 +249,15 @@ test "a new project opens, records edits, and undoes them" {
     try std.testing.expect(current.width == 1280 and current.height == 720 and current.rate.num == 30000 and current.rate.den == 1001);
     try std.testing.expect(current.output.video == .prores and current.output.quality == 10);
     try std.testing.expect(std.mem.endsWith(u8, current.output.path, "/Exports/cut.mov"));
+    // Export settings change in place; a path inside the folder stays relative.
+    const inside_export = try std.fmt.allocPrint(a, "{s}/Renders/final.mkv", .{dir});
+    defer a.free(inside_export);
+    try doc.setExport(inside_export, .vp9, .opus, 30);
+    try std.testing.expect(std.mem.indexOf(u8, doc.source, "export = { path = \"Renders/final.mkv\", video = \"vp9\", audio = \"opus\", quality = 30 }") != null);
+    try std.testing.expectEqualStrings(inside_export, doc.current.?.output.path);
+    try doc.setExport("/elsewhere/final.mov", .prores, .aac, 12);
+    try std.testing.expectEqualStrings("/elsewhere/final.mov", doc.current.?.output.path);
+    try std.testing.expect(doc.current.?.output.video == .prores);
 
     const inside = try std.fmt.allocPrint(a, "{s}/media/Room Tone.wav", .{dir});
     defer a.free(inside);

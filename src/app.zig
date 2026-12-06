@@ -20,6 +20,8 @@ const Filmstrip = @import("media/filmstrip.zig").Filmstrip;
 const Waveforms = @import("media/waveform.zig").Waveforms;
 const cursors = @import("ui/cursors.zig");
 const Recent = @import("project/recent.zig").Recent;
+const Exports = @import("render/exports.zig").Exports;
+const export_panel = @import("ui/export_panel.zig");
 const shortcut = @import("shortcut.zig");
 const settings_mod = @import("settings.zig");
 pub const Settings = settings_mod.Settings;
@@ -130,7 +132,7 @@ pub const Edge = union(enum) {
 };
 
 /// Buttons and other click targets outside the panels' own content.
-pub const Control = enum { code, export_project, play, play_backward, jump_back, jump_forward, speed, add_video, add_audio, new_project, open_project, cancel_export };
+pub const Control = enum { settings, code, export_project, play, play_backward, jump_back, jump_forward, speed, add_video, add_audio, new_project, open_project };
 
 pub const Events = struct {
     /// File dialog results carry a list of paths and what to do with them.
@@ -140,7 +142,7 @@ pub const Events = struct {
     exported: u32,
 };
 
-const DialogPurpose = enum(u8) { import, open, create };
+const DialogPurpose = enum(u8) { import, open, create, export_path, export_folder };
 
 pub const App = struct {
     width: i32 = 1280,
@@ -208,10 +210,11 @@ pub const App = struct {
     hover_recent: ?usize = null,
     pressed_recent: ?usize = null,
 
-    exporting: bool = false,
-    progress: compose.Progress = .{},
-    export_message: [256]u8 = @splat(0),
-    export_thread: ?std.Thread = null,
+    /// Exports of this session, running and finished.
+    exports: Exports,
+    export_panel: export_panel.ExportPanel = .{},
+    /// Where the pointer last was, for hover that waits, such as the exports card.
+    pointer: [2]i32 = .{ -1, -1 },
 
     status: std.ArrayList(u8) = .empty,
     status_until: u64 = 0,
@@ -225,14 +228,11 @@ pub const App = struct {
     settings_file: ?[:0]u8 = null,
 
     pub fn init(events: Events, engine: *Engine) App {
-        return .{ .events = events, .engine = engine, .library = media.Library.init(allocator), .filmstrip = Filmstrip.create(allocator) catch null, .waveforms = Waveforms.create(allocator) catch null };
+        return .{ .events = events, .engine = engine, .exports = .{ .allocator = allocator, .event = events.exported }, .library = media.Library.init(allocator), .filmstrip = Filmstrip.create(allocator) catch null, .waveforms = Waveforms.create(allocator) catch null };
     }
 
     pub fn deinit(self: *App) void {
-        if (self.export_thread) |t| {
-            self.progress.cancel.store(true, .monotonic);
-            t.join();
-        }
+        self.exports.deinit();
         if (self.draft) |*d| d.deinit(allocator);
         self.status.deinit(allocator);
         if (self.doc) |*d| d.deinit();
@@ -336,10 +336,8 @@ pub const App = struct {
     pub fn pushSnapshot(self: *App) void {
         const p = self.currentProject() orelse return;
         const t = self.timeline() orelse return;
-        var paths: [512][]const u8 = undefined;
-        for (p.media, 0..) |m, i| paths[i] = m.path;
-        const video = compose.Snapshot.init(allocator, paths[0..p.media.len], t.*, p.rate, p.width, p.height) catch return;
-        var audio = compose.Snapshot.init(allocator, paths[0..p.media.len], t.*, p.rate, p.width, p.height) catch {
+        const video = compose.Snapshot.fromProject(allocator, p, t.*) catch return;
+        var audio = compose.Snapshot.fromProject(allocator, p, t.*) catch {
             var v = video;
             v.deinit();
             return;
@@ -380,7 +378,7 @@ pub const App = struct {
         return self.status.items;
     }
 
-    fn explain(self: *App, err: anyerror) void {
+    pub fn explain(self: *App, err: anyerror) void {
         const name = if (self.doc) |*d| d.fileName() else "the project";
         switch (err) {
             error.Generated => self.say(true, "The timeline in {s} is built by code, so change it there (" ++ shortcut.name(true, "E") ++ ")", .{name}),
@@ -956,50 +954,42 @@ pub const App = struct {
 
     // --- Export --------------------------------------------------------------
 
+    /// Opens the Export panel, or closes it when it's open.
+    pub fn toggleExportPanel(self: *App) void {
+        if (self.export_panel.open) return self.export_panel.close();
+        const p = self.currentProject() orelse return;
+        self.closeMenu();
+        self.export_panel.show(p);
+    }
+
+    /// Starts exporting the project with its export settings, beside any
+    /// exports already running.
     pub fn startExport(self: *App) void {
-        if (self.exporting) return;
         const p = self.currentProject() orelse return;
         if (p.timeline.duration() == 0) return self.say(false, "Add clips to the timeline to export", .{});
-        if (self.export_thread) |t| t.join();
-        self.export_thread = null;
-        var paths: [512][]const u8 = undefined;
-        for (p.media, 0..) |m, i| paths[i] = m.path;
-        const snapshot = compose.Snapshot.init(allocator, paths[0..p.media.len], p.timeline, p.rate, p.width, p.height) catch return;
-        const job = allocator.create(ExportJob) catch return;
-        job.* = .{ .app = self, .snapshot = snapshot, .settings = exportSettings(p.output) catch {
-            allocator.destroy(job);
+        if (self.exports.writing(p.output.path)) return self.say(false, "{s} is being exported already", .{std.fs.path.basename(p.output.path)});
+        if (export_panel.mismatch(p.output.path, p.output.video, p.output.audio)) |problem| return self.say(true, "{s}", .{problem});
+        var snapshot = compose.Snapshot.fromProject(allocator, p, p.timeline) catch return;
+        const settings = exportSettings(p.output) catch {
+            snapshot.deinit();
             return;
-        } };
-        self.progress = .{};
-        self.exporting = true;
-        self.export_thread = std.Thread.spawn(.{}, ExportJob.run, .{job}) catch {
-            self.exporting = false;
-            return;
+        };
+        _ = self.exports.start(snapshot, settings) catch {
+            snapshot.deinit();
+            allocator.free(settings.path);
+            return self.say(true, "Couldn't start the export", .{});
         };
         self.say(false, "Exporting to {s}", .{std.fs.path.basename(p.output.path)});
     }
 
-    pub fn cancelExport(self: *App) void {
-        if (self.exporting) self.progress.cancel.store(true, .monotonic);
-    }
-
     pub fn exportFinished(self: *App, event: *const s.SDL_Event) void {
-        self.exporting = false;
-        if (self.export_thread) |t| t.join();
-        self.export_thread = null;
-        const code = event.user.code;
-        const p = self.currentProject() orelse return;
-        switch (code) {
-            0 => self.say(false, "Exported {s}", .{p.output.path}),
-            1 => self.say(false, "Export cancelled", .{}),
-            else => self.say(true, "Export failed: {s}", .{std.mem.sliceTo(&self.export_message, 0)}),
+        const job = self.exports.finished(event) orelse return;
+        switch (job.state) {
+            .done => self.say(false, "Exported {s}", .{job.path}),
+            .cancelled => self.say(false, "Export of {s} cancelled", .{job.name}),
+            .failed => self.say(true, "Export of {s} failed: {s}", .{ job.name, job.failure() }),
+            .running => {},
         }
-    }
-
-    pub fn exportFraction(self: *const App) f32 {
-        const total = self.progress.total.load(.monotonic);
-        if (total == 0) return 0;
-        return @as(f32, @floatFromInt(self.progress.done.load(.monotonic))) / @as(f32, @floatFromInt(total));
     }
 
     // --- Settings ------------------------------------------------------------
@@ -1100,6 +1090,21 @@ pub const App = struct {
                 const filters = [_]s.SDL_DialogFileFilter{.{ .name = "cutl1ne projects", .pattern = "c1" }};
                 s.SDL_ShowSaveFileDialog(onDialog, userdata, w, &filters, filters.len, "Untitled.c1");
             },
+            .export_path => {
+                const filters = [_]s.SDL_DialogFileFilter{
+                    .{ .name = "Video files", .pattern = "mp4;mov;mkv;webm" },
+                    .{ .name = "All files", .pattern = "*" },
+                };
+                const current = if (self.currentProject()) |p| p.output.path else "";
+                const location = allocator.dupeSentinel(u8, current, 0) catch return;
+                defer allocator.free(location);
+                s.SDL_ShowSaveFileDialog(onDialog, userdata, w, &filters, filters.len, location.ptr);
+            },
+            .export_folder => {
+                const location = allocator.dupeSentinel(u8, self.settings.folder, 0) catch return;
+                defer allocator.free(location);
+                s.SDL_ShowOpenFolderDialog(onDialog, userdata, w, if (location.len > 0) location.ptr else null, false);
+            },
         }
     }
 
@@ -1134,6 +1139,20 @@ pub const App = struct {
             .import => self.importFiles(@ptrCast(result.paths.items)),
             .open => self.openProject(result.paths.items[0]),
             .create => self.createProject(result.paths.items[0]),
+            .export_path => {
+                // A name without a file type gets the default one.
+                const chosen = result.paths.items[0];
+                const path = if (std.fs.path.extension(chosen).len > 0)
+                    allocator.dupe(u8, chosen) catch return
+                else
+                    std.fmt.allocPrint(allocator, "{s}.{t}", .{ chosen, self.settings.container }) catch return;
+                defer allocator.free(path);
+                export_panel.setExport(self, path);
+            },
+            .export_folder => {
+                self.settings.setText(&self.settings.folder, result.paths.items[0]) catch return;
+                self.saveSettings();
+            },
         }
     }
 
@@ -1229,31 +1248,6 @@ pub const App = struct {
             .trim => |trim| if (trim.start) .trim_start else .trim_end,
             .resize => .rows,
         };
-    }
-};
-
-const ExportJob = struct {
-    app: *App,
-    snapshot: compose.Snapshot,
-    settings: compose.ExportSettings,
-
-    fn run(job: *ExportJob) void {
-        defer {
-            job.snapshot.deinit();
-            allocator.free(job.settings.path);
-            allocator.destroy(job);
-        }
-        const app = job.app;
-        @memset(&app.export_message, 0);
-        var code: i32 = 0;
-        compose.exportTimeline(allocator, &job.snapshot, job.settings, &app.progress, &app.export_message) catch |err| {
-            code = if (err == error.Cancelled) 1 else 2;
-            if (err != error.Cancelled and app.export_message[0] == 0) _ = std.fmt.bufPrint(&app.export_message, "{t}", .{err}) catch {};
-        };
-        var event = std.mem.zeroes(s.SDL_Event);
-        event.type = app.events.exported;
-        event.user.code = code;
-        _ = s.SDL_PushEvent(&event);
     }
 };
 

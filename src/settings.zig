@@ -79,7 +79,7 @@ pub fn frameRateIndex(rate: model.Rate) ?usize {
 
 /// A panel layout someone saved, in `ui.Dock`'s text form.
 pub const Layout = struct {
-    name: []u8,
+    name: [:0]u8,
     dock: []u8,
 };
 
@@ -132,7 +132,7 @@ pub const Settings = struct {
 
     /// Saves `dock` as layout `name`, replacing a layout of that name.
     pub fn saveLayout(self: *Settings, name: []const u8, dock: []const u8) !void {
-        const owned = Layout{ .name = try self.allocator.dupe(u8, name), .dock = try self.allocator.dupe(u8, dock) };
+        const owned = Layout{ .name = try self.allocator.dupeSentinel(u8, name, 0), .dock = try self.allocator.dupe(u8, dock) };
         errdefer self.freeLayout(owned);
         if (self.layoutIndex(name)) |i| {
             self.freeLayout(self.layouts.items[i]);
@@ -148,7 +148,9 @@ pub const Settings = struct {
 
     pub fn renameLayout(self: *Settings, i: usize, name: []const u8) !void {
         const was_startup = std.mem.eql(u8, self.layouts.items[i].name, self.startup_layout);
-        try self.setText(&self.layouts.items[i].name, name);
+        const copy = try self.allocator.dupeSentinel(u8, name, 0);
+        self.allocator.free(self.layouts.items[i].name);
+        self.layouts.items[i].name = copy;
         if (was_startup) try self.setText(&self.startup_layout, name);
     }
 

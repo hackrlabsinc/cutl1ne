@@ -4,6 +4,7 @@
 const std = @import("std");
 const model = @import("../timeline/model.zig");
 const stream = @import("../media/stream.zig");
+const project = @import("../project/project.zig");
 
 /// What a render needs from a project, copied so a thread can keep rendering
 /// while the editor changes the original.
@@ -27,6 +28,14 @@ pub const Snapshot = struct {
             done += 1;
         }
         return .{ .allocator = allocator, .paths = owned, .timeline = try timeline.clone(allocator), .rate = rate, .width = width, .height = height };
+    }
+
+    /// A snapshot of `p` showing `timeline`, which may be a draft of its own.
+    pub fn fromProject(allocator: std.mem.Allocator, p: *const project.Project, timeline: model.Timeline) !Snapshot {
+        const paths = try allocator.alloc([]const u8, p.media.len);
+        defer allocator.free(paths);
+        for (p.media, paths) |m, *path| path.* = m.path;
+        return init(allocator, paths, timeline, p.rate, p.width, p.height);
     }
 
     /// Whether both snapshots read the same files, so decoders opened for one serve the other.

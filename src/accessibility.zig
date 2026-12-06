@@ -25,6 +25,7 @@ pub const ids = struct {
     pub const new_project = 26;
     pub const open_project = 27;
     pub const import = 29;
+    pub const settings = 34;
     pub const play_backward = 30;
     pub const jump_back = 31;
     pub const jump_forward = 32;
@@ -43,6 +44,23 @@ pub const ids = struct {
         media_item,
         /// Every clip, numbered across the tracks in order.
         clip,
+        /// The Export panel's controls; see `export_panel`.
+        export_panel,
+    };
+
+    /// Export panel controls. Each export has two IDs from `job`, and each
+    /// option of the open codec list one from `video_option` or `audio_option`.
+    pub const export_panel_ids = struct {
+        pub const change_path = 0;
+        pub const video = 1;
+        pub const audio = 2;
+        pub const quality = 3;
+        pub const start = 4;
+        pub const cancel_all = 5;
+        pub const clear = 6;
+        pub const job = 100;
+        pub const video_option = 1_000_000;
+        pub const audio_option = 2_000_000;
     };
 
     const index_bits = 24;
@@ -118,7 +136,12 @@ pub const Accessibility = struct {
     fn shape(app: *const App) u64 {
         var h = std.hash.Wyhash.init(0);
         h.update(std.mem.asBytes(&@as(u8, @intFromBool(app.doc != null))));
-        h.update(std.mem.asBytes(&@as(u8, @intFromBool(app.exporting))));
+        // The Export panel, its open lists, and its exports change what's shown.
+        const panel = &app.export_panel;
+        const panel_shape = [_]u8{ @intFromBool(panel.open), @intFromBool(panel.video.opened), @intFromBool(panel.audio.opened), @intFromBool(app.exports.running() > 0) };
+        h.update(&panel_shape);
+        h.update(std.mem.asBytes(&app.exports.jobs.items.len));
+        for (app.exports.jobs.items) |job| h.update(std.mem.asBytes(&job.state));
         h.update(std.mem.asBytes(&@as(u8, @intFromBool(app.statusText() != null))));
         h.update(std.mem.asBytes(&app.recent.paths.items.len));
         h.update(std.mem.asBytes(&@as(u8, @intFromBool(app.menuOpen()))));
@@ -181,8 +204,9 @@ pub const Accessibility = struct {
             }
             return;
         }
+        self.topNode(&b, w, .{ .name = "Settings", .role = .button, .disabled = false, .focused = false }, ids.settings);
         self.topNode(&b, w, .{ .name = "Edit as code", .role = .button, .disabled = false, .focused = false }, ids.code);
-        self.topNode(&b, w, .{ .name = if (app.exporting) "Cancel export" else "Export", .role = .button, .disabled = false, .focused = false }, ids.export_project);
+        self.exportNodes(&b, w, app);
         if (app.statusText()) |text| self.status(&b, w, text);
         const p = app.currentProject() orelse return;
         const timeline = app.timeline() orelse return;
@@ -269,6 +293,51 @@ pub const Accessibility = struct {
             for (app.menu.labels, 0..) |label, i| {
                 _ = b.node(menu, .{ .name = label, .role = .menu_item, .disabled = false, .focused = app.menu.active == i }, ids.of(.menu_item, i));
             }
+        }
+    }
+
+    /// The Export button, the progress of running exports, and the Export panel when it's open.
+    fn exportNodes(self: *Accessibility, b: *Builder, w: *access.Node, app: *const App) void {
+        const panel = &app.export_panel;
+        const jobs = app.exports.jobs.items;
+        self.topNode(b, w, .{ .name = "Export", .role = .button, .disabled = false, .focused = false, .expanded = panel.open }, ids.export_project);
+        if (app.exports.running() > 0) self.topNode(b, w, (ui.ProgressRing{ .label = "Export progress", .fraction = app.exports.fraction() }).node(), 0);
+        if (!panel.open) return;
+        const e = ids.export_panel_ids;
+        const kb = app.keyboard_focus;
+        const dialog = b.node(w, .{ .name = "Export", .role = .dialog, .disabled = false, .focused = false }, 0);
+        if (b.rebuild) self.top.append(std.heap.c_allocator, dialog) catch {};
+        const p = app.currentProject() orelse return;
+        var path_name: [64]u8 = undefined;
+        const change = b.node(dialog, .{ .name = std.fmt.bufPrintSentinel(&path_name, "Change file", .{}, 0) catch "Change file", .role = .button, .disabled = false, .focused = kb and panel.focus == .change_path }, ids.of(.export_panel, e.change_path));
+        access.chez_description(change, sentinel(p.output.path));
+        _ = b.node(dialog, panel.video.node(panel.focus == .video), ids.of(.export_panel, e.video));
+        if (panel.video.opened) for (0..panel.video.options.len) |i| {
+            _ = b.node(dialog, panel.video.optionNode(i, true), ids.of(.export_panel, e.video_option + i));
+        };
+        _ = b.node(dialog, panel.audio.node(panel.focus == .audio), ids.of(.export_panel, e.audio));
+        if (panel.audio.opened) for (0..panel.audio.options.len) |i| {
+            _ = b.node(dialog, panel.audio.optionNode(i, true), ids.of(.export_panel, e.audio_option + i));
+        };
+        _ = b.node(dialog, panel.quality.node(panel.focus == .quality), ids.of(.export_panel, e.quality));
+        const running = app.exports.running();
+        _ = b.node(dialog, .{ .name = "Export", .role = .button, .disabled = p.timeline.duration() == 0 or app.exports.writing(p.output.path), .focused = kb and panel.focus == .start }, ids.of(.export_panel, e.start));
+        _ = b.node(dialog, .{ .name = if (running > 1) "Cancel all" else "Cancel", .role = .button, .disabled = running == 0, .focused = kb and panel.focus == .cancel_all }, ids.of(.export_panel, e.cancel_all));
+        _ = b.node(dialog, .{ .name = "Clear finished", .role = .button, .disabled = jobs.len == running, .focused = kb and panel.focus == .clear }, ids.of(.export_panel, e.clear));
+        const list = b.node(dialog, .{ .name = "Exports", .role = .list_box, .disabled = false, .focused = false }, 0);
+        for (jobs, 0..) |job, i| {
+            var state: [300]u8 = undefined;
+            const percent: u32 = @intFromFloat(@round(job.fraction() * 100));
+            const name = switch (job.state) {
+                .running => std.fmt.bufPrintSentinel(&state, "{s}, {d}%", .{ job.name, percent }, 0),
+                .done => std.fmt.bufPrintSentinel(&state, "{s}, done", .{job.name}, 0),
+                .cancelled => std.fmt.bufPrintSentinel(&state, "{s}, cancelled", .{job.name}, 0),
+                .failed => std.fmt.bufPrintSentinel(&state, "{s}, failed", .{job.name}, 0),
+            } catch "";
+            const item = b.node(list, .{ .name = name, .role = .option, .disabled = false, .focused = kb and panel.focus == .job and panel.job == i }, 0);
+            if (job.state == .failed) access.chez_description(item, sentinel(job.failure()));
+            const running_job = job.state == .running;
+            _ = b.node(item, .{ .name = if (running_job) "Cancel" else "Show in folder", .role = .button, .disabled = false, .focused = false }, ids.of(.export_panel, e.job + i * 2 + @intFromBool(!running_job)));
         }
     }
 

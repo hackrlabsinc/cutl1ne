@@ -39,6 +39,23 @@ pub const timeline_min_height = 40 + 28 + 4 * 40 + 8;
 /// Panels are numbered as `Region` orders them.
 pub const default_dock = "c0.630(r0.224(0,r0.709(1,2)),3)";
 
+/// Built-in arrangements people can switch to, before any of their own.
+pub const Preset = struct { name: [:0]const u8, dock: []const u8 };
+pub const presets = [_]Preset{
+    .{ .name = "Standard", .dock = default_dock },
+    // Media over the Inspector at the left, leaving the viewer most of the width.
+    .{ .name = "Large viewer", .dock = "c0.700(r0.200(c0.500(0,2),1),3)" },
+    .{ .name = "Tall timeline", .dock = "c0.480(r0.224(0,r0.709(1,2)),3)" },
+    // The viewer over the timeline, with Media over the Inspector at the right.
+    .{ .name = "Review", .dock = "r0.760(c0.620(1,3),c0.500(0,2))" },
+};
+
+/// The dock text of a built-in layout named `name`, if there is one.
+pub fn preset(name: []const u8) ?[]const u8 {
+    for (presets) |p| if (std.mem.eql(u8, p.name, name)) return p.dock;
+    return null;
+}
+
 /// A dock in the default arrangement, or in `saved` when it holds a valid one,
 /// with each panel's minimum size.
 pub fn dock(saved: ?[]const u8) ui.Dock {
@@ -188,4 +205,12 @@ test "frames fit 16:9 and timecode counts frames" {
     try std.testing.expect(portrait.h == 90 and portrait.w == 50 and portrait.x == 55);
     var buffer: [16]u8 = undefined;
     try std.testing.expectEqualStrings("01:01:01:05", timecode(&buffer, (3661 * 24) + 5, 24));
+}
+
+test "built-in layouts hold every panel once" {
+    for (presets) |p| {
+        const parsed = try ui.Dock.parse(p.dock, std.enums.values(Region).len);
+        var buffer: [256]u8 = undefined;
+        try std.testing.expectEqualStrings(p.dock, try parsed.format(&buffer));
+    }
 }

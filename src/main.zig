@@ -15,6 +15,7 @@ const app_mod = @import("app.zig");
 const accessibility = @import("accessibility.zig");
 const Settings = @import("settings.zig").Settings;
 const keymap = @import("keymap.zig");
+const export_panel = @import("ui/export_panel.zig");
 const shortcut = @import("shortcut.zig");
 const Cursors = @import("ui/cursors.zig").Cursors;
 const App = app_mod.App;
@@ -147,9 +148,7 @@ fn cliRender(args: []const [:0]const u8) u8 {
         return 1;
     }
     const p = doc.current.?;
-    var paths: [512][]const u8 = undefined;
-    for (p.media, 0..) |m, i| paths[i] = m.path;
-    var snapshot = compose.Snapshot.init(allocator, paths[0..p.media.len], p.timeline, p.rate, p.width, p.height) catch return 1;
+    var snapshot = compose.Snapshot.fromProject(allocator, &p, p.timeline) catch return 1;
     defer snapshot.deinit();
     const settings = app_mod.exportSettings(p.output) catch return 1;
     defer allocator.free(settings.path);
@@ -271,7 +270,10 @@ fn runEditor(args: []const [:0]const u8, capture: bool, smoke: bool) !u8 {
         if (reveal != app.window_controls.reveal.value) dirty = true;
         previous = now;
         if (app.tick(app.view_layout().timeline)) animating = true;
-        if (app.exporting) animating = true;
+        // Exports in progress move the Export button's ring; the exports card waits to open.
+        if (app.exports.running() > 0) animating = true;
+        if (export_panel.updateCard(&app, now)) dirty = true;
+        if (app.export_panel.card.pending != null) animating = true;
         // Edits made in a code editor are noticed within a quarter second.
         if (now - checked_file >= 250) {
             checked_file = now;
@@ -408,7 +410,8 @@ fn actOn(app: *App, id: c_uint) void {
     const ids = accessibility.ids;
     switch (id) {
         ids.code => app.openInEditor(),
-        ids.export_project => if (app.exporting) app.cancelExport() else app.startExport(),
+        ids.export_project => app.toggleExportPanel(),
+        ids.settings => app.openEditorSettings(),
         ids.play => app.playForward(),
         ids.play_backward => app.playBackward(),
         ids.jump_back => app.jumpBy(false),
@@ -423,6 +426,7 @@ fn actOn(app: *App, id: c_uint) void {
             const i = ids.index(id);
             switch (ids.group(id) orelse return) {
                 .control, .panel, .property => {},
+                .export_panel => export_panel.act(app, i),
                 .menu_item => if (i < app.menu.labels.len) app.chooseMenu(i),
                 .recent => if (i < app.recent.paths.items.len) app.openRecent(i),
                 .speed => if (i < app_mod.speeds.len) if (app.selection.track) |t| app.setSpeed(t, app_mod.speeds[i]),
@@ -454,7 +458,7 @@ fn controlAt(app: *const App, x: i32, y: i32) ?Control {
         for ([_]Control{ .new_project, .open_project }) |c| if (draw.controlRect(app, c).contains(x, y)) return c;
         return null;
     }
-    const candidates = [_]Control{ .code, if (app.exporting) .cancel_export else .export_project, .play, .play_backward, .jump_back, .jump_forward, .speed, .add_video, .add_audio };
+    const candidates = [_]Control{ .settings, .code, .export_project, .play, .play_backward, .jump_back, .jump_forward, .speed, .add_video, .add_audio };
     for (candidates) |c| if (draw.controlRect(app, c).contains(x, y)) return c;
     return null;
 }
@@ -462,8 +466,8 @@ fn controlAt(app: *const App, x: i32, y: i32) ?Control {
 fn activateControl(app: *App, control: Control) void {
     switch (control) {
         .code => app.openInEditor(),
-        .export_project => app.startExport(),
-        .cancel_export => app.cancelExport(),
+        .export_project => app.toggleExportPanel(),
+        .settings => app.openEditorSettings(),
         .play => app.playForward(),
         .play_backward => app.playBackward(),
         .jump_back => app.jumpBy(false),
@@ -495,6 +499,12 @@ fn key(app: *App, code: s.SDL_Keycode, mods: u16) bool {
     }
     if (app.doc != null and (code == s.SDLK_APPLICATION or (code == s.SDLK_F10 and shift))) {
         if (!openMenuFromKeyboard(app)) return false;
+        app.keyboard_focus = true;
+        return true;
+    }
+    // The Export panel has the keyboard while it's open; its shortcut closes it.
+    if (app.export_panel.open) {
+        if (app.settings.keymap.action(keymap.Binding.of(code, mods)) == .export_panel) app.export_panel.close() else export_panel.key(app, code, mods);
         app.keyboard_focus = true;
         return true;
     }
@@ -577,7 +587,7 @@ fn runAction(app: *App, action: keymap.Action) bool {
     switch (action) {
         .new_project, .open_project, .settings => {},
         .import => app.showDialog(.import),
-        .export_panel => app.startExport(),
+        .export_panel => app.toggleExportPanel(),
         .edit_as_code => app.openInEditor(),
         .undo, .redo => {
             const doc = &app.doc.?;
@@ -614,7 +624,7 @@ fn keyInProject(app: *App, code: s.SDL_Keycode, shift: bool) bool {
     switch (code) {
         s.SDLK_TAB, s.SDLK_F6 => app.focus = app.focus.next(shift),
         s.SDLK_ESCAPE => {
-            if (app.exporting) app.cancelExport() else app.selection = .{};
+            app.selection = .{};
         },
         else => switch (app.focus) {
             .media => switch (code) {
@@ -668,6 +678,11 @@ fn keyInProject(app: *App, code: s.SDL_Keycode, shift: bool) bool {
 
 fn press(app: *App, x: i32, y: i32, clicks: u8) void {
     if (app.settings_open) return;
+    // The Export panel takes presses while it's open; the Export button closes it.
+    if (app.export_panel.open) {
+        if (controlAt(app, x, y) == .export_project) app.export_panel.close() else export_panel.press(app, x, y);
+        return;
+    }
     // With a menu open, a click chooses an item or dismisses the menu, and does nothing else.
     if (app.menuOpen()) {
         if (app.menuItemAt(x, y)) |i| app.chooseMenu(i) else app.closeMenu();
@@ -1001,8 +1016,11 @@ fn handle(app: *App, event: *s.SDL_Event) bool {
     const renderer = s.SDL_GetRenderer(app.window.?).?;
     switch (event.type) {
         s.SDL_EVENT_KEY_DOWN => return key(app, event.key.key, event.key.mod),
-        s.SDL_EVENT_TEXT_INPUT => if (app.settings_open and event.text.text != null) {
-            app.editor_field.insert(std.mem.span(event.text.text)) catch {};
+        s.SDL_EVENT_TEXT_INPUT => if (event.text.text != null) {
+            const typed = std.mem.span(event.text.text);
+            if (app.settings_open) {
+                app.editor_field.insert(typed) catch {};
+            } else if (app.export_panel.wantsText()) export_panel.text(app, typed) else return false;
             return true;
         },
         s.SDL_EVENT_MOUSE_BUTTON_DOWN => if (s.SDL_ConvertEventToRenderCoordinates(renderer, event)) {
@@ -1025,6 +1043,8 @@ fn handle(app: *App, event: *s.SDL_Event) bool {
         s.SDL_EVENT_MOUSE_MOTION => if (s.SDL_ConvertEventToRenderCoordinates(renderer, event)) {
             const x: i32 = @intFromFloat(event.motion.x);
             const y: i32 = @intFromFloat(event.motion.y);
+            app.pointer = .{ x, y };
+            if (app.export_panel.open) return export_panel.motion(app, x, y);
             const revealed = app.drag == .none and app.pointWindowControls(.{ x, y });
             return motion(app, x, y) or revealed;
         },
@@ -1038,6 +1058,10 @@ fn handle(app: *App, event: *s.SDL_Event) bool {
             const y: i32 = @intFromFloat(event.wheel.mouse_y);
             if (app.doc == null) {
                 if (draw.recentRect(app).contains(x, y)) app.recent_list.wheel(draw.recentRect(app), event.wheel.y);
+                return true;
+            }
+            if (app.export_panel.open) {
+                if (export_panel.bounds(app).contains(x, y)) export_panel.wheel(app, event.wheel.y);
                 return true;
             }
             const r = app.view_layout().timeline;
@@ -1068,8 +1092,9 @@ fn handle(app: *App, event: *s.SDL_Event) bool {
         s.SDL_EVENT_WINDOW_EXPOSED, s.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED, s.SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED, s.SDL_EVENT_WINDOW_FOCUS_GAINED, s.SDL_EVENT_WINDOW_FOCUS_LOST => return true,
         else => {},
     }
-    if (app.settings_open != s.SDL_TextInputActive(app.window.?)) {
-        if (app.settings_open) _ = s.SDL_StartTextInput(app.window.?) else _ = s.SDL_StopTextInput(app.window.?);
+    const typing = app.settings_open or app.export_panel.wantsText();
+    if (typing != s.SDL_TextInputActive(app.window.?)) {
+        if (typing) _ = s.SDL_StartTextInput(app.window.?) else _ = s.SDL_StopTextInput(app.window.?);
     }
     return false;
 }
