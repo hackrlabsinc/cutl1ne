@@ -57,9 +57,13 @@ pub const Binding = struct {
             names[n] = if (mac) "⇧" else "Shift";
             n += 1;
         }
-        const key_name = keyName(key_buffer[0..15], self.key);
-        key_buffer[key_name.len] = 0;
-        names[n] = key_buffer[0..key_name.len :0];
+        // Named keys come back as constants, so copy the name to end it with a zero.
+        var name_buffer: [16]u8 = undefined;
+        const key_name = keyName(&name_buffer, self.key);
+        const len = @min(key_name.len, key_buffer.len - 1);
+        @memcpy(key_buffer[0..len], key_name[0..len]);
+        key_buffer[len] = 0;
+        names[n] = key_buffer[0..len :0];
         return names[0 .. n + 1];
     }
 
@@ -369,6 +373,14 @@ test "bindings read and write the same everywhere" {
     try std.testing.expect(Binding.parse("Alt+F5").?.eql(.{ .key = s.SDLK_F5, .alt = true }));
     try std.testing.expect(Binding.parse("Ctrl+") == null);
     try std.testing.expect(Binding.parse("Hyper+X") == null);
+}
+
+test "key caps name each key, named keys included" {
+    var names: [4][:0]const u8 = undefined;
+    var key_buffer: [16]u8 = undefined;
+    const caps = (Binding{ .key = s.SDLK_DELETE, .shift = true }).caps(&names, &key_buffer);
+    try std.testing.expectEqual(@as(usize, 2), caps.len);
+    try std.testing.expectEqualStrings("Delete", caps[1]);
 }
 
 test "binding a key moves it from the action that had it, and navigation keys stay fixed" {

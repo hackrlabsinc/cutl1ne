@@ -22,6 +22,7 @@ const cursors = @import("ui/cursors.zig");
 const Recent = @import("project/recent.zig").Recent;
 const Exports = @import("render/exports.zig").Exports;
 const export_panel = @import("ui/export_panel.zig");
+const settings_window = @import("ui/settings_window.zig");
 const shortcut = @import("shortcut.zig");
 const settings_mod = @import("settings.zig");
 pub const Settings = settings_mod.Settings;
@@ -215,13 +216,15 @@ pub const App = struct {
     export_panel: export_panel.ExportPanel = .{},
     /// Where the pointer last was, for hover that waits, such as the exports card.
     pointer: [2]i32 = .{ -1, -1 },
+    /// The name of the header button the pointer rests on, shown after a moment.
+    tip: ui.HoverIntent = .{},
+    tip_for: ?Control = null,
 
     status: std.ArrayList(u8) = .empty,
     status_until: u64 = 0,
     status_error: bool = false,
 
-    settings_open: bool = false,
-    editor_field: ui.Input(512) = .{},
+    settings_window: settings_window.SettingsWindow = .{},
     /// Preferences across projects; see settings.zig.
     settings: Settings = .{ .allocator = allocator },
     /// Where settings are saved, or null to keep them for this run only.
@@ -241,6 +244,7 @@ pub const App = struct {
         if (self.playback_file) |file| allocator.free(file);
         if (self.settings_file) |file| allocator.free(file);
         self.settings.deinit();
+        self.settings_window.deinit();
         if (self.texture) |t| s.SDL_DestroyTexture(t);
         self.library.deinit();
         if (self.filmstrip) |filmstrip| filmstrip.destroy();
@@ -954,6 +958,21 @@ pub const App = struct {
 
     // --- Export --------------------------------------------------------------
 
+    /// Shows the name and shortcut of the icon button the pointer rests on.
+    /// The Export button lists exports instead, once there are some.
+    pub fn updateTip(self: *App, now: u64) bool {
+        const draw = @import("draw.zig");
+        const over: ?Control = for ([_]Control{ .settings, .code, .export_project }) |control| {
+            if (draw.controlRect(self, control).contains(self.pointer[0], self.pointer[1])) break control;
+        } else null;
+        const wanted = if (over == .export_project and self.exports.jobs.items.len > 0) null else over;
+        const blocked = self.settings_window.open or self.export_panel.open or self.menuOpen() or self.drag != .none or self.press != null;
+        // Moving to the next button while a tip shows names that button at once.
+        const switched = self.tip.open and wanted != null and wanted != self.tip_for;
+        if (wanted != null) self.tip_for = wanted;
+        return self.tip.update(now, wanted != null and !blocked, false, 500, 0) or switched;
+    }
+
     /// Opens the Export panel, or closes it when it's open.
     pub fn toggleExportPanel(self: *App) void {
         if (self.export_panel.open) return self.export_panel.close();
@@ -1050,20 +1069,6 @@ pub const App = struct {
         defer allocator.free(line);
         code_editor.spawn(line) catch return self.say(true, "Couldn't start {s}", .{code_editor.program(cmd)});
         self.say(false, "Opened {s} in {s}; changes load when you save", .{ doc.fileName(), code_editor.program(cmd) });
-    }
-
-    pub fn openEditorSettings(self: *App) void {
-        self.editor_field = ui.Input(512).init(code_editor.command(self.settings.editor)) catch .{};
-        self.editor_field.selectAll();
-        self.settings_open = true;
-    }
-
-    pub fn saveEditorSettings(self: *App) void {
-        const text = self.editor_field.value();
-        self.settings.setText(&self.settings.editor, std.mem.trim(u8, text, " ")) catch return;
-        self.saveSettings();
-        self.settings_open = false;
-        self.say(false, "Code editor set to {s}", .{code_editor.program(text)});
     }
 
     // --- Dialogs -------------------------------------------------------------
@@ -1194,7 +1199,10 @@ pub const App = struct {
         const file = user_files.path(allocator, "layout") orelse return;
         const saved = user_files.read(allocator, file);
         defer if (saved) |text| allocator.free(text);
-        self.dock = layout.dock(saved);
+        // A chosen startup layout wins over the last arrangement.
+        const startup = self.settings.startup_layout;
+        const chosen: ?[]const u8 = if (startup.len == 0) null else if (layout.preset(startup)) |dock| dock else if (self.settings.layoutIndex(startup)) |i| self.settings.layouts.items[i].dock else null;
+        self.dock = layout.dock(chosen orelse saved);
         if (remember) self.dock_file = file else allocator.free(file);
     }
 

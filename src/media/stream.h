@@ -38,3 +38,8 @@ int cut_encoder_audio(CutEncoder *encoder, const float *samples, int frames);
 int cut_encoder_finish(CutEncoder *encoder);
 // Closes without finishing, for cancelled exports.
 void cut_encoder_abort(CutEncoder *encoder);
+
+// The FFmpeg build in use: its release, its license, and its build options.
+const char *cut_ffmpeg_version(void);
+const char *cut_ffmpeg_license(void);
+const char *cut_ffmpeg_configuration(void);

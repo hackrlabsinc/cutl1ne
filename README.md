@@ -58,7 +58,8 @@ The automated suite runs on a virtual display, which has no file dialogs, drag a
 - **Edit as code** opens the project in your code editor, and saving there updates the editor.
 - Dragging clips and files, trimming, and scrubbing keep up with the pointer.
 - Playback has sound, and J plays backward.
-- **Cancel** stops an export.
+- **Cancel** in the Export panel stops an export, and **Show in folder** opens the file manager.
+- **Choose…** under Settings › Export opens the system's folder dialog, and **Change…** in the Export panel its save dialog.
 
 ## Projects
 
@@ -103,15 +104,30 @@ On macOS, use Command (⌘) in place of Ctrl for the shortcuts below, except Ctr
 | Speed | Shift+[ and Shift+] slow down or speed up the selected track, or choose a speed in the Inspector. Audio keeps its pitch |
 | Clip properties | The arrow beside a track's name shows a lane for each property of its clips: volume, or opacity and brightness. Click a lane to add a point, drag points to change them, and double-click or right-click a point to remove it. The Inspector's sliders set the selected clip's properties at the playhead; with the Inspector focused, ↑ and ↓ choose a property and ← and → change it |
 | Zoom | Ctrl+scroll, or + and − |
-| Export | **Export** or Ctrl+E |
-| Edit as code | **Edit as code** or Ctrl+Shift+E |
+| Export | The Export button, or Ctrl+E, opens the Export panel; see below |
+| Edit as code | The code button, or Ctrl+Shift+E |
+| Settings | The gear button, or Ctrl+, |
 
 Later video tracks cover earlier ones: V2 plays over V1. Tab, Shift+Tab, and F6 move between panels.
 
-Arrange the panels as you like. Drag a panel by its title to move it: drop it on a side of another panel to split that panel, on its middle to swap the two, or near an edge of the window to run it along that edge. Drag the gaps between panels to resize them. Alt+Shift and an arrow key moves the focused panel to that edge of the window. The arrangement is kept for next time.
+Arrange the panels as you like. Drag a panel by its title to move it: drop it on a side of another panel to split that panel, on its middle to swap the two, or near an edge of the window to run it along that edge. Drag the gaps between panels to resize them. Alt+Shift and an arrow key moves the focused panel to that edge of the window. The arrangement is kept for next time, unless Settings › Layouts names another to open with.
 
-**Edit as code** opens the project with the command saved by Ctrl+, (in `~/.config/cutl1ne/editor`), otherwise `$VISUAL`, `$EDITOR`, or the desktop's default application. Terminal editors such as `nvim` open in `$TERMINAL`, or the first installed of foot, Ghostty, kitty, Alacritty, WezTerm, GNOME Terminal, Konsole, and xterm.
+### Exporting
 
-The editor follows the system's light or dark appearance. Set `CUTL1NE_FONT=/path/to/font.ttf` to replace the bundled Inter.
+The Export panel sets where the file goes and its video codec, audio codec, and quality, which are saved in the project's `export` table. **Export** starts an export in the background; several can run at once. The panel lists this session's exports with their progress, and **Cancel** stops the running ones. While exports run, a ring around the Export button shows their combined progress, and resting the pointer on the button lists them.
+
+### Settings
+
+Settings has these sections:
+
+- **Appearance:** follow the system's light or dark theme, or choose one.
+- **Keyboard shortcuts:** each action can have two key combinations. Click a key, or press Enter on it, then press the new keys; keys another action had move to this one. Delete removes a key, and **Reset** restores an action's keys. Tab, the arrows, Enter, Escape, and Shift+F10 move around the editor and can't be reassigned.
+- **New projects:** the frame size and rate that new projects start with.
+- **Export:** the codecs, file type, quality, and folder that new projects start with.
+- **Layouts:** switch to a built-in or saved panel layout, save the current one under a name, and choose the layout cutl1ne opens with.
+- **Code editor:** the command **Edit as code** runs. Left empty, it uses `$VISUAL`, `$EDITOR`, or the desktop's default application. Terminal editors such as `nvim` open in `$TERMINAL`, or the first installed of foot, Ghostty, kitty, Alacritty, WezTerm, GNOME Terminal, Konsole, and xterm.
+- **About:** the version, the license, and the components cutl1ne is built with, with their licenses.
+
+Settings are saved as they change, in a `settings` file of `key = value` lines in cutl1ne's data folder, such as `~/.local/share/cutl1ne/settings`. It holds only what differs from the defaults. Set `CUTL1NE_FONT=/path/to/font.ttf` to replace the bundled Inter.
 
 Capture a frame with `nix run .#dev -- --capture out.png 2560 1600 dark 2 [PROJECT.c1] [FRAME]`: width and height are output pixels, followed by the theme, the display scale, a project to open, and the frame to show. Set `CUTL1NE_REDUCED_MOTION=1` to turn off scrolling animations, or `CUTL1NE_TRACE_INPUT=1` to print each frame's timing and how far it trails the newest pointer motion.

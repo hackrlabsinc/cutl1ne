@@ -239,4 +239,56 @@ duration = float(subprocess.check_output(["ffprobe", "-v", "error", "-show_entri
 assert abs(duration - 3) < 0.2, duration
 assert re.search(r"video = \"h264\"", source())
 
-print("cutl1ne: imported files are read; Enter places video with linked audio and saves; arrows, Shift, ruler clicks and drags, and AT-SPI scrub; Space plays and pauses; S cuts; Delete, undo and redo; dragging resizes a track; Shift+] and the Inspector change track speed; Edit as code opens the file and outside edits reload; Export writes a 3 s file")
+# Settings: changes save to the settings file as they're made.
+settings_path = os.path.join(work, "data", "cutl1ne", "settings")
+
+
+def settings_text():
+    if not os.path.exists(settings_path):
+        return ""
+    with open(settings_path) as file:
+        return file.read()
+
+
+def settings():
+    return next((child for child in window if child and child.getRole() == spi.ROLE_DIALOG and child.name == "Settings"), None)
+
+
+def section(name):
+    act(wait(lambda: find(find(settings(), "Sections"), name), "the " + name + " tab"))
+    return wait(lambda: find(settings(), name), name + " shows")
+
+
+act(find(window, "Settings"))
+wait(settings, "the Settings button opens Settings")
+section("Appearance")
+act(wait(lambda: find(find(find(settings(), "Appearance"), "Theme"), "Light"), "the Light theme"))
+wait(lambda: "appearance = light" in settings_text(), "choosing Light saves it")
+
+# A shortcut takes the next keys pressed, and the editor uses them at once.
+section("Keyboard shortcuts")
+act(wait(lambda: find(find(find(settings(), "Keyboard shortcuts"), "Cut at playhead"), "Key 1: S"), "Cut's first key"))
+wait(lambda: find(find(find(settings(), "Keyboard shortcuts"), "Cut at playhead"), "Key 1: press the new keys"), "the shortcut waits for new keys")
+keys("x")
+wait(lambda: "key.cut = X" in settings_text(), "the new keys are saved")
+keys("Escape")
+wait(lambda: settings() is None, "Escape closes Settings")
+keys("x")
+wait(lambda: notice().startswith("Cut ") or notice().startswith("No clip"), "the new keys cut")
+
+# Layouts: the current arrangement saves under a name, and comes back in the list.
+act(find(window, "Settings"))
+wait(settings, "Settings opens again")
+section("Layouts")
+# From the sections, Tab reaches the list, Use, then the name field.
+keys("Tab", "Tab", "Tab")
+wait(lambda: state(find(find(settings(), "Layouts"), "Save the current layout as"), spi.STATE_FOCUSED), "Tab reaches the layout name field")
+keys("M", "i", "n", "e")
+wait(lambda: find(find(settings(), "Layouts"), "Save the current layout as").queryText().getText(0, -1) == "Mine", "typing names the layout")
+act(wait(lambda: find(find(settings(), "Layouts"), "Save"), "the Save button"))
+wait(lambda: re.search(r"^layout = \S+ Mine$", settings_text(), re.M), "the layout is saved")
+wait(lambda: find(find(find(settings(), "Layouts"), "Layouts"), "Mine"), "the saved layout is listed")
+keys("Escape")
+wait(lambda: settings() is None, "Escape closes Settings again")
+
+print("cutl1ne: imported files are read; Enter places video with linked audio and saves; arrows, Shift, ruler clicks and drags, and AT-SPI scrub; Space plays and pauses; S cuts; Delete, undo and redo; dragging resizes a track; Shift+] and the Inspector change track speed; Edit as code opens the file and outside edits reload; Export writes a 3 s file; Settings saves the theme, a new shortcut that works at once, and a named layout")

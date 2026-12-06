@@ -102,9 +102,10 @@ const Geometry = struct {
 fn geometry(a: *const App) Geometry {
     const button = @import("../draw.zig").controlRect(a, .export_project);
     const jobs = a.exports.jobs.items.len;
-    const rows: i32 = @intCast(@max(1, @min(jobs, visible_jobs)));
+    const rows: i32 = @intCast(@min(jobs, visible_jobs));
+    // Without exports, the panel ends below its buttons.
     const list_top = 330;
-    const h = list_top + rows * job_height + 12;
+    const h = if (rows == 0) list_top - 14 else list_top + rows * job_height + 12;
     const panel = Rect{ .x = @max(8, button.x + button.w - width), .y = button.y + button.h + 8, .w = width, .h = h };
     const x = panel.x + 20;
     const inner = panel.w - 40;
@@ -387,7 +388,8 @@ pub fn updateCard(a: *App, now: u64) bool {
     const button = @import("../draw.zig").controlRect(a, .export_project);
     const over_button = button.contains(a.pointer[0], a.pointer[1]);
     const over_card = panel.card.open and cardRect(a).contains(a.pointer[0], a.pointer[1]);
-    return panel.card.update(now, !panel.open and (over_button or over_card), false, 500, 120);
+    const listed = a.exports.jobs.items.len > 0;
+    return panel.card.update(now, !panel.open and listed and (over_button or over_card), false, 500, 120);
 }
 
 // --- Drawing -----------------------------------------------------------------
@@ -477,11 +479,8 @@ pub fn draw(a: *const App, c: Canvas) void {
     if (keyboard and panel.focus == .clear) form.focusRing(c, g.clear, 6, t);
     (ui.Button{ .label = "Clear finished", .disabled = finished == 0 }).drawQuiet(c, g.clear, t, if (std.meta.eql(panel.hover, Hit.clear) and finished > 0) 0.8 else 0);
 
-    c.fill(.{ .x = g.panel.x + 20, .y = g.list.y - 14, .w = g.panel.w - 40, .h = 1 }, ui.blend(t.panel, t.muted, 0.25));
     const jobs = a.exports.jobs.items;
-    if (jobs.len == 0) {
-        c.typeAt(g.list.x + 12, g.list.y + 16, "Exports you start show here, with their progress.", t.muted, 13, false);
-    }
+    if (jobs.len > 0) c.fill(.{ .x = g.panel.x + 20, .y = g.list.y - 14, .w = g.panel.w - 40, .h = 1 }, ui.blend(t.panel, t.muted, 0.25));
     for (0..@min(visible_jobs, jobs.len -| panel.scroll)) |row| {
         const i = panel.scroll + row;
         const r = jobRect(g, row);
@@ -513,15 +512,6 @@ fn drawCard(a: *const App, c: Canvas) void {
     c.shadow(r, 10, 12, 4, t);
     c.rounded(r, 10, t.panel);
     const jobs = a.exports.jobs.items;
-    if (jobs.len == 0) {
-        var hint_buffer: [64]u8 = undefined;
-        const binding = a.settings.keymap.first(.export_panel);
-        var keys_buffer: [32]u8 = undefined;
-        const keys = if (binding) |b| b.format(&keys_buffer) else "";
-        const hint = std.fmt.bufPrint(&hint_buffer, "No exports yet. Click, or press {s}, to export.", .{keys}) catch "";
-        c.typeAt(r.x + 16, r.y + 24, hint, t.muted, 13, false);
-        return;
-    }
     for (jobs[0..@min(jobs.len, 6)], 0..) |job, row| {
         drawJob(a, c, .{ .x = r.x + 4, .y = r.y + 8 + @as(i32, @intCast(row)) * job_height, .w = r.w - 8, .h = job_height }, job, false, false, false);
     }

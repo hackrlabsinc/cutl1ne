@@ -1,4 +1,12 @@
 const std = @import("std");
+const zon = @import("build.zig.zon");
+
+/// Luau's release, from the tag in its download URL.
+const luau_version = blk: {
+    const url = zon.dependencies.luau.url;
+    const start = std.mem.indexOf(u8, url, "tags/").? + "tags/".len;
+    break :blk url[start..std.mem.indexOf(u8, url, ".tar.gz").?];
+};
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -21,6 +29,11 @@ pub fn build(b: *std.Build) void {
     app.addIncludePath(b.path("src/media"));
     for ([_][]const u8{ "libavformat", "libavcodec", "libavutil", "libswscale", "libswresample", "libavfilter" }) |library| app.linkSystemLibrary(library, .{ .use_pkg_config = .force });
     app.link_libc = true;
+    // Versions shown in Settings, under About.
+    const info = b.addOptions();
+    info.addOption([]const u8, "version", zon.version);
+    info.addOption([]const u8, "luau_version", luau_version);
+    app.addOptions("build_info", info);
 
     // Luau runs project files. Only the VM, compiler, and parser are built; type
     // checking happens in editors through luau-lsp.

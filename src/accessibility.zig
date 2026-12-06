@@ -10,6 +10,9 @@ const media = @import("media/library.zig");
 const tv = @import("ui/timeline_view.zig");
 const draw = @import("draw.zig");
 const app_mod = @import("app.zig");
+const settings_window = @import("ui/settings_window.zig");
+const keymap = @import("keymap.zig");
+const about = @import("about.zig");
 const App = app_mod.App;
 const Region = layout.Region;
 
@@ -46,6 +49,8 @@ pub const ids = struct {
         clip,
         /// The Export panel's controls; see `export_panel`.
         export_panel,
+        /// Settings controls; see `settings_window.act`.
+        settings,
     };
 
     /// Export panel controls. Each export has two IDs from `job`, and each
@@ -136,6 +141,11 @@ pub const Accessibility = struct {
     fn shape(app: *const App) u64 {
         var h = std.hash.Wyhash.init(0);
         h.update(std.mem.asBytes(&@as(u8, @intFromBool(app.doc != null))));
+        // The Settings window's section, open list, and layouts change its controls.
+        const sw = &app.settings_window;
+        const settings_shape = [_]u8{ @intFromBool(sw.open), @backingInt(sw.section), @intFromBool(@constCast(sw).size.opened or sw.frame_rate.opened or sw.video.opened or sw.audio.opened or sw.container.opened or sw.startup.opened) };
+        h.update(&settings_shape);
+        h.update(std.mem.asBytes(&app.settings.layouts.items.len));
         // The Export panel, its open lists, and its exports change what's shown.
         const panel = &app.export_panel;
         const panel_shape = [_]u8{ @intFromBool(panel.open), @intFromBool(panel.video.opened), @intFromBool(panel.audio.opened), @intFromBool(app.exports.running() > 0) };
@@ -191,7 +201,9 @@ pub const Accessibility = struct {
         var b = Builder{ .acc = self, .rebuild = rebuild };
         const w = self.tree.window;
         const kb = focused;
+        self.settingsNodes(&b, w, app, kb);
         if (app.doc == null) {
+            self.topNode(&b, w, .{ .name = "Settings", .role = .button, .disabled = false, .focused = false }, ids.settings);
             for (draw.welcome_buttons, 0..) |button, i| self.topNode(&b, w, .{ .name = button.label, .role = .button, .disabled = false, .focused = kb and app.welcome_focus == i }, if (i == 0) ids.new_project else ids.open_project);
             if (app.statusText()) |text| self.status(&b, w, text);
             if (app.recent.paths.items.len > 0) {
@@ -294,6 +306,120 @@ pub const Accessibility = struct {
                 _ = b.node(menu, .{ .name = label, .role = .menu_item, .disabled = false, .focused = app.menu.active == i }, ids.of(.menu_item, i));
             }
         }
+    }
+
+    /// The Settings window, when it's open: its sections as tabs, and the
+    /// chosen section's controls.
+    fn settingsNodes(self: *Accessibility, b: *Builder, w: *access.Node, app: *const App, kb: bool) void {
+        const sw = &app.settings_window;
+        if (!sw.open) return;
+        const S = settings_window;
+        const id = struct {
+            fn of(kind: usize, index: usize) c_uint {
+                return ids.of(.settings, kind * S.id_block + index);
+            }
+            fn target(t: S.Target) c_uint {
+                return of(S.id_target, @backingInt(t));
+            }
+        };
+        const has = struct {
+            fn focus(window: *const S.SettingsWindow, keyboard: bool, t: S.Target) bool {
+                return keyboard and window.focus == t and !window.recording;
+            }
+        };
+        const dialog = b.node(w, .{ .name = "Settings", .role = .dialog, .disabled = false, .focused = false }, 0);
+        if (b.rebuild) self.top.append(std.heap.c_allocator, dialog) catch {};
+        const tabs = b.node(dialog, .{ .name = "Sections", .role = .tab_list, .disabled = false, .focused = false }, 0);
+        for (std.enums.values(S.Section)) |section| {
+            const chosen = sw.section == section;
+            _ = b.node(tabs, .{ .name = section.label(), .role = .tab, .selected = chosen, .disabled = false, .focused = chosen and has.focus(sw, kb, .sections) }, id.of(S.id_section, @backingInt(section)));
+        }
+        _ = b.node(dialog, .{ .name = "Close", .role = .button, .disabled = false, .focused = has.focus(sw, kb, .close) }, id.target(.close));
+        const panel = b.node(dialog, .{ .name = sw.section.label(), .role = .tab_panel, .disabled = false, .focused = false }, 0);
+        const window = @constCast(sw);
+        switch (sw.section) {
+            .appearance => {
+                const group = b.node(panel, .{ .name = "Theme", .role = .group, .disabled = false, .focused = false }, 0);
+                for (0..sw.appearance.labels.len) |i| _ = b.node(group, sw.appearance.child(i, has.focus(sw, kb, .appearance)), id.of(S.id_appearance, i));
+            },
+            .shortcuts => {
+                for (std.enums.values(keymap.Action)) |action| {
+                    const group = b.node(panel, .{ .name = action.label(), .role = .group, .disabled = false, .focused = false }, 0);
+                    for (app.settings.keymap.slots.get(action), 0..) |slot, i| {
+                        var name: [96]u8 = undefined;
+                        var keys: [48]u8 = undefined;
+                        const recording = sw.recording and sw.action == @backingInt(action) and sw.slot == i;
+                        const shown = if (recording) "press the new keys" else if (slot) |binding| binding.format(&keys) else "none";
+                        const chosen = sw.focus == .shortcuts and sw.action == @backingInt(action) and sw.slot == i;
+                        _ = b.node(group, .{ .name = std.fmt.bufPrintSentinel(&name, "Key {d}: {s}", .{ i + 1, shown }, 0) catch "", .role = .button, .disabled = false, .focused = kb and chosen }, id.of(S.id_slot, @as(usize, @backingInt(action)) * 2 + i));
+                    }
+                    _ = b.node(group, .{ .name = "Reset", .role = .button, .disabled = app.settings.keymap.isDefault(action), .focused = false }, id.of(S.id_reset, @backingInt(action)));
+                }
+                _ = b.node(panel, .{ .name = "Reset all shortcuts", .role = .button, .disabled = false, .focused = has.focus(sw, kb, .reset_shortcuts) }, id.target(.reset_shortcuts));
+            },
+            .projects => {
+                self.selectNodes(b, panel, &window.size, has.focus(sw, kb, .size), id.target(.size), id.of(S.id_option, 0));
+                _ = b.node(panel, sw.width.node(sw.focus == .width), id.target(.width));
+                _ = b.node(panel, sw.height.node(sw.focus == .height), id.target(.height));
+                self.selectNodes(b, panel, &window.frame_rate, has.focus(sw, kb, .frame_rate), id.target(.frame_rate), id.of(S.id_option, 0));
+            },
+            .exports => {
+                self.selectNodes(b, panel, &window.video, has.focus(sw, kb, .video), id.target(.video), id.of(S.id_option, 0));
+                self.selectNodes(b, panel, &window.audio, has.focus(sw, kb, .audio), id.target(.audio), id.of(S.id_option, 0));
+                self.selectNodes(b, panel, &window.container, has.focus(sw, kb, .container), id.target(.container), id.of(S.id_option, 0));
+                _ = b.node(panel, sw.quality.node(sw.focus == .quality), id.target(.quality));
+                var folder: [300]u8 = undefined;
+                const where = if (app.settings.folder.len > 0) app.settings.folder else "beside the project file";
+                _ = b.node(panel, .{ .name = std.fmt.bufPrintSentinel(&folder, "Folder: {s}", .{where}, 0) catch "Folder", .role = .label, .disabled = false, .focused = false }, 0);
+                _ = b.node(panel, .{ .name = "Choose folder", .role = .button, .disabled = false, .focused = has.focus(sw, kb, .folder_choose) }, id.target(.folder_choose));
+                _ = b.node(panel, .{ .name = "Beside project", .role = .button, .disabled = app.settings.folder.len == 0, .focused = has.focus(sw, kb, .folder_reset) }, id.target(.folder_reset));
+            },
+            .layouts => {
+                const list = b.node(panel, .{ .name = "Layouts", .role = .list_box, .disabled = false, .focused = false }, 0);
+                const presets = layout.presets.len;
+                for (0..presets + app.settings.layouts.items.len) |i| {
+                    const name = if (i < presets) layout.presets[i].name else app.settings.layouts.items[i - presets].name;
+                    _ = b.node(list, .{ .name = name, .role = .option, .selected = sw.layout == i, .disabled = false, .focused = kb and sw.focus == .layouts and sw.layout == i }, id.of(S.id_layout, i));
+                }
+                const saved = sw.layout >= presets;
+                _ = b.node(panel, .{ .name = "Use", .role = .button, .disabled = false, .focused = has.focus(sw, kb, .layout_apply) }, id.target(.layout_apply));
+                _ = b.node(panel, .{ .name = "Rename", .role = .button, .disabled = !saved, .focused = has.focus(sw, kb, .layout_rename) }, id.target(.layout_rename));
+                _ = b.node(panel, .{ .name = "Delete", .role = .button, .disabled = !saved, .focused = has.focus(sw, kb, .layout_delete) }, id.target(.layout_delete));
+                const field = b.node(panel, .{ .name = if (sw.renaming) "New name" else "Save the current layout as", .role = .entry, .disabled = false, .focused = has.focus(sw, kb, .layout_name) }, id.target(.layout_name));
+                access.editor(field, &sw.layout_name, false);
+                _ = b.node(panel, .{ .name = if (sw.renaming) "Rename" else "Save", .role = .button, .disabled = false, .focused = has.focus(sw, kb, .layout_save) }, id.target(.layout_save));
+                self.selectNodes(b, panel, &window.startup, has.focus(sw, kb, .startup), id.target(.startup), id.of(S.id_option, 0));
+            },
+            .editor => {
+                const field = b.node(panel, .{ .name = "Command", .role = .entry, .disabled = false, .focused = has.focus(sw, kb, .editor) }, id.target(.editor));
+                access.editor(field, &sw.editor, false);
+                _ = b.node(panel, .{ .name = "Use the default", .role = .button, .disabled = app.settings.editor.len == 0 and sw.editor.value().len == 0, .focused = has.focus(sw, kb, .editor_reset) }, id.target(.editor_reset));
+            },
+            .about => {
+                var version: [96]u8 = undefined;
+                _ = b.node(panel, .{ .name = std.fmt.bufPrintSentinel(&version, "cutl1ne version {s}, {s}", .{ about.version, about.build_mode }, 0) catch "cutl1ne", .role = .label, .disabled = false, .focused = false }, 0);
+                _ = b.node(panel, .{ .name = about.license, .role = .label, .disabled = false, .focused = false }, 0);
+                var list = about.Notices{};
+                about.notices(&list);
+                const built = b.node(panel, .{ .name = "Built with", .role = .list_box, .disabled = false, .focused = false }, 0);
+                for (list.slice()) |notice| {
+                    var name: [200]u8 = undefined;
+                    const text = if (notice.version.len > 0)
+                        std.fmt.bufPrintSentinel(&name, "{s} {s}, {s}", .{ notice.name, notice.version, notice.license }, 0)
+                    else
+                        std.fmt.bufPrintSentinel(&name, "{s}, {s}", .{ notice.name, notice.license }, 0);
+                    _ = b.node(built, .{ .name = text catch "", .role = .option, .disabled = false, .focused = false }, 0);
+                }
+            },
+        }
+    }
+
+    /// A select and, while it's open, its options.
+    fn selectNodes(_: *Accessibility, b: *Builder, parent: *access.Node, select: *const ui.Select, focus: bool, select_id: c_uint, first_option: c_uint) void {
+        _ = b.node(parent, select.node(focus), select_id);
+        if (select.opened) for (0..select.options.len) |i| {
+            _ = b.node(parent, select.optionNode(i, true), first_option + @as(c_uint, @intCast(i)));
+        };
     }
 
     /// The Export button, the progress of running exports, and the Export panel when it's open.

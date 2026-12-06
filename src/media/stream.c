@@ -616,3 +616,9 @@ void cut_encoder_abort(CutEncoder *e) {
     av_audio_fifo_free(e->fifo);
   free(e);
 }
+
+const char *cut_ffmpeg_version(void) { return av_version_info(); }
+
+const char *cut_ffmpeg_license(void) { return avcodec_license(); }
+
+const char *cut_ffmpeg_configuration(void) { return avcodec_configuration(); }

@@ -12,6 +12,8 @@ const model = @import("timeline/model.zig");
 const tv = @import("ui/timeline_view.zig");
 const shortcut = @import("shortcut.zig");
 const export_panel = @import("ui/export_panel.zig");
+const keymap = @import("keymap.zig");
+const settings_window = @import("ui/settings_window.zig");
 const app_mod = @import("app.zig");
 const App = app_mod.App;
 const Control = app_mod.Control;
@@ -26,7 +28,8 @@ pub fn controlRect(a: *const App, control: Control) Rect {
         // Icon buttons at the right of the header: Settings, Edit as code, then Export.
         .export_project => .{ .x = l.header.w - 8 - 48, .y = 8, .w = 48, .h = 32 },
         .code => .{ .x = l.header.w - 8 - 48 - 8 - 40, .y = 8, .w = 40, .h = 32 },
-        .settings => .{ .x = l.header.w - 8 - 48 - 8 - 40 - 6 - 40, .y = 8, .w = 40, .h = 32 },
+        // Without a project, Settings sits alone at the top right of the start screen.
+        .settings => if (a.doc == null) .{ .x = a.width - 8 - 40, .y = 8, .w = 40, .h = 32 } else .{ .x = l.header.w - 8 - 48 - 8 - 40 - 6 - 40, .y = 8, .w = 40, .h = 32 },
         .play, .play_backward, .jump_back, .jump_forward, .speed => transportRect(l.viewer, control),
         .add_video, .add_audio => addTrackRect(a, if (control == .add_video) .video else .audio),
         .new_project => welcomeButton(a, 0),
@@ -102,7 +105,10 @@ pub fn draw(a: *const App, c: Canvas) void {
     const t = a.theme;
     c.color(t.background);
     _ = s.SDL_RenderClear(c.renderer);
-    if (a.doc == null) return drawWelcome(a, c);
+    if (a.doc == null) {
+        drawWelcome(a, c);
+        return settings_window.draw(a, c);
+    }
     if (a.filmstrip) |strip| strip.beginFrame();
     drawHeader(a, c);
     const l = a.view_layout();
@@ -135,7 +141,30 @@ pub fn draw(a: *const App, c: Canvas) void {
     if (a.drag == .media) drawMediaGhost(a, c);
     a.menu.draw(c, a.viewport(), t);
     export_panel.draw(a, c);
-    if (a.settings_open) drawSettings(a, c);
+    drawTip(a, c);
+    settings_window.draw(a, c);
+}
+
+/// The name and first shortcut of the header button the pointer rests on, below it.
+fn drawTip(a: *const App, c: Canvas) void {
+    if (!a.tip.open) return;
+    const control = a.tip_for orelse return;
+    const name: []const u8, const action: keymap.Action = switch (control) {
+        .settings => .{ "Settings", .settings },
+        .code => .{ "Edit as code", .edit_as_code },
+        .export_project => .{ "Export", .export_panel },
+        else => return,
+    };
+    var keys: [48]u8 = undefined;
+    var text: [96]u8 = undefined;
+    const label = if (a.settings.keymap.first(action)) |b|
+        std.fmt.bufPrintSentinel(&text, "{s}   {s}", .{ name, b.format(&keys) }, 0) catch return
+    else
+        std.fmt.bufPrintSentinel(&text, "{s}", .{name}, 0) catch return;
+    const anchor = controlRect(a, control);
+    const w = c.measure(label) + 24;
+    const x = std.math.clamp(anchor.x + @divTrunc(anchor.w - w, 2), 8, a.width - 8 - w);
+    (ui.Tooltip{ .text = label }).draw(c, .{ .x = x, .y = anchor.y + anchor.h + 8, .w = w, .h = 28 }, a.theme);
 }
 
 fn button(c: Canvas, r: Rect, label: [:0]const u8, t: ui.Theme, primary: bool, down: bool) void {
@@ -156,6 +185,7 @@ fn drawWelcome(a: *const App, c: Canvas) void {
         const welcome_button = ui.Button{ .label = b.label, .down = a.press == b.control, .secondary = i != 0, .shortcut = b.shortcut };
         welcome_button.draw(c, welcomeButton(a, i), t, a.keyboard_focus and a.welcome_focus == i);
     }
+    (ui.Button{ .label = "Settings", .icon = ui.Icon.lucide.settings, .label_hidden = true, .secondary = true, .down = a.press == .settings }).draw(c, controlRect(a, .settings), t, false);
     if (a.statusText()) |text| {
         var buffer: [256]u8 = undefined;
         var line: [260]u8 = undefined;
@@ -788,17 +818,4 @@ fn drawMediaGhost(a: *const App, c: Canvas) void {
     c.rounded(r, 8, a.theme.raised);
     var name: [256]u8 = undefined;
     c.center(r, terminated(&name, m.name), a.theme.ink);
-}
-
-fn drawSettings(a: *const App, c: Canvas) void {
-    const t = a.theme;
-    const viewport = Rect{ .x = 0, .y = 0, .w = a.width, .h = a.height };
-    const dialog = ui.Dialog{ .title = "Code editor", .opened = true, .reveal = .{ .value = 1, .from = 1, .target = 1 } };
-    const panel = dialog.bounds(viewport, 460, 190);
-    const surface = dialog.drawSurface(c, viewport, panel, t);
-    surface.typeAt(panel.x + 22, panel.y + 50, "The command that opens project files. Terminal editors open in a terminal.", t.muted, 12, false);
-    const field = Rect{ .x = panel.x + 22, .y = panel.y + 78, .w = panel.w - 44, .h = 40 };
-    surface.rounded(.{ .x = field.x - 2, .y = field.y - 2, .w = field.w + 4, .h = field.h + 4 }, 10, t.ring);
-    a.editor_field.draw(surface, field, t, true);
-    surface.typeAt(panel.x + 22, panel.y + 140, "Enter   Save       Esc   Cancel", t.muted, 12, false);
 }

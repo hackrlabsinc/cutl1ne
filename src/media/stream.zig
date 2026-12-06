@@ -19,6 +19,25 @@ pub const Video = opaque {
     }
 };
 
+extern fn cut_ffmpeg_version() [*:0]const u8;
+extern fn cut_ffmpeg_license() [*:0]const u8;
+extern fn cut_ffmpeg_configuration() [*:0]const u8;
+
+/// The FFmpeg release this build uses, such as "9.0.2".
+pub fn ffmpegVersion() [:0]const u8 {
+    return std.mem.span(cut_ffmpeg_version());
+}
+
+/// FFmpeg's license as its build reports it, such as "GPL version 3 or later".
+pub fn ffmpegLicense() [:0]const u8 {
+    return std.mem.span(cut_ffmpeg_license());
+}
+
+/// The options FFmpeg was built with, which name the encoders it includes.
+pub fn ffmpegConfiguration() [:0]const u8 {
+    return std.mem.span(cut_ffmpeg_configuration());
+}
+
 pub const sample_rate = 48000;
 
 pub const Audio = opaque {
