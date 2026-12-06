@@ -965,7 +965,12 @@ fn drawNumber(a: *const App, c: Canvas, target: Target, name: [:0]const u8) void
     const r = rect(a, target);
     label(c, r, name, a.theme);
     if (w.focus == target) form.focusRing(c, r, 8, a.theme);
-    @constCast(w).number(target).?.draw(c, r, a.theme, w.focus == target);
+    // The − and + buttons show their backgrounds under the pointer.
+    var steps: [2]f32 = .{ 0, 0 };
+    if (w.hover) |h| if (h == .step and h.step.target == target) {
+        steps[@intFromBool(h.step.up)] = 1;
+    };
+    @constCast(w).number(target).?.drawHovered(c, r, a.theme, w.focus == target, &steps);
 }
 
 pub fn draw(a: *const App, c: Canvas) void {

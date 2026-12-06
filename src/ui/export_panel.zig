@@ -460,7 +460,12 @@ pub fn draw(a: *const App, c: Canvas) void {
 
     c.typeAt(g.quality.x, g.quality.y - 22, "Quality", t.muted, 13, false);
     if (panel.focus == .quality) form.focusRing(c, g.quality, 8, t);
-    panel.quality.draw(c, g.quality, t, panel.focus == .quality);
+    // The − and + buttons show their backgrounds under the pointer.
+    var steps: [2]f32 = .{ 0, 0 };
+    if (panel.hover) |h| if (h == .quality_step) {
+        steps[@intFromBool(h.quality_step)] = 1;
+    };
+    panel.quality.drawHovered(c, g.quality, t, panel.focus == .quality, &steps);
     c.typeAt(g.quality.x + g.quality.w + 14, g.quality.y + 11, "0 is best; 18 to 28 suits most videos", t.muted, 12, false);
 
     if (mismatch(p.output.path, p.output.video, p.output.audio)) |problem| {
