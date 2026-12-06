@@ -252,8 +252,7 @@ fn sync(a: *App) void {
 
 fn setSelect(select: *ui.Select, i: usize) void {
     select.selected = i;
-    select.active = i;
-    select.opened = false;
+    select.cancel();
 }
 
 /// Shows the size preset matching the width and height, or Custom.
