@@ -817,6 +817,16 @@ fn inspectorSlider(app: *const App, property: model.Property) Rect {
     return draw.propertySliderRect(app, info.count, app_mod.propertyIndex(kind, property));
 }
 
+/// The curve point within reach of (x, y) in a property lane, if any.
+fn curvePointAt(app: *const App, x: i32, y: i32) ?app_mod.PointRef {
+    const t = app.timeline() orelse return null;
+    const h = app.view.hit(app.view_layout().timeline, t.*, x, y) orelse return null;
+    if (h != .curve) return null;
+    const ci = h.curve.clip orelse return null;
+    const index = app.pointAt(h.curve.track, ci, h.curve.property, x, y) orelse return null;
+    return .{ .track = h.curve.track, .clip = ci, .property = h.curve.property, .index = index };
+}
+
 /// The pointer's shape: what a drag or an edge under it calls for, then a hand
 /// over buttons and an I-beam over text fields.
 fn pointerShape(app: *const App) @import("ui/cursors.zig").Shape {
@@ -874,6 +884,9 @@ fn motion(app: *App, x: i32, y: i32) bool {
             const expand: ?usize = if (app.timeline()) |t| (if (app.view.hit(app.view_layout().timeline, t.*, x, y)) |h| (if (h == .expand) h.expand else null) else null) else null;
             const expand_changed = !std.meta.eql(expand, app.hover_expand);
             app.hover_expand = expand;
+            const point = curvePointAt(app, x, y);
+            const point_changed = !std.meta.eql(point, app.hover_point);
+            app.hover_point = point;
             const add: ?model.Kind = if (controlAt(app, x, y)) |control| switch (control) {
                 .add_video => .video,
                 .add_audio => .audio,
@@ -881,7 +894,7 @@ fn motion(app: *App, x: i32, y: i32) bool {
             } else null;
             const add_changed = add != app.hover_add;
             app.hover_add = add;
-            const changed = expand_changed or add_changed or titled or !std.meta.eql(over, app.hover_clip) or !std.meta.eql(edge, app.hover_edge) or !std.meta.eql(divider, app.hover_divider);
+            const changed = expand_changed or point_changed or add_changed or titled or !std.meta.eql(over, app.hover_clip) or !std.meta.eql(edge, app.hover_edge) or !std.meta.eql(divider, app.hover_divider);
             app.hover_clip = over;
             app.hover_edge = edge;
             app.hover_divider = divider;

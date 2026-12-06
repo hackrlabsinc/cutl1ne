@@ -703,19 +703,41 @@ fn drawCurve(a: *const App, c: Canvas, r: Rect, lane: Rect, visible: Rect, track
     area.opacity *= 0.3;
     area.fillUnder(curve_line.items, @floatFromInt(lane.y + lane.h - 3), color);
     c.polyline(curve_line.items, 1.5, ui.blend(color, 0xffffff, if (points.len == 0) 0.2 else 0.55));
-    const dragged: ?usize = if (a.drag == .point and a.drag.point.track == ti and a.drag.point.clip == ci and a.drag.point.property == property) a.drag.point.index else null;
-    // Dots reach a little past the edges, so a point just out of view still shows half.
-    const dots_from = curve.after(a.view.sourceFrameAt(r, track, clip, x0 - 6));
-    const dots_to = curve.after(a.view.sourceFrameAt(r, track, clip, x1 + 6));
-    for (points[dots_from -| 1..dots_to], dots_from -| 1..) |point, i| {
-        const px = a.view.pointX(r, track, clip, @floatFromInt(point.frame));
-        const py = tv.View.curveY(lane, property, point.value);
-        const size: i32 = if (dragged == i) 10 else 8;
-        const dot = Rect{ .x = px - @divTrunc(size, 2), .y = py - @divTrunc(size, 2), .w = size, .h = size };
-        c.pill(dot, 0xffffff);
-        c.outline(dot, @divTrunc(size, 2), if (dragged == i) 2 else 1, if (dragged == i) t.ring else ui.blend(color, 0x000000, 0.4));
+    const ours = struct {
+        fn index(ref: ?app_mod.PointRef, track_index: usize, clip_index: usize, prop: model.Property) ?usize {
+            const p = ref orelse return null;
+            return if (p.track == track_index and p.clip == clip_index and p.property == prop) p.index else null;
+        }
+    };
+    const dragged = ours.index(if (a.drag == .point) a.drag.point else null, ti, ci, property);
+    const hovered = ours.index(a.hover_point, ti, ci, property);
+    // Markers reach a little past the edges, so a point just out of view still shows half.
+    const from = curve.after(a.view.sourceFrameAt(r, track, clip, x0 - 6)) -| 1;
+    const to = curve.after(a.view.sourceFrameAt(r, track, clip, x1 + 6));
+    curve_dots.clearRetainingCapacity();
+    curve_dots.ensureTotalCapacity(std.heap.c_allocator, to - from) catch return;
+    for (points[from..to], from..) |point, i| {
+        if (i == dragged) continue;
+        // Where points crowd closer than a marker's reach, only the line shows;
+        // the one under the pointer still gets its marker.
+        const px = a.view.sourceX(r, track, clip, @floatFromInt(point.frame));
+        const roomy = (i == 0 or px - a.view.sourceX(r, track, clip, @floatFromInt(points[i - 1].frame)) >= marker_spacing) and
+            (i + 1 == points.len or a.view.sourceX(r, track, clip, @floatFromInt(points[i + 1].frame)) - px >= marker_spacing);
+        if (!roomy and i != hovered) continue;
+        curve_dots.appendAssumeCapacity(.{ px, tv.View.curveHeight(lane, property, point.value) });
+    }
+    c.dots(curve_dots.items, 4, 1, 0xffffff, ui.blend(color, 0x000000, 0.4));
+    if (dragged) |i| {
+        const point = points[i];
+        c.dots(&.{.{ a.view.sourceX(r, track, clip, @floatFromInt(point.frame)), tv.View.curveHeight(lane, property, point.value) }}, 5, 2, 0xffffff, t.ring);
     }
 }
+
+/// How far apart points must be, across, for each to show a marker.
+const marker_spacing = 10;
+
+/// The markers `drawCurve` draws, kept between frames so drawing doesn't allocate.
+var curve_dots: std.ArrayList([2]f32) = .empty;
 
 /// Fills a video clip's `area` with frames of its file: each tile shows the frame
 /// under it. Only tiles inside `visible` are drawn; until a tile's frame is

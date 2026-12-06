@@ -108,7 +108,7 @@ pub const Drag = union(enum) {
     move: struct { track: usize, clip: usize, grab: i64, original: model.Clip, current_track: usize },
     trim: struct { track: usize, clip: usize, start: bool, original: model.Clip },
     /// A point on a clip's property curve, being dragged.
-    point: struct { track: usize, clip: usize, property: model.Property, index: usize },
+    point: PointRef,
     /// A property slider in the Inspector.
     slider: model.Property,
     resize: struct { track: usize, y: i32, height: i32 },
@@ -119,6 +119,9 @@ pub const Drag = union(enum) {
     /// A scrollbar, held to scroll its view.
     scrollbar: @import("ui/scrollbars.zig").Id,
 };
+
+/// A point on a clip's property curve.
+pub const PointRef = struct { track: usize, clip: usize, property: model.Property, index: usize };
 
 pub const Edge = union(enum) {
     trim: struct { track: usize, clip: usize, start: bool },
@@ -189,6 +192,9 @@ pub const App = struct {
     dock_file: ?[:0]u8 = null,
     /// The selected clip's property the Inspector's keyboard focus is on.
     inspector_property: usize = 0,
+    /// The curve point under the pointer, which shows its marker even where
+    /// points crowd together.
+    hover_point: ?PointRef = null,
     /// The track whose property-lanes button is under the pointer.
     hover_expand: ?usize = null,
     /// The button adding a track under the pointer.
@@ -748,12 +754,24 @@ pub const App = struct {
         const r = self.view_layout().timeline;
         const lane = self.view.propertyRow(r, current.*, track, propertyIndex(t.kind, property));
         const reach = 6;
-        for (c.curves.getPtrConst(property).slice(), 0..) |point, i| {
-            const px = self.view.pointX(r, t, c, @floatFromInt(point.frame));
-            const py = View.curveY(lane, property, point.value);
-            if (@abs(px - x) <= reach and @abs(py - y) <= reach) return i;
+        const curve = c.curves.getPtrConst(property);
+        // Only points within reach across, found by halving, so long curves cost no more.
+        const xf: f32 = @floatFromInt(x);
+        const from = curve.after(self.view.sourceFrameAt(r, t, c, xf - reach)) -| 1;
+        const to = curve.after(self.view.sourceFrameAt(r, t, c, xf + reach));
+        var nearest: ?usize = null;
+        var best: i32 = std.math.maxInt(i32);
+        for (curve.slice()[from..to], from..) |point, i| {
+            const dx = self.view.pointX(r, t, c, @floatFromInt(point.frame)) - x;
+            const dy = View.curveY(lane, property, point.value) - y;
+            if (@abs(dx) > reach or @abs(dy) > reach) continue;
+            const distance = dx * dx + dy * dy;
+            if (distance < best) {
+                best = distance;
+                nearest = i;
+            }
         }
-        return null;
+        return nearest;
     }
 
     /// Starts dragging the point under (x, y), or a new one placed there.
