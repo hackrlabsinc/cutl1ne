@@ -172,6 +172,8 @@ pub const SettingsWindow = struct {
     startup_options: std.ArrayList(ui.Select.Option) = .empty,
     editor: ui.Input(512) = .{},
     about_scroll: i32 = 0,
+    /// How tall About's content was when last drawn, which wrapping decides.
+    about_height: i32 = 0,
     hover: ?Hit = null,
 
     pub fn deinit(self: *SettingsWindow) void {
@@ -742,7 +744,7 @@ pub fn wheel(a: *App, x: i32, y: i32, steps: f32) void {
             const most = layoutCount(a) -| visible;
             w.layouts_scroll = if (steps < 0) @min(most, w.layouts_scroll + 1) else w.layouts_scroll -| 1;
         },
-        .about => w.about_scroll = std.math.clamp(w.about_scroll - @as(i32, @intFromFloat(steps * 40)), 0, aboutHeight() - rect(a, .about).h),
+        .about => w.about_scroll = std.math.clamp(w.about_scroll - @as(i32, @intFromFloat(steps * 40)), 0, aboutTravel(a)),
         else => {},
     }
 }
@@ -895,7 +897,7 @@ fn focusedKey(a: *App, code: s.SDL_Keycode, mods: u16) void {
                     s.SDLK_PAGEUP => -page,
                     else => page,
                 };
-                w.about_scroll = std.math.clamp(w.about_scroll + delta, 0, @max(0, aboutHeight() - rect(a, .about).h));
+                w.about_scroll = std.math.clamp(w.about_scroll + delta, 0, aboutTravel(a));
             },
             else => {},
         },
@@ -1176,13 +1178,12 @@ fn drawEditor(a: *const App, c: Canvas) void {
     drawButton(a, c, .editor_reset, "Use the default", false);
 }
 
-/// The About section's text, top to bottom, at one line per entry.
+/// The height of each component's line in About.
 const about_line = 24;
 
-fn aboutHeight() i32 {
-    var list = about.Notices{};
-    about.notices(&list);
-    return @intCast(220 + list.len * about_line);
+/// How far About scrolls: to its last line, with room below it.
+fn aboutTravel(a: *const App) i32 {
+    return @max(0, a.settings_window.about_height + 16 - rect(a, .about).h);
 }
 
 fn drawAbout(a: *const App, c: Canvas) void {
@@ -1215,7 +1216,12 @@ fn drawAbout(a: *const App, c: Canvas) void {
         inside.typeAt(license_x, y, ui.fitText(c, notice.license, @divTrunc((r.x + r.w - license_x) * 14, 13), &buffer), t.muted, 13, false);
         y += about_line;
     }
-    (ui.ScrollIndicator{ .content = aboutHeight(), .offset = @floatFromInt(w.about_scroll) }).draw(c, r, t);
+    // Wrapping sets the height, so scrolling learns it here. A narrower
+    // window wraps more, and a wider one may leave the view past the end.
+    const window = @constCast(w);
+    window.about_height = y + w.about_scroll - r.y;
+    window.about_scroll = @min(w.about_scroll, aboutTravel(a));
+    (ui.ScrollIndicator{ .content = w.about_height + 16, .offset = @floatFromInt(w.about_scroll) }).draw(c, r, t);
 }
 
 /// Draws `text` wrapped to `width` at 13 px, returning the y below it.
