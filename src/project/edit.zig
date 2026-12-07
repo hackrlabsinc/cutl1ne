@@ -78,11 +78,17 @@ fn append(allocator: std.mem.Allocator, source: []const u8, table: c.CutTable, e
 /// Adds `name = value` to the project's `media` table, creating the table
 /// when missing. `value` is written as given, such as a quoted path.
 pub fn addMedia(allocator: std.mem.Allocator, source: []const u8, name: []const u8, value: []const u8) Error![]u8 {
-    const field = try locate(source, "media");
+    return addEntry(allocator, source, "media", name, value);
+}
+
+/// Adds `name = value` to the project's table `table`, such as `luts`,
+/// creating the table when missing.
+pub fn addEntry(allocator: std.mem.Allocator, source: []const u8, table: [:0]const u8, name: []const u8, value: []const u8) Error![]u8 {
+    const field = try locate(source, table);
     const entry = std.fmt.allocPrint(allocator, "{s} = {s}", .{ name, value }) catch return error.OutOfMemory;
     defer allocator.free(entry);
     if (field.present == 0) {
-        const media = std.fmt.allocPrint(allocator, "media = {{\n{s}\t{s},\n{s}}}", .{ indentation(source, field.project.first), entry, indentation(source, field.project.first) }) catch return error.OutOfMemory;
+        const media = std.fmt.allocPrint(allocator, "{s} = {{\n{s}\t{s},\n{s}}}", .{ table, indentation(source, field.project.first), entry, indentation(source, field.project.first) }) catch return error.OutOfMemory;
         defer allocator.free(media);
         return append(allocator, source, field.project, media, "") catch error.OutOfMemory;
     }

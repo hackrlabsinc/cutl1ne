@@ -35,6 +35,8 @@ pub const ids = struct {
     pub const speed_menu = 33;
     pub const panels = 35;
     pub const add_media = 36;
+    pub const input_menu = 39;
+    pub const lut_menu = 40;
     pub const text_field = 37;
     pub const text_size = 38;
 
@@ -59,6 +61,8 @@ pub const ids = struct {
         hide_panel,
         /// A text clip's colors; see `app.text_colors`.
         text_color,
+        /// The color wheels: for each, its hue, amount, and master; see `setWheelPart`.
+        wheel,
     };
 
     /// Export panel controls. Each export has two IDs from `job`, and each
@@ -170,6 +174,7 @@ pub const Accessibility = struct {
         info.fill(app);
         h.update(std.mem.asBytes(&info.mode));
         h.update(std.mem.asBytes(&@as(u8, @intFromBool(app.selectedText() != null))));
+        h.update(std.mem.asBytes(&@as(u8, @intFromBool(draw.showsColor(app)))));
         h.update(std.mem.asBytes(&info.count));
         // A selected clip has a slider per property, which depends on its kind.
         const kind: u8 = if (app.selectedClipKind()) |k| @as(u8, @backingInt(k)) + 1 else 0;
@@ -309,6 +314,25 @@ pub const Accessibility = struct {
             _ = b.node(panel, app.text_size.node(editing and app.text_focus == .size), ids.text_size);
             for (app_mod.text_colors, 0..) |color, i| {
                 _ = b.node(panel, .{ .name = color.name, .role = .radio, .disabled = false, .pressed = color.rgb == selected.text.color, .focused = false }, ids.of(.text_color, i));
+            }
+        };
+        // The selected clip's color: its menus, then each wheel's hue, amount, and master.
+        if (draw.showsColor(app)) if (app.selectedClip()) |clip| {
+            var input_name: [64]u8 = undefined;
+            _ = b.node(panel, .{ .name = std.fmt.bufPrintSentinel(&input_name, "Input, {s}", .{clip.input.label()}, 0) catch "Input", .role = .button, .disabled = false, .focused = false }, ids.input_menu);
+            var lut_name: [96]u8 = undefined;
+            const p = app.currentProject().?;
+            const lut = if (clip.lut) |l| (if (l < p.luts.len) p.luts[l].name else "None") else "None";
+            _ = b.node(panel, .{ .name = std.fmt.bufPrintSentinel(&lut_name, "LUT, {s}", .{lut}, 0) catch "LUT", .role = .button, .disabled = false, .focused = false }, ids.lut_menu);
+            const names = [3][3][:0]const u8{
+                .{ "Lift hue", "Lift amount", "Lift master" },
+                .{ "Gamma hue", "Gamma amount", "Gamma master" },
+                .{ "Gain hue", "Gain amount", "Gain master" },
+            };
+            for (app.wheels, app.masters, names, 0..) |wheel, master, name, i| {
+                _ = b.node(panel, wheel.hueNode(name[0]), ids.of(.wheel, i * 3));
+                _ = b.node(panel, wheel.amountNode(name[1]), ids.of(.wheel, i * 3 + 1));
+                _ = b.node(panel, .{ .name = name[2], .role = .slider, .disabled = false, .focused = false, .range = .{ .min = -100, .max = 100, .value = @round(master.range.value * 100) }, .increment = 5 }, ids.of(.wheel, i * 3 + 2));
             }
         };
         // The selected clip's properties, as people read them: Volume 0 to 200%, Position X in pixels, Rotation in degrees.
@@ -530,7 +554,7 @@ pub const Accessibility = struct {
     }
 
     fn setValue(_: *anyopaque, id: c_uint, value: f64) callconv(.c) void {
-        if (id != ids.playhead and ids.group(id) != .property) return;
+        if (id != ids.playhead and ids.group(id) != .property and ids.group(id) != .wheel) return;
         pending_value = .{ .id = id, .value = value };
         wake();
     }

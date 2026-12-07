@@ -47,7 +47,12 @@ pub fn propertyIndex(kind: model.Kind, property: model.Property) usize {
 pub fn formatValue(buffer: []u8, property: model.Property, v: f32, size: [2]u32) []const u8 {
     const shown: i32 = @intFromFloat(@round(property.display(v, size)));
     const sign = if (shown > 0 and property.unit() != .percent) "+" else "";
+    if (property.unit() == .stops) {
+        const stops = @round(v * 10) / 10;
+        return (if (stops > 0) std.fmt.bufPrint(buffer, "+{d} stops", .{stops}) else std.fmt.bufPrint(buffer, "{d} stops", .{stops})) catch "";
+    }
     return switch (property.unit()) {
+        .stops => unreachable,
         .percent, .change => std.fmt.bufPrint(buffer, "{s}{d}%", .{ sign, shown }),
         .pixels_across, .pixels_down => std.fmt.bufPrint(buffer, "{s}{d} px", .{ sign, shown }),
         .degrees => std.fmt.bufPrint(buffer, "{s}{d}°", .{ sign, shown }),
@@ -58,7 +63,20 @@ pub fn formatValue(buffer: []u8, property: model.Property, v: f32, size: [2]u32)
 const track_actions = [_][:0]const u8{"Delete track"};
 
 /// What the open menu acts on.
-pub const MenuFor = union(enum) { track: usize, speed, jump, panels, add };
+pub const MenuFor = union(enum) { track: usize, speed, jump, panels, add, input, lut };
+
+/// The color inputs a clip can have, as the Inspector's menu lists them.
+const input_labels = blk: {
+    var labels: [std.enums.values(model.ColorInput).len][:0]const u8 = undefined;
+    for (std.enums.values(model.ColorInput), 0..) |input, i| labels[i] = input.label();
+    break :blk labels;
+};
+
+/// The most LUTs the LUT menu lists, after None and before Import LUT.
+pub const lut_menu_size = 24;
+
+/// The color wheels, in the order the Inspector shows them.
+pub const Wheel = enum { lift, gamma, gain };
 
 /// What the Media panel's + button adds, in order; see `chooseMenu`.
 const add_labels = [_][:0]const u8{ "Import video…", "Import audio…", "Import images…", "Text" };
@@ -133,6 +151,8 @@ pub const Drag = union(enum) {
     point: PointRef,
     /// A property slider in the Inspector.
     slider: model.Property,
+    /// A color wheel's puck, or its master slider, in the Inspector.
+    wheel: struct { wheel: Wheel, master: bool, moved: bool = false },
     /// A clip's picture in the viewer, moving, scaling, or turning.
     picture: viewer_edit.Grab,
     resize: struct { track: usize, y: i32, height: i32 },
@@ -203,7 +223,7 @@ pub const Events = struct {
     exported: u32,
 };
 
-const DialogPurpose = enum(u8) { import, open, create, export_path, export_folder };
+const DialogPurpose = enum(u8) { import, open, create, export_path, export_folder, lut };
 
 pub const App = struct {
     width: i32 = 1280,
@@ -266,6 +286,18 @@ pub const App = struct {
     text_size: ui.NumberField = .{ .label = "Size", .range = .{ .min = project.Text.min_size, .max = project.Text.max_size, .value = project.default_text_size }, .step = 2 },
     text_media: ?u32 = null,
     text_focus: ?TextControl = null,
+    /// The Inspector's color wheels and their master sliders, showing the
+    /// selected clip's; see `syncColor`.
+    wheels: [3]ui.ColorWheel = .{ .{ .label = "Lift" }, .{ .label = "Gamma" }, .{ .label = "Gain" } },
+    masters: [3]ui.Slider = .{
+        .{ .label = "Lift master", .range = .{ .min = -1, .max = 1 }, .step = 0 },
+        .{ .label = "Gamma master", .range = .{ .min = -1, .max = 1 }, .step = 0 },
+        .{ .label = "Gain master", .range = .{ .min = -1, .max = 1 }, .step = 0 },
+    },
+    /// The color menus' checks and the LUT menu's names, as they stood when it opened.
+    color_checks: [lut_menu_size + 2]?bool = @splat(null),
+    lut_labels: [lut_menu_size + 2][:0]const u8 = @splat(""),
+    lut_names: [lut_menu_size][64]u8 = undefined,
     /// Whether the selected clip was picked by its picture in the viewer, so
     /// the arrow keys move the picture rather than the playhead.
     picture_picked: bool = false,
@@ -714,6 +746,138 @@ pub const App = struct {
         self.menu.checked = &self.panel_checks;
     }
 
+    /// The color inputs, with the selected clip's checked.
+    pub fn openInputMenu(self: *App, x: i32, y: i32) void {
+        const clip = self.selectedClip() orelse return;
+        for (std.enums.values(model.ColorInput), 0..) |input, i| self.color_checks[i] = clip.input == input;
+        self.openMenu(.input, &input_labels, @backingInt(clip.input), x, y);
+        self.menu.checked = self.color_checks[0..input_labels.len];
+    }
+
+    /// None, the project's LUTs, and Import LUT, with the selected clip's checked.
+    pub fn openLutMenu(self: *App, x: i32, y: i32) void {
+        const clip = self.selectedClip() orelse return;
+        const p = self.currentProject() orelse return;
+        const listed = @min(p.luts.len, lut_menu_size);
+        self.lut_labels[0] = "None";
+        self.color_checks[0] = clip.lut == null;
+        for (p.luts[0..listed], 0..) |l, i| {
+            self.lut_labels[i + 1] = std.fmt.bufPrintSentinel(&self.lut_names[i], "{s}", .{l.name[0..@min(l.name.len, 60)]}, 0) catch "LUT";
+            self.color_checks[i + 1] = if (clip.lut) |chosen| chosen == i else false;
+        }
+        self.lut_labels[listed + 1] = "Import LUT…";
+        self.color_checks[listed + 1] = null;
+        const current: usize = if (clip.lut) |l| @min(l + 1, listed) else 0;
+        self.openMenu(.lut, self.lut_labels[0 .. listed + 2], current, x, y);
+        self.menu.checked = self.color_checks[0 .. listed + 2];
+    }
+
+    /// The selected clip, as the timeline has it now.
+    pub fn selectedClip(self: *const App) ?*const model.Clip {
+        const t = self.timeline() orelse return null;
+        const ti = self.selection.track orelse return null;
+        const ci = self.selection.clip orelse return null;
+        if (ti >= t.tracks.items.len or ci >= t.tracks.items[ti].clips.items.len) return null;
+        return &t.tracks.items[ti].clips.items[ci];
+    }
+
+    /// Changes the selected clip with `change(clip, value)`, as one change to the file.
+    fn changeClip(self: *App, value: anytype, comptime change: fn (*model.Clip, @TypeOf(value)) void) void {
+        const ti = self.selection.track orelse return;
+        const ci = self.selection.clip orelse return;
+        var next = self.editable() orelse return;
+        change(&next.tracks.items[ti].clips.items[ci], value);
+        self.commit(&next);
+    }
+
+    pub fn setClipInput(self: *App, input: model.ColorInput) void {
+        self.changeClip(input, struct {
+            fn set(clip: *model.Clip, v: model.ColorInput) void {
+                clip.input = v;
+            }
+        }.set);
+        self.say(false, "Input {s}", .{input.label()});
+    }
+
+    pub fn setClipLut(self: *App, lut: ?u32) void {
+        self.changeClip(lut, struct {
+            fn set(clip: *model.Clip, v: ?u32) void {
+                clip.lut = v;
+            }
+        }.set);
+    }
+
+    /// Adds a .cube file to the project's LUTs and gives the selected clip its look.
+    pub fn importLut(self: *App, path: []const u8) void {
+        const doc = &(self.doc orelse return);
+        const name = doc.addLut(path) catch |err| return self.explain(err);
+        defer allocator.free(name);
+        self.projectChanged();
+        const p = self.currentProject() orelse return;
+        self.setClipLut(p.lutIndex(name));
+        self.say(false, "LUT {s}", .{name});
+    }
+
+    /// Shows the selected clip's wheels, unless one is being dragged.
+    pub fn syncColor(self: *App) void {
+        if (self.drag == .wheel) return;
+        const clip = self.selectedClip() orelse return;
+        for (std.enums.values(Wheel), 0..) |which, i| {
+            const w = wheelOf(clip.*, which);
+            self.wheels[i].x = w.x;
+            self.wheels[i].y = w.y;
+            self.masters[i].range.value = w.master;
+        }
+    }
+
+    pub fn wheelOf(clip: model.Clip, which: Wheel) model.Wheel {
+        return switch (which) {
+            .lift => clip.lift,
+            .gamma => clip.gamma,
+            .gain => clip.gain,
+        };
+    }
+
+    fn wheelIn(clip: *model.Clip, which: Wheel) *model.Wheel {
+        return switch (which) {
+            .lift => &clip.lift,
+            .gamma => &clip.gamma,
+            .gain => &clip.gain,
+        };
+    }
+
+    /// Starts dragging a wheel's puck, or its master slider, in a draft.
+    pub fn beginWheel(self: *App, which: Wheel, master: bool) void {
+        if (!self.beginDraft()) return;
+        self.drag = .{ .wheel = .{ .wheel = which, .master = master } };
+    }
+
+    /// Writes wheel `which`'s puck and master into the draft's selected clip.
+    pub fn dragWheel(self: *App) void {
+        const which = self.drag.wheel.wheel;
+        const d = &(self.draft orelse return);
+        const ti = self.selection.track orelse return;
+        const ci = self.selection.clip orelse return;
+        const i = @backingInt(which);
+        wheelIn(&d.tracks.items[ti].clips.items[ci], which).* = .{
+            .x = self.wheels[i].x,
+            .y = self.wheels[i].y,
+            .master = @floatCast(self.masters[i].range.value),
+        };
+        self.drag.wheel.moved = true;
+        self.draft_changed = true;
+    }
+
+    /// Sets wheel `which` of the selected clip now, as one change to the file.
+    pub fn setWheel(self: *App, which: Wheel, wheel: model.Wheel) void {
+        const Set = struct { which: Wheel, wheel: model.Wheel };
+        self.changeClip(Set{ .which = which, .wheel = wheel }, struct {
+            fn set(clip: *model.Clip, v: Set) void {
+                wheelIn(clip, v.which).* = v.wheel;
+            }
+        }.set);
+    }
+
     /// What can be added to Media, opened from its + button.
     pub fn openAddMenu(self: *App, x: i32, y: i32) void {
         self.openMenu(.add, &add_labels, 0, x, y);
@@ -753,6 +917,11 @@ pub const App = struct {
                 3 => self.newText(),
                 else => {},
             },
+            .input => if (i < input_labels.len) self.setClipInput(@fromBackingInt(@intCast(i))),
+            .lut => {
+                const luts = if (self.currentProject()) |p| @min(p.luts.len, lut_menu_size) else 0;
+                if (i == 0) self.setClipLut(null) else if (i <= luts) self.setClipLut(@intCast(i - 1)) else self.showDialog(.lut);
+            },
             .panels => if (i < panel_labels.len) {
                 const region: Region = @fromBackingInt(@intCast(i));
                 if (self.shown(region)) self.hidePanel(region) else self.showPanel(region);
@@ -769,6 +938,8 @@ pub const App = struct {
             .jump => "Jump by",
             .panels => "Panels",
             .add => "Add to Media",
+            .input => "Input",
+            .lut => "LUT",
         };
     }
 
@@ -1447,6 +1618,10 @@ pub const App = struct {
                 const filters = [_]s.SDL_DialogFileFilter{.{ .name = "cutl1ne projects", .pattern = "c1" }};
                 s.SDL_ShowSaveFileDialog(onDialog, userdata, w, &filters, filters.len, "Untitled.c1");
             },
+            .lut => {
+                const filters = [_]s.SDL_DialogFileFilter{ .{ .name = "LUTs", .pattern = "cube" }, .{ .name = "All files", .pattern = "*" } };
+                s.SDL_ShowOpenFileDialog(onDialog, userdata, w, &filters, filters.len, null, false);
+            },
             .export_path => {
                 const filters = [_]s.SDL_DialogFileFilter{
                     .{ .name = "Video files", .pattern = "mp4;mov;mkv;webm" },
@@ -1494,6 +1669,7 @@ pub const App = struct {
         }
         switch (result.purpose) {
             .import => self.importFiles(@ptrCast(result.paths.items)),
+            .lut => if (result.paths.items.len > 0) self.importLut(result.paths.items[0]),
             .open => self.openProject(result.paths.items[0]),
             .create => self.createProject(result.paths.items[0]),
             .export_path => {

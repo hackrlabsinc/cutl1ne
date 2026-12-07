@@ -187,6 +187,29 @@ pub const Document = struct {
         return if (std.mem.startsWith(u8, path, self.dir) and path.len > self.dir.len and path[self.dir.len] == '/') path[self.dir.len + 1 ..] else path;
     }
 
+    /// Adds a LUT file to `luts`, moving it into the assets folder as media
+    /// is, and returns its name, which the caller frees. A file already in
+    /// the list keeps its name.
+    pub fn addLut(self: *Document, path: []const u8) Error![]u8 {
+        const current = self.current orelse return error.Broken;
+        if (self.problem != null) return error.Broken;
+        for (current.luts) |l| if (std.mem.eql(u8, l.path, path)) return self.allocator.dupe(u8, l.name);
+        const names = try current.lutNames(self.allocator);
+        defer self.allocator.free(names);
+        var buffer: [96]u8 = undefined;
+        const name = try self.allocator.dupe(u8, edit.mediaName(&buffer, path, names));
+        errdefer self.allocator.free(name);
+        const kept = try self.adopt(path);
+        defer self.allocator.free(kept);
+        var quoted: std.Io.Writer.Allocating = .init(self.allocator);
+        defer quoted.deinit();
+        edit.quote(&quoted.writer, self.relative(kept)) catch return error.OutOfMemory;
+        const source = try edit.addEntry(self.allocator, self.source, "luts", name, quoted.written());
+        errdefer self.allocator.free(source);
+        try self.replace(source);
+        return name;
+    }
+
     /// Adds text media saying `words`, and returns its name, which the
     /// caller frees.
     pub fn addText(self: *Document, words: []const u8) Error![]u8 {
@@ -271,9 +294,11 @@ pub const Document = struct {
         if (self.problem != null) return error.Broken;
         const names = try current.mediaNames(self.allocator);
         defer self.allocator.free(names);
+        const lut_names = try current.lutNames(self.allocator);
+        defer self.allocator.free(lut_names);
         var text: std.Io.Writer.Allocating = .init(self.allocator);
         defer text.deinit();
-        model.write(&text.writer, timeline, names, current.rate, 1) catch return error.OutOfMemory;
+        model.write(&text.writer, timeline, names, lut_names, current.rate, 1) catch return error.OutOfMemory;
         const source = try edit.setField(self.allocator, self.source, "timeline", text.written());
         errdefer self.allocator.free(source);
         if (subject) |merge| try self.replaceMerging(source, merge) else try self.replace(source);

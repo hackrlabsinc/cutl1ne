@@ -113,7 +113,54 @@ struct CutVideo {
   double shown_at, shown_until;
   int have;
   struct SwsContext *sws;
+  // Where converted pictures go: a frame around the caller's pixels.
+  AVFrame *out;
 };
+
+// The scaler's own threads: enough to keep up with 4K at 60 fps without
+// crowding out decoding and the rest of the editor.
+#define SCALER_THREADS 8
+
+// Scales and converts frame `f` into `pixels`, `width` x `height` in
+// `format`, with rows `stride` bytes apart. Colors convert with the frame's
+// own matrix and range: unmarked video is taken as Rec. 709 from HD up, as
+// most cameras record it, and Rec. 601 below. With `stored`, levels stay as
+// the file stores them rather than stretching video levels to full.
+static int convert(CutVideo *v, AVFrame *f, int width, int height,
+                   enum AVPixelFormat format, uint8_t *pixels, int stride,
+                   int stored) {
+  if (!v->sws) {
+    if (!(v->sws = sws_alloc_context()))
+      return -1;
+    v->sws->flags = SWS_BILINEAR;
+    v->sws->threads = SCALER_THREADS;
+  }
+  if (!v->out && !(v->out = av_frame_alloc()))
+    return -1;
+  enum AVColorSpace space = f->colorspace;
+  enum AVColorRange range = f->color_range;
+  if (space == AVCOL_SPC_UNSPECIFIED || space == AVCOL_SPC_RESERVED)
+    f->colorspace = f->height >= 720 ? AVCOL_SPC_BT709 : AVCOL_SPC_SMPTE170M;
+  if (stored)
+    f->color_range = AVCOL_RANGE_JPEG;
+  AVFrame *o = v->out;
+  o->format = format;
+  o->width = width;
+  o->height = height;
+  o->data[0] = pixels;
+  o->linesize[0] = stride;
+  o->color_range = AVCOL_RANGE_JPEG;
+  o->colorspace = AVCOL_SPC_RGB;
+  // Same primaries and transfer as the source, so only the matrix and levels
+  // change; grading handles the rest.
+  o->color_primaries = f->color_primaries;
+  o->color_trc = f->color_trc;
+  int r = sws_scale_frame(v->sws, o, f);
+  o->data[0] = NULL;
+  f->colorspace = space;
+  f->color_range = range;
+  return r < 0 ? -1 : 0;
+}
 
 CutVideo *cut_video_open(const char *path) {
   CutVideo *v = calloc(1, sizeof *v);
@@ -134,7 +181,8 @@ CutVideo *cut_video_open(const char *path) {
 void cut_video_close(CutVideo *v) {
   if (!v)
     return;
-  sws_freeContext(v->sws);
+  sws_free_context(&v->sws);
+  av_frame_free(&v->out);
   av_frame_free(&v->shown);
   input_close(&v->in);
   free(v);
@@ -165,17 +213,9 @@ static int render(CutVideo *v, int width, int height, uint8_t *rgba) {
     w = width;
   if (h > height)
     h = height;
-  v->sws =
-      sws_getCachedContext(v->sws, f->width, f->height, f->format, w, h,
-                           AV_PIX_FMT_RGBA, SWS_BILINEAR, NULL, NULL, NULL);
-  if (!v->sws)
-    return -1;
-  uint8_t *planes[4] = {
-      rgba + ((size_t)((height - h) / 2) * width + (width - w) / 2) * 4};
-  int strides[4] = {width * 4};
-  sws_scale(v->sws, (const uint8_t *const *)f->data, f->linesize, 0, f->height,
-            planes, strides);
-  return 0;
+  uint8_t *corner =
+      rgba + ((size_t)((height - h) / 2) * width + (width - w) / 2) * 4;
+  return convert(v, f, w, h, AV_PIX_FMT_RGBA, corner, width * 4, 0);
 }
 
 // Makes `v->shown` the frame shown at `seconds`. Returns 0 on success.
@@ -250,17 +290,16 @@ int cut_video_picture(CutVideo *v, double seconds, int width, int height,
                       uint8_t *rgba) {
   if (show(v, seconds) < 0)
     return -1;
-  AVFrame *f = v->shown;
-  v->sws = sws_getCachedContext(v->sws, f->width, f->height, f->format, width,
-                                height, AV_PIX_FMT_RGBA, SWS_BILINEAR, NULL,
-                                NULL, NULL);
-  if (!v->sws)
+  return convert(v, v->shown, width, height, AV_PIX_FMT_RGBA, rgba, width * 4,
+                 0);
+}
+
+int cut_video_picture16(CutVideo *v, double seconds, int width, int height,
+                        uint16_t *rgba, int stored) {
+  if (show(v, seconds) < 0)
     return -1;
-  uint8_t *planes[4] = {rgba};
-  int strides[4] = {width * 4};
-  sws_scale(v->sws, (const uint8_t *const *)f->data, f->linesize, 0, f->height,
-            planes, strides);
-  return 0;
+  return convert(v, v->shown, width, height, AV_PIX_FMT_RGBA64,
+                 (uint8_t *)rgba, width * 8, stored);
 }
 
 // --- Audio -------------------------------------------------------------------

@@ -17,6 +17,11 @@ int cut_video_has_alpha(CutVideo *video);
 // `width` x `height` RGBA, keeping its alpha. Returns 0 on success.
 int cut_video_picture(CutVideo *video, double seconds, int width, int height,
                       uint8_t *rgba);
+// The same at 16 bits a channel, for color changes that would band at 8. With
+// `stored`, values come out as the file stores them, without stretching video
+// levels to full: log curves are defined on the stored code values.
+int cut_video_picture16(CutVideo *video, double seconds, int width, int height,
+                        uint16_t *rgba, int stored);
 void cut_video_close(CutVideo *video);
 
 // Audio comes out as interleaved stereo float at the requested sample rate.

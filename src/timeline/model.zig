@@ -74,6 +74,14 @@ pub const Clip = struct {
     /// How each property changes over the clip; see `Property`. The clip owns
     /// them: copy a clip with `clone`, and free it with `deinit`.
     curves: std.EnumArray(Property, Curve) = .initFill(.{}),
+    /// How the camera recorded the clip's colors.
+    input: ColorInput = .rec709,
+    /// The project's LUT the clip's look comes from, by index, if any.
+    lut: ?u32 = null,
+    /// Color wheels for the shadows, middle, and highlights.
+    lift: Wheel = .{},
+    gamma: Wheel = .{},
+    gain: Wheel = .{},
 
     pub fn deinit(self: *Clip, allocator: std.mem.Allocator) void {
         for (&self.curves.values) |*curve| curve.deinit(allocator);
@@ -122,6 +130,46 @@ pub const Clip = struct {
     }
 };
 
+/// How a camera recorded colors: as Rec. 709 video, or as Sony's S-Log3 in
+/// one of its gamuts, which needs turning into Rec. 709 to look right.
+pub const ColorInput = enum {
+    rec709,
+    slog3_cine,
+    slog3,
+
+    pub fn label(self: ColorInput) [:0]const u8 {
+        return switch (self) {
+            .rec709 => "Rec. 709",
+            .slog3_cine => "S-Log3 · S-Gamut3.Cine",
+            .slog3 => "S-Log3 · S-Gamut3",
+        };
+    }
+};
+
+/// A color wheel: a point in the unit disc, whose angle is a hue and whose
+/// distance is how much of it, and a master amount from -1 to 1.
+pub const Wheel = struct {
+    x: f32 = 0,
+    y: f32 = 0,
+    master: f32 = 0,
+
+    pub fn isZero(self: Wheel) bool {
+        return self.x == 0 and self.y == 0 and self.master == 0;
+    }
+
+    /// The wheel's color as an offset for each channel, summing to zero.
+    /// Red is at angle 0, to the right, green a third of a turn round, and
+    /// blue two thirds, as the wheel draws them.
+    pub fn offsets(self: Wheel) [3]f32 {
+        const amount = @min(1, @sqrt(self.x * self.x + self.y * self.y));
+        if (amount == 0) return .{ 0, 0, 0 };
+        const angle = std.math.atan2(self.y, self.x);
+        var out: [3]f32 = undefined;
+        for (&out, 0..) |*o, c| o.* = amount * @cos(angle - @as(f32, @floatFromInt(c)) * std.math.tau / 3);
+        return out;
+    }
+};
+
 /// What a clip's curves can change: volume for sound; for pictures, how they
 /// show, where they sit in the frame, and their color.
 pub const Property = enum {
@@ -135,14 +183,22 @@ pub const Property = enum {
     scale,
     /// Turns the picture clockwise, in degrees.
     rotation,
+    /// Stops brighter or darker, in linear light.
+    exposure,
+    /// From cooler to warmer.
+    temperature,
+    /// From greener to more magenta.
+    tint,
     brightness,
     contrast,
     saturation,
+    /// How much of the clip's LUT shows.
+    lut_strength,
 
     pub fn default(self: Property) f32 {
         return switch (self) {
-            .volume, .opacity, .scale => 1,
-            .x, .y, .rotation, .brightness, .contrast, .saturation => 0,
+            .volume, .opacity, .scale, .lut_strength => 1,
+            .x, .y, .rotation, .exposure, .temperature, .tint, .brightness, .contrast, .saturation => 0,
         };
     }
 
@@ -153,10 +209,11 @@ pub const Property = enum {
     pub fn range(self: Property) [2]f32 {
         return switch (self) {
             .volume => .{ 0, 2 },
-            .opacity => .{ 0, 1 },
+            .opacity, .lut_strength => .{ 0, 1 },
             .scale => .{ 0, 4 },
             .rotation => .{ -360, 360 },
-            .x, .y, .brightness, .contrast, .saturation => .{ -1, 1 },
+            .exposure => .{ -4, 4 },
+            .x, .y, .temperature, .tint, .brightness, .contrast, .saturation => .{ -1, 1 },
         };
     }
 
@@ -168,6 +225,10 @@ pub const Property = enum {
             .y => "Position Y",
             .scale => "Scale",
             .rotation => "Rotation",
+            .exposure => "Exposure",
+            .temperature => "Temperature",
+            .tint => "Tint",
+            .lut_strength => "LUT strength",
             .brightness => "Brightness",
             .contrast => "Contrast",
             .saturation => "Saturation",
@@ -176,12 +237,13 @@ pub const Property = enum {
 
     /// How people read a value: as a percentage, a signed change, pixels across
     /// or down the frame, or degrees.
-    pub const Unit = enum { percent, change, pixels_across, pixels_down, degrees };
+    pub const Unit = enum { percent, change, pixels_across, pixels_down, degrees, stops };
 
     pub fn unit(self: Property) Unit {
         return switch (self) {
-            .volume, .opacity, .scale => .percent,
-            .brightness, .contrast, .saturation => .change,
+            .volume, .opacity, .scale, .lut_strength => .percent,
+            .brightness, .contrast, .saturation, .temperature, .tint => .change,
+            .exposure => .stops,
             .x => .pixels_across,
             .y => .pixels_down,
             .rotation => .degrees,
@@ -203,7 +265,7 @@ pub const Property = enum {
             .percent, .change => 100,
             .pixels_across => @floatFromInt(@max(1, size[0])),
             .pixels_down => @floatFromInt(@max(1, size[1])),
-            .degrees => 1,
+            .degrees, .stops => 1,
         };
     }
 
@@ -213,6 +275,7 @@ pub const Property = enum {
         const shown: f32 = switch (self.unit()) {
             .percent, .change, .degrees => if (fine) 1 else 5,
             .pixels_across, .pixels_down => if (fine) 1 else 10,
+            .stops => if (fine) 0.1 else 0.5,
         };
         return self.fromDisplay(shown, size);
     }
@@ -221,7 +284,7 @@ pub const Property = enum {
     pub fn of(kind: Kind) []const Property {
         return switch (kind) {
             .audio => &.{.volume},
-            .video => &.{ .opacity, .x, .y, .scale, .rotation, .brightness, .contrast, .saturation },
+            .video => &.{ .opacity, .x, .y, .scale, .rotation, .exposure, .temperature, .tint, .brightness, .contrast, .saturation, .lut_strength },
         };
     }
 };
@@ -472,7 +535,7 @@ pub const Timeline = struct {
 };
 
 /// Writes the timeline as a Luau table literal, indented by `indent` tabs.
-pub fn write(writer: anytype, timeline: Timeline, media_names: []const []const u8, rate: Rate, indent: usize) !void {
+pub fn write(writer: anytype, timeline: Timeline, media_names: []const []const u8, lut_names: []const []const u8, rate: Rate, indent: usize) !void {
     try writer.writeAll("{\n");
     inline for (.{ Kind.video, Kind.audio }) |kind| {
         try tabs(writer, indent + 1);
@@ -495,6 +558,7 @@ pub fn write(writer: anytype, timeline: Timeline, media_names: []const []const u
                 try tabs(writer, indent + 3);
                 try writer.print("{{ media = \"{s}\", at = \"{s}\", from = \"{s}\", to = \"{s}\"", .{ media_names[clip.media], formatTime(&a, clip.at, rate), formatTime(&b, clip.from, rate), formatTime(&c, clip.to, rate) });
                 if (clip.speed != 1) try writer.print(", speed = {d}", .{clip.speed});
+                try writeColor(writer, clip, lut_names);
                 try writeCurves(writer, clip, rate);
                 try writer.writeAll(" },\n");
             }
@@ -531,6 +595,25 @@ fn writeCurves(writer: anytype, clip: Clip, rate: Rate) !void {
 }
 
 /// A value to three decimal places, without trailing zeros.
+/// A clip's color settings that aren't curves: its input, LUT, and wheels,
+/// each only when it changes something.
+fn writeColor(writer: anytype, clip: Clip, lut_names: []const []const u8) !void {
+    if (clip.input != .rec709) try writer.print(", input = \"{t}\"", .{clip.input});
+    if (clip.lut) |l| if (l < lut_names.len) try writer.print(", lut = \"{s}\"", .{lut_names[l]});
+    inline for (.{ "lift", "gamma", "gain" }) |name| {
+        const wheel = @field(clip, name);
+        if (!wheel.isZero()) {
+            try writer.print(", {s} = {{ ", .{name});
+            try writeValue(writer, wheel.x);
+            try writer.writeAll(", ");
+            try writeValue(writer, wheel.y);
+            try writer.writeAll(", ");
+            try writeValue(writer, wheel.master);
+            try writer.writeAll(" }");
+        }
+    }
+}
+
 /// Five decimals keep a position to a fraction of a pixel, even across a 4K frame.
 fn writeValue(writer: anytype, v: f32) !void {
     try writer.print("{d}", .{@round(@as(f64, v) * 100_000) / 100_000});
@@ -674,7 +757,7 @@ test "the timeline writes as a Luau table literal" {
     try timeline.tracks.append(a, .{ .kind = .audio });
     var out: std.Io.Writer.Allocating = .init(a);
     defer out.deinit();
-    try write(&out.writer, timeline, &.{"intro"}, rate24, 1);
+    try write(&out.writer, timeline, &.{"intro"}, &.{}, rate24, 1);
     try std.testing.expectEqualStrings(
         "{\n" ++
             "\t\tvideo = {\n" ++

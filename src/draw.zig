@@ -120,7 +120,7 @@ pub fn inspectorContent(a: *const App) i32 {
         return detailsHeight(info.count);
     };
     const properties: i32 = @intCast(model.Property.of(kind).len);
-    return detailsHeight(Inspector.clip_details) + 32 + textSectionHeight(a) + speedSectionHeight(a) + properties * 56 - 20;
+    return detailsHeight(Inspector.clip_details) + 32 + textSectionHeight(a) + speedSectionHeight(a) + colorSectionHeight(a) + 18 + properties * 56 - 20;
 }
 
 fn detailsHeight(count: usize) i32 {
@@ -202,10 +202,62 @@ pub fn showsSpeed(a: *const App) bool {
     return a.selectedClipKind() != null and a.selectedText() == null;
 }
 
-/// From the top of the speed section to the first property slider. Without
-/// speeds, "Properties" takes the place of "Speed".
+/// How much room the speed section takes, up to the next section's top.
 fn speedSectionHeight(a: *const App) i32 {
-    return if (showsSpeed(a)) speed_rows_height + 70 else 18;
+    return if (showsSpeed(a)) speed_rows_height + 52 else 0;
+}
+
+// --- Color ---------------------------------------------------------------------
+
+/// Whether the selected clip has a picture to grade.
+pub fn showsColor(a: *const App) bool {
+    return a.selectedClipKind() == .video;
+}
+
+/// The top of the color section, below speed; its title sits above it.
+fn colorTop(a: *const App, entries: usize) i32 {
+    return sectionsTop(a, entries) + textSectionHeight(a) + speedSectionHeight(a);
+}
+
+/// A row of the color section: its name at the left, a button to the right.
+fn colorRow(a: *const App, entries: usize, row: i32) Rect {
+    const r = a.view_layout().inspector;
+    return .{ .x = r.x + 14 + 72, .y = colorTop(a, entries) + row * 42, .w = r.w - 28 - 72, .h = 32 };
+}
+
+pub fn inputRect(a: *const App, entries: usize) Rect {
+    return colorRow(a, entries, 0);
+}
+
+pub fn lutRect(a: *const App, entries: usize) Rect {
+    return colorRow(a, entries, 1);
+}
+
+/// How wide each of the three wheels is.
+fn wheelSize(a: *const App) i32 {
+    const w = a.view_layout().inspector.w - 28;
+    return std.math.clamp(@divTrunc(w - 2 * 12, 3), 48, 120);
+}
+
+/// Color wheel `i`, Lift, Gamma, then Gain, below the menus.
+pub fn wheelRect(a: *const App, entries: usize, i: usize) Rect {
+    const r = a.view_layout().inspector;
+    const size = wheelSize(a);
+    const used = 3 * size + 2 * 12;
+    const left = r.x + 14 + @divTrunc(r.w - 28 - used, 2);
+    return .{ .x = left + @as(i32, @intCast(i)) * (size + 12), .y = colorTop(a, entries) + 2 * 42 + 8, .w = size, .h = size };
+}
+
+/// Wheel `i`'s master slider, under its name.
+pub fn masterRect(a: *const App, entries: usize, i: usize) Rect {
+    const wheel = wheelRect(a, entries, i);
+    return .{ .x = wheel.x - 6, .y = wheel.y + wheel.h + 24, .w = wheel.w + 12, .h = 28 };
+}
+
+/// How much room the color section takes, up to the next section's top.
+fn colorSectionHeight(a: *const App) i32 {
+    if (!showsColor(a)) return 0;
+    return 2 * 42 + 8 + wheelSize(a) + 24 + 28 + 52;
 }
 
 // --- Drawing -----------------------------------------------------------------
@@ -632,6 +684,7 @@ fn drawInspectorContent(a: *const App, c: Canvas, info: Inspector) void {
     if (info.mode != .clip) return;
     drawTextSection(a, c, info);
     if (showsSpeed(a)) drawClipSpeeds(a, c, info);
+    if (showsColor(a)) drawColor(a, c, info);
     drawClipProperties(a, c, info.count);
 }
 
@@ -657,6 +710,35 @@ fn drawTextSection(a: *const App, c: Canvas, info: Inspector) void {
         c.rounded(.{ .x = r.x - 1, .y = r.y - 1, .w = r.w + 2, .h = r.h + 2 }, 7, t.panel);
         c.rounded(r, 6, color.rgb);
     }
+}
+
+/// The selected clip's input, LUT, and color wheels.
+fn drawColor(a: *const App, c: Canvas, info: Inspector) void {
+    const t = a.theme;
+    const p = a.currentProject() orelse return;
+    const clip = a.selectedClip() orelse return;
+    const input = inputRect(a, info.count);
+    const left = input.x - 72;
+    c.text(left, input.y - 28, "Color", t.muted);
+    c.text(left, input.y + 7, "Input", t.ink);
+    menuButton(a, c, input, clip.input.label(), .input);
+    const lut = lutRect(a, info.count);
+    c.text(left, lut.y + 7, "LUT", t.ink);
+    var name: [72]u8 = undefined;
+    const lut_name: [:0]const u8 = if (clip.lut) |l| (if (l < p.luts.len) terminated(&name, p.luts[l].name) else "None") else "None";
+    menuButton(a, c, lut, lut_name, .lut);
+    for (a.wheels, a.masters, 0..) |wheel, master, i| {
+        const r = wheelRect(a, info.count, i);
+        wheel.draw(c, r, t, false);
+        c.centerSized(.{ .x = r.x, .y = r.y + r.h + 2, .w = r.w, .h = 20 }, wheel.label, t.muted, 12);
+        master.draw(c, masterRect(a, info.count, i), t, false);
+    }
+}
+
+/// A button that opens a menu of choices, showing the current one.
+fn menuButton(a: *const App, c: Canvas, r: Rect, label: [:0]const u8, which: app_mod.MenuFor) void {
+    const open = if (a.menu_for) |m| std.meta.activeTag(m) == std.meta.activeTag(which) else false;
+    (ui.Button{ .label = label, .secondary = true, .down = open }).draw(c, r, a.theme, false);
 }
 
 /// The selected clip's speeds, as buttons. Speeds that would run into the next
@@ -704,7 +786,8 @@ fn drawClipProperties(a: *const App, c: Canvas, entries: usize) void {
 /// `entries` details.
 pub fn propertySliderRect(a: *const App, entries: usize, i: usize) Rect {
     const r = a.view_layout().inspector;
-    const top = sectionsTop(a, entries) + textSectionHeight(a) + speedSectionHeight(a);
+    // Properties' title sits where the next section's would.
+    const top = sectionsTop(a, entries) + textSectionHeight(a) + speedSectionHeight(a) + colorSectionHeight(a) + 18;
     return .{ .x = r.x + 4, .y = top + @as(i32, @intCast(i)) * 56, .w = r.w - 8, .h = 28 };
 }
 

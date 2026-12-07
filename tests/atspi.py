@@ -205,6 +205,17 @@ opacity = wait(lambda: find(panel("Inspector"), "Opacity"), "a selected video cl
 assert opacity.queryValue().currentValue == 100
 opacity.queryValue().currentValue = 50
 wait(lambda: "opacity = 0.5" in source(), "setting the opacity saves it")
+# Color: the Input menu turns log footage into Rec. 709, and the wheels set a grade.
+act(find(panel("Inspector"), "Input, Rec. 709"))
+inputs = wait(lambda: next((c for c in window if c.name == "Input" and c.getRole() == spi.ROLE_MENU), None), "the Input button opens its menu")
+assert [(item.name, state(item, spi.STATE_CHECKED)) for item in inputs] == [("Rec. 709", True), ("S-Log3 · S-Gamut3.Cine", False), ("S-Log3 · S-Gamut3", False)]
+act(find(inputs, "S-Log3 · S-Gamut3.Cine"))
+wait(lambda: 'input = "slog3_cine"' in source(), "choosing S-Log3 saves the clip's input")
+wait(lambda: find(panel("Inspector"), "Input, S-Log3 · S-Gamut3.Cine"), "and the button shows it")
+amount = wait(lambda: find(panel("Inspector"), "Gain amount"), "the Inspector has color wheels")
+amount.queryValue().currentValue = 50
+wait(lambda: "gain = { 0.5, 0, 0 }" in source(), "a wheel's amount, at its hue, saves the clip's gain")
+assert find(panel("Inspector"), "LUT, None") is not None
 act(track("A1")[0])
 volume = wait(lambda: find(panel("Inspector"), "Volume"), "a selected audio clip shows its volume")
 volume.queryValue().currentValue = 150
@@ -317,4 +328,4 @@ assert [(item.name, state(item, spi.STATE_CHECKED)) for item in panels_menu()] =
 act(find(panels_menu(), "Media"))
 wait(lambda: panel("Media") is not None and bin() is not None, "choosing Media brings it back")
 
-print("cutl1ne: imported files are read; Enter places video with linked audio and saves; arrows, Shift, ruler clicks and drags, and AT-SPI scrub; Space plays and pauses; S cuts; Delete, undo and redo; dragging resizes a track; Shift+] and the Inspector change a clip's speed; Edit as code opens the file and outside edits reload; Export writes a 3 s file; Settings saves the theme, a new shortcut that works at once, and a named layout; panels hide and show again; new text is saved and recolored")
+print("cutl1ne: imported files are read; Enter places video with linked audio and saves; arrows, Shift, ruler clicks and drags, and AT-SPI scrub; Space plays and pauses; S cuts; Delete, undo and redo; dragging resizes a track; Shift+] and the Inspector change a clip's speed; Edit as code opens the file and outside edits reload; Export writes a 3 s file; Settings saves the theme, a new shortcut that works at once, and a named layout; panels hide and show again; new text is saved and recolored; a clip's input and wheels are saved")

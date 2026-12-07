@@ -15,6 +15,13 @@ pub const format_version = 1;
 /// Type definitions for luau-lsp, written into new projects.
 pub const definitions = @embedFile("cutl1ne.d.luau");
 
+/// A LUT file the project names, such as `teal = "assets/teal.cube"`.
+pub const LutFile = struct {
+    name: []u8,
+    /// Absolute path, resolved against the project folder.
+    path: []u8,
+};
+
 pub const Media = struct {
     /// The name the project uses for this file, such as `intro`.
     name: []u8,
@@ -64,6 +71,8 @@ pub const Project = struct {
     rate: model.Rate,
     /// Sorted by name, so reloads list media in a stable order.
     media: []Media,
+    /// LUT files clips can take their look from, sorted by name.
+    luts: []LutFile = &.{},
     timeline: model.Timeline,
     output: Export,
 
@@ -74,6 +83,11 @@ pub const Project = struct {
             if (m.text) |text| self.allocator.free(text.content);
         }
         self.allocator.free(self.media);
+        for (self.luts) |l| {
+            self.allocator.free(l.name);
+            self.allocator.free(l.path);
+        }
+        self.allocator.free(self.luts);
         self.allocator.free(self.name);
         self.allocator.free(self.output.path);
         self.timeline.deinit(self.allocator);
@@ -82,6 +96,18 @@ pub const Project = struct {
     pub fn mediaIndex(self: Project, name: []const u8) ?u32 {
         for (self.media, 0..) |m, i| if (std.mem.eql(u8, m.name, name)) return @intCast(i);
         return null;
+    }
+
+    pub fn lutIndex(self: Project, name: []const u8) ?u32 {
+        for (self.luts, 0..) |l, i| if (std.mem.eql(u8, l.name, name)) return @intCast(i);
+        return null;
+    }
+
+    /// Each LUT's name, in order. The caller frees the list.
+    pub fn lutNames(self: Project, allocator: std.mem.Allocator) ![][]const u8 {
+        const result = try allocator.alloc([]const u8, self.luts.len);
+        for (self.luts, result) |l, *name| name.* = l.name;
+        return result;
     }
 
     /// Each media file's name, in order. The caller frees the list.
@@ -163,6 +189,16 @@ fn projectFunction(L: ?*c.lua_State) callconv(.c) c_int {
             if (c.lua_type(L, -1) == c.LUA_TTABLE) {
                 if (checkText(L, key) != 0) return 0;
             } else if (c.lua_type(L, -1) != c.LUA_TSTRING) return fail(L, "media.%s must be a file path string, or text such as { text = \"Title\" }", .{key});
+            c.lua_settop(L, -2);
+        }
+    }
+    _ = c.lua_getfield(L, 1, "luts");
+    if (c.lua_type(L, -1) != c.LUA_TNIL) {
+        if (c.lua_type(L, -1) != c.LUA_TTABLE) return fail(L, "luts must be a table of names and .cube file paths", .{});
+        c.lua_pushnil(L);
+        while (c.lua_next(L, -2) != 0) {
+            if (c.lua_type(L, -2) != c.LUA_TSTRING) return fail(L, "LUT names must be strings", .{});
+            if (c.lua_type(L, -1) != c.LUA_TSTRING) return fail(L, "luts.%s must be a .cube file path string", .{c.lua_tolstring(L, -2, null)});
             c.lua_settop(L, -2);
         }
     }
@@ -332,7 +368,33 @@ fn read(allocator: std.mem.Allocator, L: *c.lua_State, chunk: []const u8, dir: [
             return std.mem.lessThan(u8, a.name, b.name);
         }
     }.less);
-    var project = Project{ .allocator = allocator, .name = name, .width = width, .height = height, .rate = .{ .num = fps[0], .den = fps[1] }, .media = try media.toOwnedSlice(allocator), .timeline = .{}, .output = undefined };
+    var luts: std.ArrayList(LutFile) = .empty;
+    errdefer {
+        for (luts.items) |l| {
+            allocator.free(l.name);
+            allocator.free(l.path);
+        }
+        luts.deinit(allocator);
+    }
+    _ = c.lua_getfield(L, -1, "luts");
+    if (c.lua_type(L, -1) == c.LUA_TTABLE) {
+        c.lua_pushnil(L);
+        while (c.lua_next(L, -2) != 0) {
+            const key = std.mem.span(c.lua_tolstring(L, -2, null));
+            const value = std.mem.span(c.lua_tolstring(L, -1, null));
+            const path = if (std.fs.path.isAbsolute(value)) try allocator.dupe(u8, value) else try std.fs.path.join(allocator, &.{ dir, value });
+            errdefer allocator.free(path);
+            try luts.append(allocator, .{ .name = try allocator.dupe(u8, key), .path = path });
+            c.lua_settop(L, -2);
+        }
+    }
+    c.lua_settop(L, -2);
+    std.mem.sort(LutFile, luts.items, {}, struct {
+        fn less(_: void, a: LutFile, b: LutFile) bool {
+            return std.mem.lessThan(u8, a.name, b.name);
+        }
+    }.less);
+    var project = Project{ .allocator = allocator, .name = name, .width = width, .height = height, .rate = .{ .num = fps[0], .den = fps[1] }, .media = try media.toOwnedSlice(allocator), .luts = try luts.toOwnedSlice(allocator), .timeline = .{}, .output = undefined };
     var problem = Problem{ .allocator = allocator };
     defer problem.text.deinit(allocator);
     project.timeline = readTimeline(allocator, L, &project, &problem) catch |err| {
@@ -419,6 +481,47 @@ fn readSpeed(L: *c.lua_State, problem: *Problem, comptime where: []const u8, arg
     return speed;
 }
 
+/// Reads a video clip's color settings from its table at the top: `input`,
+/// `lut`, and the `lift`, `gamma`, and `gain` wheels as `{ x, y, master }`.
+fn readColor(L: *c.lua_State, project: *const Project, problem: *Problem, clip: *model.Clip, kind_name: []const u8, ti: usize, ci: usize) error{Invalid}!void {
+    _ = c.lua_getfield(L, -1, "input");
+    if (c.lua_type(L, -1) != c.LUA_TNIL) {
+        const name = if (c.lua_type(L, -1) == c.LUA_TSTRING) std.mem.span(c.lua_tolstring(L, -1, null)) else "";
+        clip.input = std.meta.stringToEnum(model.ColorInput, name) orelse {
+            c.lua_settop(L, -2);
+            return complain(problem, "timeline.{s}[{d}].clips[{d}].input must be \"rec709\", \"slog3_cine\", or \"slog3\"", .{ kind_name, ti, ci });
+        };
+    }
+    c.lua_settop(L, -2);
+    _ = c.lua_getfield(L, -1, "lut");
+    if (c.lua_type(L, -1) != c.LUA_TNIL) {
+        const name = if (c.lua_type(L, -1) == c.LUA_TSTRING) std.mem.span(c.lua_tolstring(L, -1, null)) else "";
+        clip.lut = project.lutIndex(name) orelse {
+            c.lua_settop(L, -2);
+            return complain(problem, "timeline.{s}[{d}].clips[{d}].lut names \"{s}\", which is not in luts", .{ kind_name, ti, ci, name });
+        };
+    }
+    c.lua_settop(L, -2);
+    inline for (.{ "lift", "gamma", "gain" }) |field| {
+        _ = c.lua_getfield(L, -1, field);
+        defer c.lua_settop(L, -2);
+        if (c.lua_type(L, -1) != c.LUA_TNIL) {
+            const shape = "timeline.{s}[{d}].clips[{d}]." ++ field ++ " must be {{ x, y, master }}, each from -1 to 1";
+            if (c.lua_type(L, -1) != c.LUA_TTABLE or c.lua_objlen(L, -1) != 3) return complain(problem, shape, .{ kind_name, ti, ci });
+            var values: [3]f32 = undefined;
+            for (&values, 1..) |*v, i| {
+                _ = c.lua_rawgeti(L, -1, @intCast(i));
+                const n = c.lua_tonumberx(L, -1, null);
+                const ok = c.lua_type(L, -1) == c.LUA_TNUMBER and n >= -1 and n <= 1;
+                c.lua_settop(L, -2);
+                if (!ok) return complain(problem, shape, .{ kind_name, ti, ci });
+                v.* = @floatCast(n);
+            }
+            @field(clip, field) = .{ .x = values[0], .y = values[1], .master = values[2] };
+        }
+    }
+}
+
 /// Reads `timeline = { video = { track, ... }, audio = { track, ... } }` from the project table at the top.
 fn readTimeline(allocator: std.mem.Allocator, L: *c.lua_State, project: *const Project, problem: *Problem) !model.Timeline {
     var timeline = model.Timeline{};
@@ -475,6 +578,7 @@ fn readTimeline(allocator: std.mem.Allocator, L: *c.lua_State, project: *const P
                         var clip = model.Clip{ .media = media, .at = times[0], .from = times[1], .to = times[2], .speed = clip_speed };
                         var kept = false;
                         defer if (!kept) clip.deinit(allocator);
+                        if (kind == .video) try readColor(L, project, problem, &clip, kind_name, ti, ci);
                         for (std.enums.values(model.Property)) |property| {
                             _ = c.lua_getfield(L, -1, @tagName(property).ptr);
                             defer c.lua_settop(L, -2);
@@ -718,7 +822,7 @@ test "clip properties read as values or points, and write back the same" {
     defer out.deinit();
     const media_names = try p.mediaNames(std.testing.allocator);
     defer std.testing.allocator.free(media_names);
-    try model.write(&out.writer, p.timeline, media_names, p.rate, 0);
+    try model.write(&out.writer, p.timeline, media_names, &.{}, p.rate, 0);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "to = \"00:00:04:00\", opacity = 0.5 },") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "volume = { { \"00:00:01:00\", 1.5 }, { \"00:00:03:00\", 0 } } },") != null);
 
@@ -726,4 +830,35 @@ test "clip properties read as values or points, and write back the same" {
     try expectFailure(base ++ "video = { { clips = { { media = \"a\", at = 0, from = 0, to = 2, volume = 1 } } } } } })", "timeline.video[1].clips[1].volume: video clips don't have volume");
     try expectFailure(base ++ "video = { { clips = { { media = \"a\", at = 0, from = 0, to = 2, opacity = 3 } } } } } })", "opacity must be from 0 to 1");
     try expectFailure(base ++ "audio = { { clips = { { media = \"a\", at = 0, from = 0, to = 2, volume = { { 0 } } } } } } } })", "volume[1] must be a { time, value } point");
+}
+
+test "clips read and write their color: input, LUT, and wheels" {
+    const source =
+        \\return cutl1ne.project({ width = 1920, height = 1080, fps = 24,
+        \\  media = { a7 = "a7.mp4" },
+        \\  luts = { teal = "luts/teal.cube" },
+        \\  timeline = { video = { { clips = {
+        \\    { media = "a7", at = 0, from = 0, to = 24, input = "slog3_cine", lut = "teal", lut_strength = 0.5, exposure = 1.5, lift = { 0.1, -0.2, 0.05 } },
+        \\  } } } } })
+    ;
+    var result = evaluate(std.testing.allocator, source, "grade.c1", "/p");
+    defer switch (result) {
+        .ok => |*p| p.deinit(),
+        .failed => |f| std.testing.allocator.free(f.message),
+    };
+    if (result == .failed) std.debug.print("{s}\n", .{result.failed.message});
+    const p = result.ok;
+    try std.testing.expectEqualStrings("/p/luts/teal.cube", p.luts[0].path);
+    const clip = p.timeline.tracks.items[0].clips.items[0];
+    try std.testing.expect(clip.input == .slog3_cine and clip.lut == 0 and clip.value(.lut_strength, 0) == 0.5 and clip.value(.exposure, 0) == 1.5);
+    try std.testing.expect(clip.lift.x == 0.1 and clip.lift.y == -0.2 and clip.lift.master == 0.05 and clip.gain.isZero());
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try model.write(&out.writer, p.timeline, &.{"a7"}, &.{"teal"}, p.rate, 0);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "input = \"slog3_cine\", lut = \"teal\", lift = { 0.1, -0.2, 0.05 }, exposure = 1.5, lut_strength = 0.5 }") != null);
+
+    const base = "return cutl1ne.project({ width = 1, height = 1, fps = 24, media = { a = \"a\" }, timeline = { video = { { clips = { { media = \"a\", at = 0, from = 0, to = 2, ";
+    try expectFailure(base ++ "input = \"log\" } } } } } })", "timeline.video[1].clips[1].input must be \"rec709\", \"slog3_cine\", or \"slog3\"");
+    try expectFailure(base ++ "lut = \"teal\" } } } } } })", "timeline.video[1].clips[1].lut names \"teal\", which is not in luts");
+    try expectFailure(base ++ "gain = { 2, 0, 0 } } } } } } })", "timeline.video[1].clips[1].gain must be { x, y, master }, each from -1 to 1");
 }

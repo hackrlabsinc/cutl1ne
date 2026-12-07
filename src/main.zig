@@ -313,6 +313,7 @@ fn runEditor(args: []const [:0]const u8, capture: bool, smoke: bool) !u8 {
             _ = s.SDL_SetRenderScale(surface.renderer, canvas.density, canvas.density);
             const draw_start = s.SDL_GetTicksNS();
             app.syncTextField();
+            app.syncColor();
             draw.draw(&app, canvas);
             const present_start = s.SDL_GetTicksNS();
             _ = s.SDL_RenderPresent(surface.renderer);
@@ -349,6 +350,8 @@ fn runEditor(args: []const [:0]const u8, capture: bool, smoke: bool) !u8 {
         if (accessibility.pending_value) |set| {
             if (set.id == accessibility.ids.playhead) {
                 app.seek(@intFromFloat(@round(set.value)));
+            } else if (accessibility.ids.group(set.id) == .wheel) {
+                setWheelPart(&app, accessibility.ids.index(set.id), @floatCast(set.value));
             } else if (app.selectedClipKind()) |kind| {
                 const properties = model.Property.of(kind);
                 const i = accessibility.ids.index(set.id);
@@ -401,6 +404,7 @@ fn renderOnce(app: *App, surface: backend.Surface, canvas: *backend.Canvas, dens
     _ = app.bin.advance(draw.binRect(app), 0, true);
     _ = app.recent_list.advance(draw.recentRect(app), 0, true);
     app.syncTextField();
+    app.syncColor();
     // Filmstrip thumbnails decode in the background: draw once to ask for them,
     // and wait for them before the frame that's kept.
     draw.draw(app, canvas.*);
@@ -440,6 +444,14 @@ fn actOn(app: *App, id: c_uint) void {
         ids.new_project => app.showDialog(.create),
         ids.open_project => app.showDialog(.open),
         ids.add_media => activateControl(app, .add_media),
+        ids.input_menu => {
+            const r = draw.inputRect(app, draw.Inspector.clip_details);
+            app.openInputMenu(r.x, r.y + r.h);
+        },
+        ids.lut_menu => {
+            const r = draw.lutRect(app, draw.Inspector.clip_details);
+            app.openLutMenu(r.x, r.y + r.h);
+        },
         ids.text_field => {
             app.focus = .inspector;
             app.text_focus = .field;
@@ -451,7 +463,7 @@ fn actOn(app: *App, id: c_uint) void {
         else => {
             const i = ids.index(id);
             switch (ids.group(id) orelse return) {
-                .control, .panel, .property => {},
+                .control, .panel, .property, .wheel => {},
                 .hide_panel => if (i < std.enums.values(Region).len) app.hidePanel(@fromBackingInt(@intCast(i))),
                 .text_color => if (i < app_mod.text_colors.len) app.setTextColor(app_mod.text_colors[i].rgb),
                 .export_panel => export_panel.act(app, i),
@@ -709,6 +721,42 @@ fn textKey(app: *App, code: s.SDL_Keycode, mods: u16) bool {
     return true;
 }
 
+/// A press on the selected clip's color controls in the Inspector: its menus,
+/// wheels, and master sliders. A double-click puts a wheel back in the middle.
+/// Returns whether it was on one.
+fn pressColor(app: *App, x: i32, y: i32, clicks: u8) bool {
+    const entries = draw.Inspector.clip_details;
+    const input = draw.inputRect(app, entries);
+    if (input.contains(x, y)) {
+        app.openInputMenu(input.x, input.y + input.h);
+        return true;
+    }
+    const lut = draw.lutRect(app, entries);
+    if (lut.contains(x, y)) {
+        app.openLutMenu(lut.x, lut.y + lut.h);
+        return true;
+    }
+    for (std.enums.values(app_mod.Wheel), 0..) |which, i| {
+        const r = draw.wheelRect(app, entries, i);
+        if (clicks >= 2 and r.contains(x, y)) {
+            app.setWheel(which, .{ .master = App.wheelOf(app.selectedClip().?.*, which).master });
+            return true;
+        }
+        if (app.wheels[i].begin(r, x, y)) {
+            app.beginWheel(which, false);
+            app.dragWheel();
+            return true;
+        }
+        const m = draw.masterRect(app, entries, i);
+        if (app.masters[i].begin(m, x, y)) {
+            app.beginWheel(which, true);
+            app.dragWheel();
+            return true;
+        }
+    }
+    return false;
+}
+
 /// A press on a text clip's controls in the Inspector. Returns whether it was on one.
 fn pressText(app: *App, x: i32, y: i32, clicks: u8) bool {
     if (app.selectedText() == null or !draw.inspectorView(app).contains(x, y)) return false;
@@ -742,6 +790,24 @@ fn pressText(app: *App, x: i32, y: i32, clicks: u8) bool {
         return true;
     };
     return false;
+}
+
+/// Sets part of a color wheel from a screen reader: each wheel has its hue in
+/// degrees, its amount in percent, and its master in percent, in that order.
+fn setWheelPart(app: *App, part: usize, value: f32) void {
+    if (part >= 9) return;
+    const which: app_mod.Wheel = @fromBackingInt(@intCast(part / 3));
+    const clip = app.selectedClip() orelse return;
+    var wheel = App.wheelOf(clip.*, which);
+    var dial = ui.ColorWheel{ .label = "", .x = wheel.x, .y = wheel.y };
+    switch (part % 3) {
+        0 => dial.setPolar(value, dial.amount()),
+        1 => dial.setPolar(dial.degrees(), value / 100),
+        else => wheel.master = std.math.clamp(value / 100, -1, 1),
+    }
+    wheel.x = dial.x;
+    wheel.y = dial.y;
+    app.setWheel(which, wheel);
 }
 
 fn isArrow(code: s.SDL_Keycode) bool {
@@ -892,6 +958,7 @@ fn press(app: *App, x: i32, y: i32, clicks: u8) void {
         app.beginSlider(property, draw.sliderValue(r, property, x));
         return;
     };
+    if (in_inspector and draw.showsColor(app) and pressColor(app, x, y, clicks)) return;
     if (in_inspector and draw.showsSpeed(app)) {
         var info = draw.Inspector{};
         info.fill(app);
@@ -1127,6 +1194,15 @@ fn motion(app: *App, x: i32, y: i32) bool {
         .scrub => app.seek(app.view.frameAt(r, x)),
         .point => app.dragPoint(x, y),
         .slider => |property| app.dragSlider(draw.sliderValue(inspectorSlider(app, property), property, x)),
+        .wheel => |w| {
+            const i = @backingInt(w.wheel);
+            if (w.master) {
+                app.masters[i].drag(draw.masterRect(app, draw.Inspector.clip_details, i), x);
+            } else {
+                app.wheels[i].drag(draw.wheelRect(app, draw.Inspector.clip_details, i), x, y);
+            }
+            app.dragWheel();
+        },
         .picture => |*grab| viewer_edit.drag(app, grab, x, y, s.SDL_GetModState() & s.SDL_KMOD_SHIFT != 0),
         .panel => |*held| {
             if (!held.moving and @abs(x - held.x) + @abs(y - held.y) > 4) held.moving = true;
@@ -1250,6 +1326,11 @@ fn release(app: *App, x: i32, y: i32) void {
             app.endDraft(!unchanged);
         },
         .trim, .resize, .point, .slider => app.endDraft(true),
+        .wheel => |w| {
+            app.wheels[@backingInt(w.wheel)].end();
+            app.masters[@backingInt(w.wheel)].dragging = false;
+            app.endDraft(w.moved);
+        },
         // A press that only selects a picture leaves the file as it is.
         .picture => |grab| app.endDraft(grab.moved),
         .panel => |held| {
@@ -1424,6 +1505,8 @@ test {
     _ = @import("render/compose.zig");
     _ = @import("render/place.zig");
     _ = @import("render/text.zig");
+    _ = @import("render/grade.zig");
+    _ = @import("render/parallel.zig");
     _ = @import("project/document.zig");
     _ = @import("project/recent.zig");
     _ = @import("media/filmstrip.zig");

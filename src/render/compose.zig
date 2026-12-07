@@ -7,6 +7,8 @@ const stream = @import("../media/stream.zig");
 const project = @import("../project/project.zig");
 const Placement = @import("place.zig").Placement;
 const text = @import("text.zig");
+const grading = @import("grade.zig");
+const sdl = @import("chezui-sdl").c;
 
 /// What a render needs from a project, copied so a thread can keep rendering
 /// while the editor changes the original.
@@ -15,6 +17,8 @@ pub const Snapshot = struct {
     paths: [][:0]u8,
     /// Each media's text, for text media; parallel to `paths`.
     texts: []?project.Text,
+    /// The project's LUT files, by index.
+    luts: [][:0]u8 = &.{},
     timeline: model.Timeline,
     rate: model.Rate,
     width: u32,
@@ -49,6 +53,10 @@ pub const Snapshot = struct {
             owned.content = try allocator.dupe(u8, t.content);
             copy.* = owned;
         };
+        snapshot.luts = try allocator.alloc([:0]u8, p.luts.len);
+        // Filled in below; empty ones aren't freed if a copy fails.
+        for (snapshot.luts) |*l| l.* = @constCast("");
+        for (p.luts, snapshot.luts) |l, *copy| copy.* = try allocator.dupeSentinel(u8, l.path, 0);
         return snapshot;
     }
 
@@ -64,6 +72,8 @@ pub const Snapshot = struct {
         self.allocator.free(self.paths);
         for (self.texts) |t| if (t) |owned| self.allocator.free(owned.content);
         self.allocator.free(self.texts);
+        for (self.luts) |l| if (l.len > 0) self.allocator.free(l);
+        self.allocator.free(self.luts);
         self.timeline.deinit(self.allocator);
     }
 };
@@ -82,6 +92,12 @@ pub const Sources = struct {
     /// Open SVG pictures, by media index, and each one as last drawn.
     vectors: std.AutoHashMapUnmanaged(u32, ?*stream.Vector) = .empty,
     drawn: std.AutoHashMapUnmanaged(u32, SetText) = .empty,
+    /// LUT files read so far, by the project's index; null when unreadable.
+    luts: std.AutoHashMapUnmanaged(u32, ?grading.Lut) = .empty,
+    /// Each track's grade, baked, so a pixel costs one lookup.
+    cubes: std.AutoHashMapUnmanaged(usize, *grading.Cube) = .empty,
+    /// A picture at 16 bits a channel, before its grade.
+    deep: []u16 = &.{},
 
     /// A text's picture, and what it was set from.
     const SetText = struct { key: u64, pixels: []u8 = &.{}, size: [2]u32 = .{ 0, 0 } };
@@ -111,7 +127,38 @@ pub const Sources = struct {
         var drawn = self.drawn.valueIterator();
         while (drawn.next()) |entry| self.allocator.free(entry.pixels);
         self.drawn.deinit(self.allocator);
+        var luts = self.luts.valueIterator();
+        while (luts.next()) |read| if (read.*) |*l| l.deinit(self.allocator);
+        self.luts.deinit(self.allocator);
+        var cubes = self.cubes.valueIterator();
+        while (cubes.next()) |baked| self.allocator.destroy(baked.*);
+        self.cubes.deinit(self.allocator);
+        self.allocator.free(self.deep);
         self.typesetter.deinit();
+    }
+
+    /// LUT `index` of the project, read the first time it's needed.
+    fn lut(self: *Sources, snapshot: *const Snapshot, index: u32) ?*const grading.Lut {
+        if (index >= snapshot.luts.len) return null;
+        const entry = self.luts.getOrPut(self.allocator, index) catch return null;
+        if (!entry.found_existing) entry.value_ptr.* = readLut(self.allocator, snapshot.luts[index]);
+        return if (entry.value_ptr.*) |*l| l else null;
+    }
+
+    /// Track `track`'s cube, baked again when `grade` differs from what it holds.
+    fn cube(self: *Sources, track: usize, grade: grading.Grade) ?*const grading.Cube {
+        const entry = self.cubes.getOrPut(self.allocator, track) catch return null;
+        if (!entry.found_existing) {
+            entry.value_ptr.* = self.allocator.create(grading.Cube) catch {
+                _ = self.cubes.remove(track);
+                return null;
+            };
+            entry.value_ptr.*.* = .{};
+            entry.value_ptr.*.key = grade.key() +% 1;
+        }
+        const baked = entry.value_ptr.*;
+        if (baked.key != grade.key()) baked.bake(grade);
+        return baked;
     }
 
     fn vector(self: *Sources, snapshot: *const Snapshot, media: u32) ?*stream.Vector {
@@ -225,14 +272,27 @@ pub const Sources = struct {
         const at: f64 = @floatFromInt(source);
         const opacity = clip.value(.opacity, at);
         if (opacity <= 0) return null;
-        const color = Color{ .brightness = clip.value(.brightness, at), .contrast = clip.value(.contrast, at), .saturation = clip.value(.saturation, at) };
+        const color = grading.Grade{
+            .input = clip.input,
+            .exposure = clip.value(.exposure, at),
+            .temperature = clip.value(.temperature, at),
+            .tint = clip.value(.tint, at),
+            .lift = clip.lift,
+            .gamma = clip.gamma,
+            .gain = clip.gain,
+            .brightness = clip.value(.brightness, at),
+            .contrast = clip.value(.contrast, at),
+            .saturation = clip.value(.saturation, at),
+            .lut = if (clip.lut) |l| self.lut(snapshot, l) else null,
+            .lut_mix = clip.value(.lut_strength, at),
+        };
         // Text is as big in the frame as its size says, in the project's pixels.
         if (snapshot.texts[clip.media]) |words| {
             const k = size[0] / @as(f32, @floatFromInt(@max(1, snapshot.width)));
             const measured = self.typesetter.measure(words, k) orelse return null;
             const placement = Placement.ofClip(size, .{ @floatFromInt(measured[0]), @floatFromInt(measured[1]) }, clip, at);
             if (placement.size[0] < 0.5 or placement.size[1] < 0.5) return null;
-            return .{ .source = .{ .text = .{ .media = clip.media, .words = words, .scale = k * clip.value(.scale, at) } }, .picture = measured, .placement = placement, .opacity = opacity, .color = color };
+            return .{ .track = ti, .source = .{ .text = .{ .media = clip.media, .words = words, .scale = k * clip.value(.scale, at) } }, .picture = measured, .placement = placement, .opacity = opacity, .color = color };
         }
         // SVG pictures fit the frame like footage, and are drawn at the size they show.
         if (stream.Vector.isPath(snapshot.paths[clip.media])) {
@@ -240,17 +300,18 @@ pub const Sources = struct {
             const own = picture.size();
             const placement = Placement.ofClip(size, Placement.fitted(size, own), clip, at);
             if (placement.size[0] < 0.5 or placement.size[1] < 0.5) return null;
-            return .{ .source = .{ .vector = .{ .media = clip.media, .picture = picture } }, .picture = .{ @intFromFloat(@ceil(own[0])), @intFromFloat(@ceil(own[1])) }, .placement = placement, .opacity = opacity, .color = color };
+            return .{ .track = ti, .source = .{ .vector = .{ .media = clip.media, .picture = picture } }, .picture = .{ @intFromFloat(@ceil(own[0])), @intFromFloat(@ceil(own[1])) }, .placement = placement, .opacity = opacity, .color = color };
         }
         const reader = self.video(snapshot, clip.media, ti) orelse return null;
         const picture = reader.size();
         const frame_size = Placement.fitted(size, .{ @floatFromInt(picture[0]), @floatFromInt(picture[1]) });
         const placement = Placement.ofClip(size, frame_size, clip, at);
         if (placement.size[0] < 0.5 or placement.size[1] < 0.5) return null;
-        return .{ .source = .{ .video = .{ .reader = reader, .seconds = snapshot.rate.seconds(source) } }, .picture = picture, .placement = placement, .opacity = opacity, .color = color };
+        return .{ .track = ti, .source = .{ .video = .{ .reader = reader, .seconds = snapshot.rate.seconds(source) } }, .picture = picture, .placement = placement, .opacity = opacity, .color = color };
     }
 
     const Layer = struct {
+        track: usize,
         source: union(enum) {
             video: struct { reader: *stream.Video, seconds: f64 },
             /// Text media `media`, set at its size times `scale`.
@@ -262,7 +323,7 @@ pub const Sources = struct {
         picture: [2]u32,
         placement: Placement,
         opacity: f32,
-        color: Color,
+        color: grading.Grade,
 
         /// Whether the picture can have see-through parts.
         fn seeThrough(self: Layer) bool {
@@ -290,37 +351,11 @@ pub const Sources = struct {
     fn draw(self: *Sources, snapshot: *const Snapshot, layer: Layer, width: u32, height: u32, pixels: []u8) bool {
         _ = snapshot;
         const p = layer.placement;
-        var w: u32 = undefined;
-        var h: u32 = undefined;
-        switch (layer.source) {
-            // Text is set at the size it shows, so it's always sharp.
-            .text => |t| {
-                const set = self.setText(t.media, t.words, t.scale) orelse return false;
-                w = set.size[0];
-                h = set.size[1];
-                const picture = self.layerPixels(w * h * 4) orelse return false;
-                @memcpy(picture, set.pixels[0 .. w * h * 4]);
-            },
-            // Vectors are drawn at the size they show, up to twice the frame's.
-            .vector => |v| {
-                w = std.math.clamp(@as(u32, @intFromFloat(@round(p.size[0]))), 1, 2 * width);
-                h = std.math.clamp(@as(u32, @intFromFloat(@round(p.size[1]))), 1, 2 * height);
-                const set = self.drawVector(v.media, v.picture, .{ w, h }) orelse return false;
-                const picture = self.layerPixels(w * h * 4) orelse return false;
-                @memcpy(picture, set.pixels[0 .. w * h * 4]);
-            },
-            .video => |v| {
-                const shrink = @min(1, p.size[0] / @as(f32, @floatFromInt(@max(1, layer.picture[0]))));
-                w = @max(1, @as(u32, @intFromFloat(@round(@as(f32, @floatFromInt(layer.picture[0])) * shrink))));
-                h = @max(1, @as(u32, @intFromFloat(@round(@as(f32, @floatFromInt(layer.picture[1])) * shrink))));
-                const picture = self.layerPixels(w * h * 4) orelse return false;
-                if (!v.reader.picture(v.seconds, w, h, picture)) return false;
-            },
-        }
-        const picture = self.layer[0 .. w * h * 4];
-        adjust(picture, layer.color);
+        const size = self.layerPicture(layer, width, height) orelse return false;
+        const w = size[0];
+        const h = size[1];
         const target = Image{ .pixels = pixels, .width = width, .height = height };
-        const source = Image{ .pixels = picture, .width = w, .height = h };
+        const source = Image{ .pixels = self.layer[0 .. w * h * 4], .width = w, .height = h };
         // Upright at its decoded size, the picture copies straight across.
         const exact = layer.source == .text or (@abs(p.size[0] - @as(f32, @floatFromInt(w))) < 0.5 and @abs(p.size[1] - @as(f32, @floatFromInt(h))) < 0.5);
         if (!p.turned() and exact) {
@@ -331,6 +366,67 @@ pub const Sources = struct {
             transform(target, source, p, layer.opacity);
         }
         return true;
+    }
+
+    /// Puts `layer`'s picture, graded, in the layer buffer, and returns its size.
+    fn layerPicture(self: *Sources, layer: Layer, width: u32, height: u32) ?[2]u32 {
+        const p = layer.placement;
+        var w: u32 = undefined;
+        var h: u32 = undefined;
+        switch (layer.source) {
+            // Text is set at the size it shows, so it's always sharp.
+            .text => |t| {
+                const set = self.setText(t.media, t.words, t.scale) orelse return null;
+                w = set.size[0];
+                h = set.size[1];
+                const pixels = self.layerPixels(w * h * 4) orelse return null;
+                @memcpy(pixels, set.pixels[0 .. w * h * 4]);
+            },
+            // Vectors are drawn at the size they show, up to twice the frame's.
+            .vector => |v| {
+                w = std.math.clamp(@as(u32, @intFromFloat(@round(p.size[0]))), 1, 2 * width);
+                h = std.math.clamp(@as(u32, @intFromFloat(@round(p.size[1]))), 1, 2 * height);
+                const set = self.drawVector(v.media, v.picture, .{ w, h }) orelse return null;
+                const pixels = self.layerPixels(w * h * 4) orelse return null;
+                @memcpy(pixels, set.pixels[0 .. w * h * 4]);
+            },
+            .video => |v| {
+                const shrink = @min(1, p.size[0] / @as(f32, @floatFromInt(@max(1, layer.picture[0]))));
+                w = @max(1, @as(u32, @intFromFloat(@round(@as(f32, @floatFromInt(layer.picture[0])) * shrink))));
+                h = @max(1, @as(u32, @intFromFloat(@round(@as(f32, @floatFromInt(layer.picture[1])) * shrink))));
+                const pixels = self.layerPixels(w * h * 4) orelse return null;
+                // Log footage stretches its colors apart, so it's read at 16
+                // bits and graded straight to 8, which keeps it from banding.
+                if (layer.color.wantsDepth()) {
+                    const graded = self.cube(layer.track, layer.color) orelse return null;
+                    const deep = self.deepPixels(w * h * 4) orelse return null;
+                    if (!v.reader.picture16(v.seconds, w, h, deep, true)) return null;
+                    graded.apply16(deep, pixels);
+                    return .{ w, h };
+                }
+                if (!v.reader.picture(v.seconds, w, h, pixels)) return null;
+            },
+        }
+        const pixels = self.layer[0 .. w * h * 4];
+        if (layer.color.simple()) {
+            adjust(pixels, .{ .brightness = layer.color.brightness, .contrast = layer.color.contrast, .saturation = layer.color.saturation });
+        } else {
+            const graded = self.cube(layer.track, layer.color) orelse return null;
+            graded.apply8(pixels);
+        }
+        return .{ w, h };
+    }
+
+    /// The 16-bit picture buffer, at least `len` channels long.
+    fn deepPixels(self: *Sources, len: usize) ?[]u16 {
+        if (self.deep.len < len) {
+            self.allocator.free(self.deep);
+            self.deep = self.allocator.alloc(u16, len) catch {
+                self.deep = &.{};
+                return null;
+            };
+        }
+        return self.deep[0..len];
     }
 
     /// The layer buffer, at least `len` bytes long.
@@ -408,6 +504,15 @@ fn applyVolume(samples: []f32, clip: *const model.Clip, rate: model.Rate, source
             samples[k * 2 + 1] *= gain;
         }
     }
+}
+
+/// Reads and parses the .cube file at `path`, or null when it can't be read.
+fn readLut(allocator: std.mem.Allocator, path: [:0]const u8) ?grading.Lut {
+    var size: usize = 0;
+    const data = sdl.SDL_LoadFile(path.ptr, &size) orelse return null;
+    defer sdl.SDL_free(data);
+    const bytes: [*]const u8 = @ptrCast(data);
+    return grading.Lut.parse(allocator, bytes[0..size]) catch null;
 }
 
 /// A picture's color changes, each from -1 to 1, 0 leaving it as it is.

@@ -21,6 +21,7 @@ pub const Video = opaque {
     extern fn cut_video_size(video: *Video, width: *c_int, height: *c_int) void;
     extern fn cut_video_has_alpha(video: *Video) c_int;
     extern fn cut_video_picture(video: *Video, seconds: f64, width: c_int, height: c_int, rgba: [*]u8) c_int;
+    extern fn cut_video_picture16(video: *Video, seconds: f64, width: c_int, height: c_int, rgba: [*]u16, stored: c_int) c_int;
 
     /// The size of the video's pictures, in pixels.
     pub fn size(self: *Video) [2]u32 {
@@ -40,6 +41,13 @@ pub const Video = opaque {
     pub fn picture(self: *Video, seconds: f64, width: u32, height: u32, rgba: []u8) bool {
         std.debug.assert(rgba.len >= width * height * 4);
         return cut_video_picture(self, seconds, @intCast(width), @intCast(height), rgba.ptr) == 0;
+    }
+
+    /// `picture` at 16 bits a channel; with `stored`, at the levels the file
+    /// stores, as log curves expect.
+    pub fn picture16(self: *Video, seconds: f64, width: u32, height: u32, rgba: []u16, stored: bool) bool {
+        std.debug.assert(rgba.len >= width * height * 4);
+        return cut_video_picture16(self, seconds, @intCast(width), @intCast(height), rgba.ptr, @intFromBool(stored)) == 0;
     }
 };
 
