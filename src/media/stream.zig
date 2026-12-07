@@ -17,6 +17,30 @@ pub const Video = opaque {
     pub fn close(self: *Video) void {
         cut_video_close(self);
     }
+
+    extern fn cut_video_size(video: *Video, width: *c_int, height: *c_int) void;
+    extern fn cut_video_has_alpha(video: *Video) c_int;
+    extern fn cut_video_picture(video: *Video, seconds: f64, width: c_int, height: c_int, rgba: [*]u8) c_int;
+
+    /// The size of the video's pictures, in pixels.
+    pub fn size(self: *Video) [2]u32 {
+        var w: c_int = 0;
+        var h: c_int = 0;
+        cut_video_size(self, &w, &h);
+        return .{ @intCast(@max(0, w)), @intCast(@max(0, h)) };
+    }
+
+    /// Whether the pictures can have see-through parts.
+    pub fn hasAlpha(self: *Video) bool {
+        return cut_video_has_alpha(self) != 0;
+    }
+
+    /// Renders all of the picture shown at `seconds` at exactly `width` × `height`,
+    /// with its alpha.
+    pub fn picture(self: *Video, seconds: f64, width: u32, height: u32, rgba: []u8) bool {
+        std.debug.assert(rgba.len >= width * height * 4);
+        return cut_video_picture(self, seconds, @intCast(width), @intCast(height), rgba.ptr) == 0;
+    }
 };
 
 extern fn cut_ffmpeg_version() [*:0]const u8;

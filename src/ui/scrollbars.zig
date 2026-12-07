@@ -11,10 +11,10 @@ const settings_window = @import("settings_window.zig");
 const export_panel = @import("export_panel.zig");
 const Scrollbar = ui.Scrollbar;
 
-pub const Id = enum { timeline, bin, recent, shortcuts, layouts, about, exports };
+pub const Id = enum { timeline, bin, recent, shortcuts, layouts, about, exports, inspector };
 
 /// The bars on screen now, topmost first, so a press goes to the one in front.
-fn shown(a: *const App, out: *[3]Id) []Id {
+fn shown(a: *const App, out: *[4]Id) []Id {
     var n: usize = 0;
     if (a.settings_window.open) {
         out[n] = switch (a.settings_window.section) {
@@ -35,7 +35,8 @@ fn shown(a: *const App, out: *[3]Id) []Id {
     }
     out[n] = .timeline;
     out[n + 1] = .bin;
-    return out[0 .. n + 2];
+    out[n + 2] = .inspector;
+    return out[0 .. n + 3];
 }
 
 /// What bar `id` scrolls, or null when it isn't showing.
@@ -52,6 +53,7 @@ fn view(a: *const App, id: Id) ?Scrollbar.View {
         .layouts => .{ .r = settings_window.rect(a, .layouts), .content = settings_window.layoutsHeight(a), .offset = @floatFromInt(settings_window.layoutsOffset(a)) },
         .about => .{ .r = settings_window.rect(a, .about), .content = w.about_height + 16, .offset = @floatFromInt(w.about_scroll) },
         .exports => export_panel.barView(a),
+        .inspector => if (a.shown(.inspector)) .{ .r = draw.inspectorView(a), .content = draw.inspectorContent(a), .offset = @floatFromInt(draw.inspectorOffset(a)) } else null,
     };
 }
 
@@ -64,6 +66,7 @@ pub fn bar(a: *App, id: Id) *Scrollbar {
         .layouts => &a.settings_window.layouts_bar,
         .about => &a.settings_window.about_bar,
         .exports => &a.export_panel.bar,
+        .inspector => &a.inspector_bar,
     };
 }
 
@@ -80,12 +83,13 @@ fn scrollTo(a: *App, id: Id, offset: f32) void {
         .layouts => settings_window.scrollLayoutsTo(a, pixels),
         .about => a.settings_window.about_scroll = pixels,
         .exports => export_panel.scrollTo(a, pixels),
+        .inspector => a.inspector_scroll = pixels,
     }
 }
 
 /// Follows the pointer: bars near it widen. Returns whether any changed.
 pub fn point(a: *App, x: i32, y: i32) bool {
-    var ids: [3]Id = undefined;
+    var ids: [4]Id = undefined;
     var changed = false;
     for (std.enums.values(Id)) |id| {
         const on_screen = std.mem.indexOfScalar(Id, shown(a, &ids), id) != null;
@@ -97,7 +101,7 @@ pub fn point(a: *App, x: i32, y: i32) bool {
 
 /// A press on a bar picks it up and scrolls there. Returns whether it was on one.
 pub fn begin(a: *App, x: i32, y: i32) bool {
-    var ids: [3]Id = undefined;
+    var ids: [4]Id = undefined;
     for (shown(a, &ids)) |id| {
         const v = view(a, id) orelse continue;
         switch (id) {
@@ -127,7 +131,7 @@ pub fn end(a: *App, id: Id) void {
 /// Moves the bars' animations on. Lists advance their own with their scrolling.
 pub fn advance(a: *App, dt: u64, reduced: bool) bool {
     var moving = false;
-    for ([_]Id{ .timeline, .shortcuts, .layouts, .about, .exports }) |id| moving = bar(a, id).advance(dt, reduced) or moving;
+    for ([_]Id{ .timeline, .shortcuts, .layouts, .about, .exports, .inspector }) |id| moving = bar(a, id).advance(dt, reduced) or moving;
     return moving;
 }
 

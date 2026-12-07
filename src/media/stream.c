@@ -9,6 +9,7 @@
 #include <libavutil/audio_fifo.h>
 #include <libavutil/channel_layout.h>
 #include <libavutil/opt.h>
+#include <libavutil/pixdesc.h>
 #include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
 #include <math.h>
@@ -168,10 +169,10 @@ static int render(CutVideo *v, int width, int height, uint8_t *rgba) {
   return 0;
 }
 
-int cut_video_frame(CutVideo *v, double seconds, int width, int height,
-                    uint8_t *rgba) {
+// Makes `v->shown` the frame shown at `seconds`. Returns 0 on success.
+static int show(CutVideo *v, double seconds) {
   if (v->have && seconds >= v->shown_at && seconds < v->shown_until)
-    return render(v, width, height, rgba);
+    return 0;
   // Short jumps forward decode through; anything else seeks.
   if (!v->have || seconds < v->shown_at || seconds > v->shown_until + 2.0) {
     input_seek(&v->in, seconds);
@@ -202,7 +203,41 @@ int cut_video_frame(CutVideo *v, double seconds, int width, int height,
   // Past the end, the last frame stays up.
   if (seconds >= v->shown_until)
     v->shown_until = seconds + 1;
-  return render(v, width, height, rgba);
+  return 0;
+}
+
+int cut_video_frame(CutVideo *v, double seconds, int width, int height,
+                    uint8_t *rgba) {
+  return show(v, seconds) < 0 ? -1 : render(v, width, height, rgba);
+}
+
+void cut_video_size(CutVideo *v, int *width, int *height) {
+  *width = v->in.codec->width;
+  *height = v->in.codec->height;
+}
+
+int cut_video_has_alpha(CutVideo *v) {
+  enum AVPixelFormat format = v->in.codec->pix_fmt;
+  const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(format);
+  // GIFs decode to a palette, whose colors can be see-through.
+  return format == AV_PIX_FMT_PAL8 || (d && (d->flags & AV_PIX_FMT_FLAG_ALPHA));
+}
+
+int cut_video_picture(CutVideo *v, double seconds, int width, int height,
+                      uint8_t *rgba) {
+  if (show(v, seconds) < 0)
+    return -1;
+  AVFrame *f = v->shown;
+  v->sws = sws_getCachedContext(v->sws, f->width, f->height, f->format, width,
+                                height, AV_PIX_FMT_RGBA, SWS_BILINEAR, NULL,
+                                NULL, NULL);
+  if (!v->sws)
+    return -1;
+  uint8_t *planes[4] = {rgba};
+  int strides[4] = {width * 4};
+  sws_scale(v->sws, (const uint8_t *const *)f->data, f->linesize, 0, f->height,
+            planes, strides);
+  return 0;
 }
 
 // --- Audio -------------------------------------------------------------------

@@ -89,12 +89,54 @@ pub fn importRect(a: *const App) Rect {
     return .{ .x = r.x + r.w - 92 - 30, .y = r.y + 6, .w = 84, .h = 28 };
 }
 
+/// The part of the Inspector that scrolls: everything below its title row.
+pub fn inspectorView(a: *const App) Rect {
+    const r = a.view_layout().inspector;
+    return .{ .x = r.x, .y = r.y + 40, .w = r.w, .h = @max(0, r.h - 44) };
+}
+
+/// The top of the Inspector's content, as scrolled.
+fn inspectorTop(a: *const App) i32 {
+    return a.view_layout().inspector.y + 44 - inspectorOffset(a);
+}
+
+/// How far the Inspector is scrolled, kept within its content.
+pub fn inspectorOffset(a: *const App) i32 {
+    const room = inspectorContent(a) - inspectorView(a).h;
+    return std.math.clamp(a.inspector_scroll, 0, @max(0, room));
+}
+
+/// How tall the Inspector's content is, from the top of its view.
+pub fn inspectorContent(a: *const App) i32 {
+    var info = Inspector{};
+    info.fill(a);
+    const details = 4 + 32 + @as(i32, @intCast(info.count)) * 30 + 8;
+    const kind = a.selectedClipKind() orelse return details;
+    if (info.mode != .clip) return details;
+    const properties: i32 = @intCast(model.Property.of(kind).len);
+    return details + 32 + speed_rows_height + 70 + properties * 56 - 20;
+}
+
+/// Scrolls the Inspector so the focused property's slider shows.
+pub fn revealProperty(a: *App) void {
+    var info = Inspector{};
+    info.fill(a);
+    const r = propertySliderRect(a, info.count, a.inspector_property);
+    const v = inspectorView(a);
+    // The property's name sits above its slider.
+    const top = r.y - 26;
+    const bottom = r.y + r.h + 8;
+    if (top < v.y) a.inspector_scroll = inspectorOffset(a) - (v.y - top);
+    if (bottom > v.y + v.h) a.inspector_scroll = inspectorOffset(a) + bottom - (v.y + v.h);
+    a.inspector_bar.show();
+}
+
 /// The Inspector's speed buttons for the selected clip, below its `entries` details.
 pub fn speedRect(a: *const App, entries: usize, i: usize) Rect {
     const r = a.view_layout().inspector;
     const per_row = 5;
     const w = @divTrunc(r.w - 28 - (per_row - 1) * 6, per_row);
-    const top = r.y + 44 + 32 + @as(i32, @intCast(entries)) * 30 + 40;
+    const top = inspectorTop(a) + 32 + @as(i32, @intCast(entries)) * 30 + 40;
     return .{ .x = r.x + 14 + @as(i32, @intCast(i % per_row)) * (w + 6), .y = top + @as(i32, @intCast(i / per_row)) * 38, .w = w, .h = 32 };
 }
 
@@ -471,13 +513,25 @@ pub const Inspector = struct {
 fn drawInspector(a: *const App, c: Canvas) void {
     const t = a.theme;
     const r = a.view_layout().inspector;
-    const body = Rect{ .x = r.x + 14, .y = r.y + 44, .w = r.w - 28, .h = r.h - 52 };
     var info = Inspector{};
     info.fill(a);
     if (info.mode == .empty) {
+        const body = Rect{ .x = r.x + 14, .y = r.y + 44, .w = r.w - 28, .h = r.h - 52 };
         (ui.Empty{ .title = "Nothing selected", .description = "Select a file, a track, or a clip." }).draw(c, body, t);
         return;
     }
+    const view = inspectorView(a);
+    // Focus rings around the controls reach past their edges.
+    const scrolled = c.clipTo(.{ .x = view.x, .y = view.y, .w = view.w, .h = view.h });
+    defer scrolled.unclip(c);
+    drawInspectorContent(a, scrolled, info);
+    scrollbars.drawBar(a, scrolled, .inspector);
+}
+
+fn drawInspectorContent(a: *const App, c: Canvas, info: Inspector) void {
+    const t = a.theme;
+    const r = a.view_layout().inspector;
+    const body = Rect{ .x = r.x + 14, .y = inspectorTop(a), .w = r.w - 28, .h = inspectorContent(a) };
     c.text(body.x, body.y, info.title, t.ink);
     if (info.subtitle.len > 0) c.text(body.x, body.y + 30, info.subtitle, if (std.mem.eql(u8, info.subtitle, "Can't read this file")) t.error_ink else t.muted);
     (ui.PropertyList{ .entries = info.entries[0..info.count] }).draw(c, .{ .x = body.x, .y = body.y + 32, .w = body.w, .h = body.h - 32 }, t);
@@ -513,7 +567,7 @@ fn drawClipProperties(a: *const App, c: Canvas, entries: usize) void {
         const r = propertySliderRect(a, entries, i);
         const value = a.inspectedValue(property) orelse continue;
         var buffer: [16]u8 = undefined;
-        const text = app_mod.formatValue(&buffer, property, value);
+        const text = app_mod.formatValue(&buffer, property, value, a.frameSize());
         c.typeAt(r.x + 10, r.y - 18, property.label(), t.ink, 13, false);
         c.typeAt(r.x + r.w - 10 - @divTrunc(c.measure(text) * 13, 14), r.y - 18, text, t.muted, 13, false);
         const range = property.range();
@@ -526,7 +580,7 @@ fn drawClipProperties(a: *const App, c: Canvas, entries: usize) void {
 /// `entries` details.
 pub fn propertySliderRect(a: *const App, entries: usize, i: usize) Rect {
     const r = a.view_layout().inspector;
-    const top = r.y + 44 + 32 + @as(i32, @intCast(entries)) * 30 + 40 + speed_rows_height + 70;
+    const top = inspectorTop(a) + 32 + @as(i32, @intCast(entries)) * 30 + 40 + speed_rows_height + 70;
     return .{ .x = r.x + 4, .y = top + @as(i32, @intCast(i)) * 56, .w = r.w - 8, .h = 28 };
 }
 
@@ -672,7 +726,7 @@ fn drawProperties(a: *const App, c: Canvas, r: Rect, timeline: *const model.Time
         if (track.clipAt(a.playhead)) |ci| {
             const value = track.clips.items[ci].value(property, @floatFromInt(track.sourceFrame(ci, a.playhead)));
             var buffer: [16]u8 = undefined;
-            c.typeAt(head.x + 10, head.y + 20, app_mod.formatValue(&buffer, property, value), t.ink, 12, false);
+            c.typeAt(head.x + 10, head.y + 20, app_mod.formatValue(&buffer, property, value, a.frameSize()), t.ink, 12, false);
         }
         const body = Rect{ .x = lanes.x, .y = lane.y, .w = lanes.w, .h = lane.h };
         c.rounded(body, 6, ui.blend(t.panel, t.background, 0.2));

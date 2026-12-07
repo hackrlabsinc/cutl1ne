@@ -348,7 +348,7 @@ fn runEditor(args: []const [:0]const u8, capture: bool, smoke: bool) !u8 {
             } else if (app.selectedClipKind()) |kind| {
                 const properties = model.Property.of(kind);
                 const i = accessibility.ids.index(set.id);
-                if (i < properties.len) app.setProperty(properties[i], @floatCast(set.value / 100));
+                if (i < properties.len) app.setProperty(properties[i], properties[i].fromDisplay(@floatCast(set.value), app.frameSize()));
             }
             accessibility.pending_value = null;
             dirty = true;
@@ -651,8 +651,14 @@ fn keyInProject(app: *App, code: s.SDL_Keycode, shift: bool) bool {
             // With a clip selected, Up and Down choose one of its properties and Left
             // and Right change it.
             .inspector => if (app.selectedClipKind()) |kind| switch (code) {
-                s.SDLK_UP => app.inspector_property -|= 1,
-                s.SDLK_DOWN => app.inspector_property = @min(app.inspector_property + 1, model.Property.of(kind).len - 1),
+                s.SDLK_UP => {
+                    app.inspector_property -|= 1;
+                    draw.revealProperty(app);
+                },
+                s.SDLK_DOWN => {
+                    app.inspector_property = @min(app.inspector_property + 1, model.Property.of(kind).len - 1);
+                    draw.revealProperty(app);
+                },
                 s.SDLK_LEFT, s.SDLK_RIGHT => app.stepProperty(code == s.SDLK_RIGHT, shift),
                 else => return false,
             } else return false,
@@ -722,15 +728,16 @@ fn press(app: *App, x: i32, y: i32, clicks: u8) void {
         app.drag = .{ .panel = .{ .panel = layout.panel(region), .x = x, .y = y, .moving = false } };
         return;
     }
-    // The selected clip's property sliders in the Inspector.
-    if (app.selectedClipKind()) |kind| for (model.Property.of(kind), 0..) |property, i| {
+    // The selected clip's property sliders in the Inspector, where they're scrolled into view.
+    const in_inspector = draw.inspectorView(app).contains(x, y);
+    if (in_inspector) if (app.selectedClipKind()) |kind| for (model.Property.of(kind), 0..) |property, i| {
         const r = inspectorSlider(app, property);
         if (!r.contains(x, y)) continue;
         app.inspector_property = i;
         app.beginSlider(property, draw.sliderValue(r, property, x));
         return;
     };
-    if (app.selectedClipKind() != null) {
+    if (in_inspector and app.selectedClipKind() != null) {
         var info = draw.Inspector{};
         info.fill(app);
         for (app_mod.speeds, 0..) |speed, i| if (draw.speedRect(app, info.count, i).contains(x, y)) {
@@ -1172,6 +1179,10 @@ fn handle(app: *App, event: *s.SDL_Event) bool {
             const r = app.view_layout().timeline;
             if (draw.binRect(app).contains(x, y)) {
                 app.bin.wheel(draw.binRect(app), event.wheel.y);
+            } else if (draw.inspectorView(app).contains(x, y)) {
+                app.inspector_scroll = draw.inspectorOffset(app) - @as(i32, @intFromFloat(event.wheel.y * 40));
+                app.inspector_scroll = draw.inspectorOffset(app);
+                app.inspector_bar.show();
             } else if (r.contains(x, y)) {
                 const mods = s.SDL_GetModState();
                 if (mods & s.SDL_KMOD_CTRL != 0) {
@@ -1239,6 +1250,7 @@ test {
     _ = @import("project/edit.zig");
     _ = @import("media/stream.zig");
     _ = @import("render/compose.zig");
+    _ = @import("render/place.zig");
     _ = @import("project/document.zig");
     _ = @import("project/recent.zig");
     _ = @import("media/filmstrip.zig");

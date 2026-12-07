@@ -36,13 +36,15 @@ pub fn propertyIndex(kind: model.Kind, property: model.Property) usize {
     return std.mem.indexOfScalar(model.Property, model.Property.of(kind), property) orelse 0;
 }
 
-/// A property value for people: volume and opacity as percentages, brightness
-/// as a signed change.
-pub fn formatValue(buffer: []u8, property: model.Property, v: f32) []const u8 {
-    const percent: i32 = @intFromFloat(@round(v * 100));
-    return switch (property) {
-        .volume, .opacity => std.fmt.bufPrint(buffer, "{d}%", .{percent}),
-        .brightness => if (percent > 0) std.fmt.bufPrint(buffer, "+{d}%", .{percent}) else std.fmt.bufPrint(buffer, "{d}%", .{percent}),
+/// A property value for people, in a frame `size` pixels wide and high: a
+/// percentage, a signed change, pixels, or degrees.
+pub fn formatValue(buffer: []u8, property: model.Property, v: f32, size: [2]u32) []const u8 {
+    const shown: i32 = @intFromFloat(@round(property.display(v, size)));
+    const sign = if (shown > 0 and property.unit() != .percent) "+" else "";
+    return switch (property.unit()) {
+        .percent, .change => std.fmt.bufPrint(buffer, "{s}{d}%", .{ sign, shown }),
+        .pixels_across, .pixels_down => std.fmt.bufPrint(buffer, "{s}{d} px", .{ sign, shown }),
+        .degrees => std.fmt.bufPrint(buffer, "{s}{d}°", .{ sign, shown }),
     } catch "";
 }
 
@@ -254,6 +256,9 @@ pub const App = struct {
     pointer: [2]i32 = .{ -1, -1 },
     /// The timeline's tracks scroll with this when they don't all fit.
     timeline_bar: ui.Scrollbar = .{},
+    /// How far the Inspector's details and controls are scrolled, and its bar.
+    inspector_scroll: i32 = 0,
+    inspector_bar: ui.Scrollbar = .{},
     /// The name of the header button the pointer rests on, shown after a moment.
     tip: ui.HoverIntent = .{},
     tip_for: ?Control = null,
@@ -929,6 +934,12 @@ pub const App = struct {
         return clip.from;
     }
 
+    /// The project's frame, in pixels, for showing positions.
+    pub fn frameSize(self: *const App) [2]u32 {
+        const p = self.currentProject() orelse return .{ 1920, 1080 };
+        return .{ p.width, p.height };
+    }
+
     /// The selected clip's value of `property`, as the Inspector shows it.
     pub fn inspectedValue(self: *const App, property: model.Property) ?f32 {
         const t = self.timeline() orelse return null;
@@ -972,7 +983,7 @@ pub const App = struct {
         const properties = model.Property.of(kind);
         const property = properties[@min(self.inspector_property, properties.len - 1)];
         const current = self.inspectedValue(property) orelse return;
-        const step: f32 = if (fine) 0.01 else 0.05;
+        const step = property.step(fine, self.frameSize());
         self.setProperty(property, current + if (up) step else -step);
     }
 
@@ -993,7 +1004,7 @@ pub const App = struct {
     /// Shows a property's value in the header, as it's dragged.
     fn sayValue(self: *App, property: model.Property, v: f32) void {
         var buffer: [16]u8 = undefined;
-        self.say(false, "{s} {s}", .{ property.label(), formatValue(&buffer, property, v) });
+        self.say(false, "{s} {s}", .{ property.label(), formatValue(&buffer, property, v, self.frameSize()) });
     }
 
     pub fn beginDraft(self: *App) bool {

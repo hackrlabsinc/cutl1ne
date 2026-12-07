@@ -296,11 +296,19 @@ pub const Accessibility = struct {
             var name: [160]u8 = undefined;
             _ = b.node(panel, .{ .name = ui.PropertyList.entryName(entry, &name), .role = .label, .disabled = false, .focused = false }, 0);
         }
-        // The selected clip's properties, in percent: Volume 0 to 200, Brightness -100 to 100.
+        // The selected clip's properties, as people read them: Volume 0 to 200%, Position X in pixels, Rotation in degrees.
         if (info.mode == .clip) if (app.selectedClipKind()) |kind| for (model.Property.of(kind), 0..) |property, i| {
             const range = property.range();
             const value = app.inspectedValue(property) orelse continue;
-            const slider = ui.AccessibleNode{ .name = property.label(), .role = .slider, .disabled = false, .focused = kb and app.focus == .inspector and app.inspector_property == i, .range = .{ .min = range[0] * 100, .max = range[1] * 100, .value = @round(value * 100) }, .increment = 5 };
+            const size = app.frameSize();
+            const slider = ui.AccessibleNode{
+                .name = property.label(),
+                .role = .slider,
+                .disabled = false,
+                .focused = kb and app.focus == .inspector and app.inspector_property == i,
+                .range = .{ .min = property.display(range[0], size), .max = property.display(range[1], size), .value = @round(property.display(value, size)) },
+                .increment = property.display(property.step(false, size), size),
+            };
             _ = b.node(panel, slider, ids.of(.property, i));
         };
         if (info.mode == .clip) for (app_mod.speeds, 0..) |speed, i| {

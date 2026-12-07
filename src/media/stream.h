@@ -10,6 +10,13 @@ CutVideo *cut_video_open(const char *path);
 // elsewhere seeks first. Returns 0 on success.
 int cut_video_frame(CutVideo *video, double seconds, int width, int height,
                     uint8_t *rgba);
+// The size of the video's pictures, and whether they have see-through parts.
+void cut_video_size(CutVideo *video, int *width, int *height);
+int cut_video_has_alpha(CutVideo *video);
+// Decodes the frame shown at `seconds` and scales all of it to exactly
+// `width` x `height` RGBA, keeping its alpha. Returns 0 on success.
+int cut_video_picture(CutVideo *video, double seconds, int width, int height,
+                      uint8_t *rgba);
 void cut_video_close(CutVideo *video);
 
 // Audio comes out as interleaved stereo float at the requested sample rate.

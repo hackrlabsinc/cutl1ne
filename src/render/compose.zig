@@ -5,6 +5,7 @@ const std = @import("std");
 const model = @import("../timeline/model.zig");
 const stream = @import("../media/stream.zig");
 const project = @import("../project/project.zig");
+const Placement = @import("place.zig").Placement;
 
 /// What a render needs from a project, copied so a thread can keep rendering
 /// while the editor changes the original.
@@ -97,71 +98,110 @@ pub const Sources = struct {
     }
 
     /// Renders timeline frame `t` into `rgba`, `width` × `height`: the video
-    /// clips at that time, each fitted inside the frame, with later tracks over
-    /// earlier ones as V2 covers V1. A clip below full opacity lets the tracks
-    /// under it show through. Returns whether any clip showed.
+    /// clips at that time, each placed as its properties say, with later tracks
+    /// over earlier ones as V2 covers V1. Where pictures are see-through, or
+    /// don't fill the frame, what's under them shows. Returns whether any clip showed.
     pub fn frame(self: *Sources, snapshot: *const Snapshot, t: i64, width: u32, height: u32, rgba: []u8) bool {
         const pixels = rgba[0 .. width * height * 4];
         const tracks = snapshot.timeline.tracks.items;
-        // The lowest layer that can show: the first opaque one from the top, or
-        // else the lowest of all.
-        var bottom: ?usize = null;
+        const size = [2]f32{ @floatFromInt(width), @floatFromInt(height) };
+        // Layers under the first, from the top, that covers the whole frame
+        // don't show, and nor does the black behind them.
+        var lowest: usize = 0;
+        var covered = false;
         var i = tracks.len;
         while (i > 0) {
             i -= 1;
-            const layer = layerAt(snapshot, i, t) orelse continue;
-            bottom = i;
-            if (layer.opacity >= 1) break;
+            const layer = self.layerAt(snapshot, i, t, size) orelse continue;
+            if (layer.covers(size)) {
+                lowest = i;
+                covered = true;
+                break;
+            }
         }
-        const lowest = bottom orelse {
-            black(pixels);
-            return false;
-        };
+        if (!covered) black(pixels);
         var shown = false;
-        var started = false;
         for (lowest..tracks.len) |ti| {
-            const layer = layerAt(snapshot, ti, t) orelse continue;
-            // An opaque bottom layer goes straight into the frame.
-            if (!started and layer.opacity >= 1) {
-                started = true;
-                shown = self.render(snapshot, layer, width, height, pixels);
-                if (!shown) black(pixels);
-                brighten(pixels, layer.brightness);
-                continue;
-            }
-            if (!started) {
-                started = true;
-                black(pixels);
-            }
-            if (self.layer.len < pixels.len) {
-                self.allocator.free(self.layer);
-                self.layer = self.allocator.alloc(u8, pixels.len) catch return shown;
-            }
-            const scratch = self.layer[0..pixels.len];
-            if (!self.render(snapshot, layer, width, height, scratch)) continue;
-            brighten(scratch, layer.brightness);
-            blend(pixels, scratch, layer.opacity);
-            shown = true;
+            const layer = self.layerAt(snapshot, ti, t, size) orelse continue;
+            if (self.draw(snapshot, layer, width, height, pixels)) shown = true;
         }
         return shown;
     }
 
-    /// Track `ti`'s picture at timeline frame `t`, if it has a visible one.
-    fn layerAt(snapshot: *const Snapshot, ti: usize, t: i64) ?Layer {
+    /// Track `ti`'s picture at timeline frame `t` in a frame `size` pixels big,
+    /// if it has a visible one.
+    fn layerAt(self: *Sources, snapshot: *const Snapshot, ti: usize, t: i64, size: [2]f32) ?Layer {
         const track = snapshot.timeline.tracks.items[ti];
         if (track.kind != .video) return null;
         const ci = track.clipAt(t) orelse return null;
         const source = track.sourceFrame(ci, t);
         const clip = &track.clips.items[ci];
-        const layer = Layer{ .track = ti, .media = clip.media, .source = source, .opacity = clip.value(.opacity, @floatFromInt(source)), .brightness = clip.value(.brightness, @floatFromInt(source)) };
-        return if (layer.opacity > 0) layer else null;
+        const at: f64 = @floatFromInt(source);
+        const opacity = clip.value(.opacity, at);
+        if (opacity <= 0) return null;
+        const reader = self.video(snapshot, clip.media, ti) orelse return null;
+        const picture = reader.size();
+        const placement = Placement.ofClip(size, .{ @floatFromInt(picture[0]), @floatFromInt(picture[1]) }, clip, at);
+        if (placement.size[0] < 0.5 or placement.size[1] < 0.5) return null;
+        return .{
+            .reader = reader,
+            .seconds = snapshot.rate.seconds(source),
+            .picture = picture,
+            .placement = placement,
+            .opacity = opacity,
+            .color = .{ .brightness = clip.value(.brightness, at), .contrast = clip.value(.contrast, at), .saturation = clip.value(.saturation, at) },
+        };
     }
 
-    const Layer = struct { track: usize, media: u32, source: i64, opacity: f32, brightness: f32 };
+    const Layer = struct {
+        reader: *stream.Video,
+        seconds: f64,
+        /// The source picture's size in pixels.
+        picture: [2]u32,
+        placement: Placement,
+        opacity: f32,
+        color: Color,
 
-    fn render(self: *Sources, snapshot: *const Snapshot, layer: Layer, width: u32, height: u32, pixels: []u8) bool {
-        const reader = self.video(snapshot, layer.media, layer.track) orelse return false;
-        return reader.frame(snapshot.rate.seconds(layer.source), width, height, pixels);
+        /// Whether nothing under the layer shows through it in a frame `size` pixels big.
+        fn covers(self: Layer, size: [2]f32) bool {
+            if (self.opacity < 1 or self.placement.turned() or self.reader.hasAlpha()) return false;
+            const box = self.placement.bounds();
+            return box[0] <= 0.5 and box[1] <= 0.5 and box[2] >= size[0] - 0.5 and box[3] >= size[1] - 0.5;
+        }
+    };
+
+    /// Draws `layer` over `pixels`. The picture is decoded at the size it shows,
+    /// or at its own size when shown bigger, so a zoomed-in picture costs no
+    /// more than its source.
+    fn draw(self: *Sources, snapshot: *const Snapshot, layer: Layer, width: u32, height: u32, pixels: []u8) bool {
+        _ = snapshot;
+        const p = layer.placement;
+        const shrink = @min(1, p.size[0] / @as(f32, @floatFromInt(@max(1, layer.picture[0]))));
+        const w: u32 = @max(1, @as(u32, @intFromFloat(@round(@as(f32, @floatFromInt(layer.picture[0])) * shrink))));
+        const h: u32 = @max(1, @as(u32, @intFromFloat(@round(@as(f32, @floatFromInt(layer.picture[1])) * shrink))));
+        const needed = w * h * 4;
+        if (self.layer.len < needed) {
+            self.allocator.free(self.layer);
+            self.layer = self.allocator.alloc(u8, needed) catch {
+                self.layer = &.{};
+                return false;
+            };
+        }
+        const picture = self.layer[0..needed];
+        if (!layer.reader.picture(layer.seconds, w, h, picture)) return false;
+        adjust(picture, layer.color);
+        const target = Image{ .pixels = pixels, .width = width, .height = height };
+        const source = Image{ .pixels = picture, .width = w, .height = h };
+        // Upright at its decoded size, the picture copies straight across.
+        const exact = @abs(p.size[0] - @as(f32, @floatFromInt(w))) < 0.5 and @abs(p.size[1] - @as(f32, @floatFromInt(h))) < 0.5;
+        if (!p.turned() and exact) {
+            const x: i32 = @intFromFloat(@round(p.center[0] - p.size[0] / 2));
+            const y: i32 = @intFromFloat(@round(p.center[1] - p.size[1] / 2));
+            place(target, source, x, y, layer.opacity, !layer.reader.hasAlpha());
+        } else {
+            transform(target, source, p, layer.opacity);
+        }
+        return true;
     }
 
     /// Mixes every audio track over `out.len / 2` stereo frames starting at
@@ -229,60 +269,276 @@ fn applyVolume(samples: []f32, clip: *const model.Clip, rate: model.Rate, source
     }
 }
 
-const lanes = 64;
-const Bytes = @Vector(lanes, u8);
-const Wide = @Vector(lanes, u16);
+/// A picture's color changes, each from -1 to 1, 0 leaving it as it is.
+pub const Color = struct {
+    brightness: f32 = 0,
+    contrast: f32 = 0,
+    saturation: f32 = 0,
+};
 
-/// Brightens toward white, or darkens toward black, by `amount` from -1 to 1.
-/// Works on whole vectors of bytes; alpha bytes change too, which the frame
-/// doesn't use.
-fn brighten(rgba: []u8, amount: f32) void {
-    if (amount == 0) return;
-    const scale: u16 = @intFromFloat(@round(@abs(amount) * 256));
-    const k: Wide = @splat(scale);
-    const full: Wide = @splat(256);
-    const white: Wide = @splat(255);
+/// Applies `color` to RGBA pixels, leaving alpha as it is. Brightness,
+/// contrast, and saturation are each a straight-line change of the color
+/// channels, so together they're one matrix and offset, applied to sixteen
+/// pixels at a time.
+fn adjust(rgba: []u8, color: Color) void {
+    if (color.brightness == 0 and color.contrast == 0 and color.saturation == 0) return;
+    const m = matrixOf(color);
+    const group = 16;
+    const R = @Vector(group, i32);
     var i: usize = 0;
-    while (i + lanes <= rgba.len) : (i += lanes) {
-        const v: Wide = rgba[i..][0..lanes].*;
-        const out = if (amount > 0) v + (((white - v) * k) >> @splat(8)) else (v * (full - k)) >> @splat(8);
-        const narrow: Bytes = @truncate(out);
-        rgba[i..][0..lanes].* = narrow;
+    while (i + group * 4 <= rgba.len) : (i += group * 4) {
+        const bytes: @Vector(group * 4, u8) = rgba[i..][0 .. group * 4].*;
+        const channels = [3]R{ channel(bytes, 0), channel(bytes, 1), channel(bytes, 2) };
+        var out: [3]@Vector(group, u8) = undefined;
+        for (0..3) |c| {
+            var v: R = @splat(m.offset[c]);
+            for (0..3) |k| v += channels[k] * @as(R, @splat(m.scale[c][k]));
+            v = std.math.clamp(v >> @splat(fraction_bits), @as(R, @splat(0)), @as(R, @splat(255)));
+            out[c] = @intCast(v);
+        }
+        var result: [group * 4]u8 = undefined;
+        inline for (0..group) |p| {
+            result[p * 4] = out[0][p];
+            result[p * 4 + 1] = out[1][p];
+            result[p * 4 + 2] = out[2][p];
+            result[p * 4 + 3] = bytes[p * 4 + 3];
+        }
+        rgba[i..][0 .. group * 4].* = result;
     }
-    for (rgba[i..]) |*b| {
-        const v: u16 = b.*;
-        b.* = @truncate(if (amount > 0) v + (((255 - v) * scale) >> 8) else (v * (256 - scale)) >> 8);
+    while (i + 4 <= rgba.len) : (i += 4) {
+        const in = [3]i32{ rgba[i], rgba[i + 1], rgba[i + 2] };
+        for (0..3) |c| {
+            var v = m.offset[c];
+            for (0..3) |k| v += in[k] * m.scale[c][k];
+            rgba[i + c] = @intCast(std.math.clamp(v >> fraction_bits, 0, 255));
+        }
     }
 }
 
-/// Lays `layer` over `base` at `opacity` from 0 to 1.
-fn blend(base: []u8, layer: []const u8, opacity: f32) void {
-    const a: u16 = @intFromFloat(@round(std.math.clamp(opacity, 0, 1) * 256));
-    const k: Wide = @splat(a);
-    const rest: Wide = @splat(256 - a);
-    var i: usize = 0;
-    while (i + lanes <= base.len) : (i += lanes) {
-        const under: Wide = base[i..][0..lanes].*;
-        const over: Wide = layer[i..][0..lanes].*;
-        const mixed: Bytes = @truncate((under * rest + over * k) >> @splat(8));
-        base[i..][0..lanes].* = mixed;
-    }
-    for (base[i..], layer[i..]) |*b, l| b.* = @truncate((@as(u16, b.*) * (256 - a) + @as(u16, l) * a) >> 8);
+/// Channel `c` of sixteen RGBA pixels, widened.
+inline fn channel(bytes: @Vector(64, u8), comptime c: usize) @Vector(16, i32) {
+    const mask = comptime blk: {
+        var m: [16]i32 = undefined;
+        for (&m, 0..) |*x, p| x.* = @intCast(p * 4 + c);
+        break :blk m;
+    };
+    const picked: @Vector(16, u8) = @shuffle(u8, bytes, undefined, mask);
+    return picked;
 }
 
-test "brightness and opacity mix pixels as expected" {
-    var pixels: [160]u8 = undefined;
-    for (0..40) |i| pixels[i * 4 ..][0..4].* = .{ 0, 100, 200, 255 };
-    brighten(&pixels, 0.5);
-    try std.testing.expectEqualSlices(u8, &.{ 127, 177, 227, 255 }, pixels[0..4]);
-    try std.testing.expectEqualSlices(u8, &.{ 127, 177, 227, 255 }, pixels[156..160]);
-    brighten(&pixels, -1);
-    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, pixels[0..4]);
-    var base: [130]u8 = @splat(200);
-    const top: [130]u8 = @splat(0);
-    blend(&base, &top, 0.25);
-    try std.testing.expectEqual(@as(u8, 150), base[0]);
-    try std.testing.expectEqual(@as(u8, 150), base[129]);
+const fraction_bits = 12;
+
+/// A color change as fixed point: each channel becomes `offset` plus the old
+/// channels times `scale`, all over 2^12.
+const Matrix = struct { scale: [3][3]i32, offset: [3]i32 };
+
+fn matrixOf(color: Color) Matrix {
+    // In floating point: brightness, then contrast about middle gray, then
+    // saturation about each pixel's gray.
+    var scale = [3][3]f32{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } };
+    var offset = [3]f32{ 0, 0, 0 };
+    const b = std.math.clamp(color.brightness, -1, 1);
+    for (0..3) |c| {
+        scale[c][c] = 1 - @abs(b);
+        offset[c] = if (b > 0) 255 * b else 0;
+    }
+    const k = 1 + color.contrast;
+    for (0..3) |c| {
+        for (0..3) |j| scale[c][j] *= k;
+        offset[c] = (offset[c] - 128) * k + 128;
+    }
+    const sat = 1 + color.saturation;
+    const gray = [3]f32{ 0.2126, 0.7152, 0.0722 };
+    var mixed: [3][3]f32 = undefined;
+    var mixed_offset: [3]f32 = undefined;
+    for (0..3) |c| {
+        // out = gray(in) + (in - gray(in)) * sat = sat * in + (1 - sat) * gray(in)
+        for (0..3) |j| {
+            var g: f32 = 0;
+            for (0..3) |n| g += gray[n] * scale[n][j];
+            mixed[c][j] = sat * scale[c][j] + (1 - sat) * g;
+        }
+        var g_offset: f32 = 0;
+        for (0..3) |n| g_offset += gray[n] * offset[n];
+        mixed_offset[c] = sat * offset[c] + (1 - sat) * g_offset;
+    }
+    var m: Matrix = undefined;
+    const one: f32 = 1 << fraction_bits;
+    for (0..3) |c| {
+        for (0..3) |j| m.scale[c][j] = @intFromFloat(@round(mixed[c][j] * one));
+        // Half a step rounds to nearest when shifted down.
+        m.offset[c] = @intFromFloat(@round(mixed_offset[c] * one + one / 2));
+    }
+    return m;
+}
+
+/// RGBA pixels, row after row.
+const Image = struct {
+    pixels: []u8,
+    width: u32,
+    height: u32,
+
+    fn row(self: Image, y: usize) []u8 {
+        const stride = self.width * 4;
+        return self.pixels[y * stride ..][0..stride];
+    }
+};
+
+/// Lays one pixel over another: `over`'s color at its alpha times `opacity`,
+/// in 0 to 256.
+inline fn lay(under: *[4]u8, over: [4]u8, opacity: u32) void {
+    // Alpha 255 counts as 256, so opaque pixels replace exactly.
+    const alpha: u32 = over[3];
+    const a = ((alpha + (alpha >> 7)) * opacity) >> 8;
+    if (a == 0) return;
+    for (0..3) |k| {
+        const u: u32 = under[k];
+        under[k] = @intCast((u * (256 - a) + @as(u32, over[k]) * a) >> 8);
+    }
+}
+
+/// Lays `source` over `target` with its top left at (x, y), at `opacity` from
+/// 0 to 1. A `solid` source has no see-through pixels.
+fn place(target: Image, source: Image, x: i32, y: i32, opacity: f32, solid: bool) void {
+    const o: u32 = @intFromFloat(@round(std.math.clamp(opacity, 0, 1) * 256));
+    const x0: i32 = @max(0, x);
+    const y0: i32 = @max(0, y);
+    const x1: i32 = @min(@as(i32, @intCast(target.width)), x + @as(i32, @intCast(source.width)));
+    const y1: i32 = @min(@as(i32, @intCast(target.height)), y + @as(i32, @intCast(source.height)));
+    if (x1 <= x0 or y1 <= y0) return;
+    var ty = y0;
+    while (ty < y1) : (ty += 1) {
+        const under = target.row(@intCast(ty))[@as(usize, @intCast(x0)) * 4 .. @as(usize, @intCast(x1)) * 4];
+        const over = source.row(@intCast(ty - y))[@as(usize, @intCast(x0 - x)) * 4 ..][0..under.len];
+        // A solid picture at full opacity copies as it is.
+        if (o == 256 and solid) {
+            @memcpy(under, over);
+            continue;
+        }
+        var i: usize = 0;
+        while (i < under.len) : (i += 4) lay(under[i..][0..4], over[i..][0..4].*, o);
+    }
+}
+
+/// Lays `source` over `target` where `placement` puts it, turned or scaled,
+/// at `opacity`. Each pixel blends the four source pixels around its center,
+/// in fixed point. Where any of them is see-through, they're weighted by
+/// alpha, so edges fade out smoothly instead of darkening.
+fn transform(target: Image, source: Image, placement: Placement, opacity: f32) void {
+    const o: u32 = @intFromFloat(@round(std.math.clamp(opacity, 0, 1) * 256));
+    const box = placement.bounds();
+    const x0: i32 = @max(0, @as(i32, @intFromFloat(@floor(box[0]))));
+    const y0: i32 = @max(0, @as(i32, @intFromFloat(@floor(box[1]))));
+    const x1: i32 = @min(@as(i32, @intCast(target.width)), @as(i32, @intFromFloat(@ceil(box[2]))));
+    const y1: i32 = @min(@as(i32, @intCast(target.height)), @as(i32, @intFromFloat(@ceil(box[3]))));
+    if (x1 <= x0 or y1 <= y0 or o == 0) return;
+    const sw: f32 = @floatFromInt(source.width);
+    const sh: f32 = @floatFromInt(source.height);
+    const w: i32 = @intCast(source.width);
+    const h: i32 = @intCast(source.height);
+    // Source pixels per frame pixel, along the picture's own axes.
+    const kx = sw / placement.size[0];
+    const ky = sh / placement.size[1];
+    const angle = std.math.degreesToRadians(placement.rotation);
+    // Source positions in 16.16 fixed point; one frame pixel right steps by these.
+    const one: f32 = 65536;
+    const step_u: i32 = @intFromFloat(@round(@cos(angle) * kx * one));
+    const step_v: i32 = @intFromFloat(@round(-@sin(angle) * ky * one));
+    const Px = @Vector(4, u32);
+    var ty = y0;
+    while (ty < y1) : (ty += 1) {
+        const start = placement.toLocal(.{ @as(f32, @floatFromInt(x0)) + 0.5, @as(f32, @floatFromInt(ty)) + 0.5 });
+        var u: i32 = @intFromFloat(@round((start[0] * kx + sw / 2 - 0.5) * one));
+        var v: i32 = @intFromFloat(@round((start[1] * ky + sh / 2 - 0.5) * one));
+        const row = target.row(@intCast(ty));
+        var tx = x0;
+        while (tx < x1) : ({
+            tx += 1;
+            u +%= step_u;
+            v +%= step_v;
+        }) {
+            const iu = u >> 16;
+            const iv = v >> 16;
+            if (iu < -1 or iv < -1 or iu >= w or iv >= h) continue;
+            const wu: u32 = @intCast((u >> 8) & 255);
+            const wv: u32 = @intCast((v >> 8) & 255);
+            const inside = iu >= 0 and iv >= 0 and iu + 1 < w and iv + 1 < h;
+            const texel = struct {
+                inline fn at(img: Image, x: i32, y: i32, all_in: bool, img_w: i32, img_h: i32) Px {
+                    if (!all_in and (x < 0 or y < 0 or x >= img_w or y >= img_h)) return @splat(0);
+                    const p = img.row(@intCast(y))[@as(usize, @intCast(x)) * 4 ..][0..4].*;
+                    return @as(@Vector(4, u8), p);
+                }
+            };
+            const p00 = texel.at(source, iu, iv, inside, w, h);
+            const p10 = texel.at(source, iu + 1, iv, inside, w, h);
+            const p01 = texel.at(source, iu, iv + 1, inside, w, h);
+            const p11 = texel.at(source, iu + 1, iv + 1, inside, w, h);
+            // Weights out of 65536.
+            const w00: u32 = (256 - wu) * (256 - wv);
+            const w10: u32 = wu * (256 - wv);
+            const w01: u32 = (256 - wu) * wv;
+            const w11: u32 = wu * wv;
+            const under: *[4]u8 = row[@as(usize, @intCast(tx)) * 4 ..][0..4];
+            const solid_texels = p00[3] & p10[3] & p01[3] & p11[3] == 255;
+            if (solid_texels) {
+                const mixed = (p00 * @as(Px, @splat(w00)) + p10 * @as(Px, @splat(w10)) + p01 * @as(Px, @splat(w01)) + p11 * @as(Px, @splat(w11))) >> @splat(16);
+                const c: @Vector(4, u8) = @intCast(@min(mixed, @as(Px, @splat(255))));
+                if (o == 256) {
+                    under[0..3].* = .{ c[0], c[1], c[2] };
+                } else {
+                    lay(under, .{ c[0], c[1], c[2], 255 }, o);
+                }
+                continue;
+            }
+            // Weighted by alpha: color times alpha, then divided back out.
+            const Wide4 = @Vector(4, u64);
+            var acc: Wide4 = @splat(0);
+            var alpha: u64 = 0;
+            inline for (.{ .{ p00, w00 }, .{ p10, w10 }, .{ p01, w01 }, .{ p11, w11 } }) |pair| {
+                const a: u64 = @as(u64, pair[0][3]) * pair[1];
+                acc += @as(Wide4, pair[0]) * @as(Wide4, @splat(a));
+                alpha += a;
+            }
+            if (alpha == 0) continue;
+            const c = acc / @as(Wide4, @splat(alpha));
+            lay(under, .{ @intCast(c[0]), @intCast(c[1]), @intCast(c[2]), @intCast(alpha >> 16) }, o);
+        }
+    }
+}
+
+test "color changes keep alpha, and pictures lay over the frame by their alpha" {
+    // Sixteen pixels go through the vector path; the rest one at a time.
+    var pixels: [4 * 20]u8 = undefined;
+    for (0..20) |i| pixels[i * 4 ..][0..4].* = .{ 0, 100, 200, 77 };
+    adjust(&pixels, .{ .brightness = 0.5 });
+    try std.testing.expectEqualSlices(u8, &.{ 128, 178, 228, 77 }, pixels[0..4]);
+    try std.testing.expectEqualSlices(u8, &.{ 128, 178, 228, 77 }, pixels[76..80]);
+    adjust(&pixels, .{ .brightness = -1 });
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 77 }, pixels[0..4]);
+    // No saturation leaves gray; contrast pulls toward middle gray.
+    var color = [_]u8{ 200, 100, 0, 77 };
+    adjust(&color, .{ .saturation = -1 });
+    try std.testing.expect(color[0] == color[1] and color[1] == color[2] and color[3] == 77);
+    var flat = [_]u8{ 255, 0, 128, 255 };
+    adjust(&flat, .{ .contrast = -0.5 });
+    try std.testing.expectEqualSlices(u8, &.{ 192, 64, 128, 255 }, &flat);
+
+    // A 2 × 2 picture, its right half half see-through, over gray at (1, 1).
+    var frame_pixels: [4 * 4 * 4]u8 = @splat(100);
+    var picture = [_]u8{ 200, 200, 200, 255, 200, 200, 200, 128, 200, 200, 200, 255, 200, 200, 200, 128 };
+    const target = Image{ .pixels = &frame_pixels, .width = 4, .height = 4 };
+    place(target, .{ .pixels = &picture, .width = 2, .height = 2 }, 1, 1, 1, false);
+    try std.testing.expectEqual(@as(u8, 100), frame_pixels[0]);
+    try std.testing.expectEqual(@as(u8, 200), target.row(1)[4]);
+    try std.testing.expectEqual(@as(u8, 150), target.row(1)[8]);
+    // Turned a half turn, the picture's halves swap sides.
+    var turned_pixels: [4 * 4 * 4]u8 = @splat(100);
+    const turned = Image{ .pixels = &turned_pixels, .width = 4, .height = 4 };
+    transform(turned, .{ .pixels = &picture, .width = 2, .height = 2 }, .{ .center = .{ 2, 2 }, .size = .{ 2, 2 }, .rotation = 180 }, 1);
+    try std.testing.expectApproxEqAbs(@as(f32, 150), @as(f32, @floatFromInt(turned.row(1)[4])), 2);
+    try std.testing.expectApproxEqAbs(@as(f32, 200), @as(f32, @floatFromInt(turned.row(1)[8])), 2);
+    try std.testing.expectEqual(@as(u8, 100), turned.row(0)[0]);
 }
 
 test "volume follows the clip's curve through a block of samples" {

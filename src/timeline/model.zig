@@ -122,26 +122,41 @@ pub const Clip = struct {
     }
 };
 
-/// What a clip's curves can change: volume for sound, opacity and brightness for pictures.
+/// What a clip's curves can change: volume for sound; for pictures, how they
+/// show, where they sit in the frame, and their color.
 pub const Property = enum {
     volume,
     opacity,
+    /// Moves the picture right by a share of the frame's width, or left.
+    x,
+    /// Moves the picture down by a share of the frame's height, or up.
+    y,
+    /// The picture's size, as a multiple of the largest that fits the frame.
+    scale,
+    /// Turns the picture clockwise, in degrees.
+    rotation,
     brightness,
+    contrast,
+    saturation,
 
     pub fn default(self: Property) f32 {
         return switch (self) {
-            .volume, .opacity => 1,
-            .brightness => 0,
+            .volume, .opacity, .scale => 1,
+            .x, .y, .rotation, .brightness, .contrast, .saturation => 0,
         };
     }
 
     /// The lowest and highest values: volume up to twice as loud, brightness
-    /// from black to white.
+    /// from black to white, contrast and saturation from none to double, a
+    /// picture moved up to a whole frame away, scaled up to four times, and
+    /// turned a full turn either way.
     pub fn range(self: Property) [2]f32 {
         return switch (self) {
             .volume => .{ 0, 2 },
             .opacity => .{ 0, 1 },
-            .brightness => .{ -1, 1 },
+            .scale => .{ 0, 4 },
+            .rotation => .{ -360, 360 },
+            .x, .y, .brightness, .contrast, .saturation => .{ -1, 1 },
         };
     }
 
@@ -149,15 +164,64 @@ pub const Property = enum {
         return switch (self) {
             .volume => "Volume",
             .opacity => "Opacity",
+            .x => "Position X",
+            .y => "Position Y",
+            .scale => "Scale",
+            .rotation => "Rotation",
             .brightness => "Brightness",
+            .contrast => "Contrast",
+            .saturation => "Saturation",
         };
     }
 
-    /// The properties clips on a track of `kind` have.
+    /// How people read a value: as a percentage, a signed change, pixels across
+    /// or down the frame, or degrees.
+    pub const Unit = enum { percent, change, pixels_across, pixels_down, degrees };
+
+    pub fn unit(self: Property) Unit {
+        return switch (self) {
+            .volume, .opacity, .scale => .percent,
+            .brightness, .contrast, .saturation => .change,
+            .x => .pixels_across,
+            .y => .pixels_down,
+            .rotation => .degrees,
+        };
+    }
+
+    /// Value `v` in the units people read, for a frame `size` pixels wide and high.
+    pub fn display(self: Property, v: f32, size: [2]u32) f32 {
+        return v * self.perUnit(size);
+    }
+
+    /// The value shown as `shown` in the units people read.
+    pub fn fromDisplay(self: Property, shown: f32, size: [2]u32) f32 {
+        return shown / self.perUnit(size);
+    }
+
+    fn perUnit(self: Property, size: [2]u32) f32 {
+        return switch (self.unit()) {
+            .percent, .change => 100,
+            .pixels_across => @floatFromInt(@max(1, size[0])),
+            .pixels_down => @floatFromInt(@max(1, size[1])),
+            .degrees => 1,
+        };
+    }
+
+    /// How far the arrow keys move a value: 5% or 10 px or 5°, or with `fine`,
+    /// 1% or 1 px or 1°.
+    pub fn step(self: Property, fine: bool, size: [2]u32) f32 {
+        const shown: f32 = switch (self.unit()) {
+            .percent, .change, .degrees => if (fine) 1 else 5,
+            .pixels_across, .pixels_down => if (fine) 1 else 10,
+        };
+        return self.fromDisplay(shown, size);
+    }
+
+    /// The properties clips on a track of `kind` have, in the order they're listed.
     pub fn of(kind: Kind) []const Property {
         return switch (kind) {
             .audio => &.{.volume},
-            .video => &.{ .opacity, .brightness },
+            .video => &.{ .opacity, .x, .y, .scale, .rotation, .brightness, .contrast, .saturation },
         };
     }
 };
