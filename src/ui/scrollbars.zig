@@ -9,12 +9,13 @@ const draw = @import("../draw.zig");
 const tv = @import("timeline_view.zig");
 const settings_window = @import("settings_window.zig");
 const export_panel = @import("export_panel.zig");
+const lut_panel = @import("lut_panel.zig");
 const Scrollbar = ui.Scrollbar;
 
-pub const Id = enum { timeline, bin, recent, shortcuts, layouts, about, exports, inspector };
+pub const Id = enum { timeline, bin, recent, shortcuts, layouts, about, exports, inspector, lut };
 
 /// The bars on screen now, topmost first, so a press goes to the one in front.
-fn shown(a: *const App, out: *[4]Id) []Id {
+fn shown(a: *const App, out: *[5]Id) []Id {
     var n: usize = 0;
     if (a.settings_window.open) {
         out[n] = switch (a.settings_window.section) {
@@ -36,7 +37,8 @@ fn shown(a: *const App, out: *[4]Id) []Id {
     out[n] = .timeline;
     out[n + 1] = .bin;
     out[n + 2] = .inspector;
-    return out[0 .. n + 3];
+    out[n + 3] = .lut;
+    return out[0 .. n + 4];
 }
 
 /// What bar `id` scrolls, or null when it isn't showing.
@@ -54,6 +56,7 @@ fn view(a: *const App, id: Id) ?Scrollbar.View {
         .about => .{ .r = settings_window.rect(a, .about), .content = w.about_height + 16, .offset = @floatFromInt(w.about_scroll) },
         .exports => export_panel.barView(a),
         .inspector => if (a.shown(.inspector)) .{ .r = draw.inspectorView(a), .content = draw.inspectorContent(a), .offset = @floatFromInt(draw.inspectorOffset(a)) } else null,
+        .lut => if (a.shown(.lut)) .{ .r = lut_panel.controlsView(a), .content = lut_panel.contentHeight(a), .offset = @floatFromInt(a.lut_creator.scroll) } else null,
     };
 }
 
@@ -67,6 +70,7 @@ pub fn bar(a: *App, id: Id) *Scrollbar {
         .about => &a.settings_window.about_bar,
         .exports => &a.export_panel.bar,
         .inspector => &a.inspector_bar,
+        .lut => &a.lut_creator.bar,
     };
 }
 
@@ -84,12 +88,13 @@ fn scrollTo(a: *App, id: Id, offset: f32) void {
         .about => a.settings_window.about_scroll = pixels,
         .exports => export_panel.scrollTo(a, pixels),
         .inspector => a.inspector_scroll = pixels,
+        .lut => a.lut_creator.scroll = std.math.clamp(pixels, 0, lut_panel.offsetLimit(a)),
     }
 }
 
 /// Follows the pointer: bars near it widen. Returns whether any changed.
 pub fn point(a: *App, x: i32, y: i32) bool {
-    var ids: [4]Id = undefined;
+    var ids: [5]Id = undefined;
     var changed = false;
     for (std.enums.values(Id)) |id| {
         const on_screen = std.mem.indexOfScalar(Id, shown(a, &ids), id) != null;
@@ -101,7 +106,7 @@ pub fn point(a: *App, x: i32, y: i32) bool {
 
 /// A press on a bar picks it up and scrolls there. Returns whether it was on one.
 pub fn begin(a: *App, x: i32, y: i32) bool {
-    var ids: [4]Id = undefined;
+    var ids: [5]Id = undefined;
     for (shown(a, &ids)) |id| {
         const v = view(a, id) orelse continue;
         switch (id) {
@@ -131,7 +136,7 @@ pub fn end(a: *App, id: Id) void {
 /// Moves the bars' animations on. Lists advance their own with their scrolling.
 pub fn advance(a: *App, dt: u64, reduced: bool) bool {
     var moving = false;
-    for ([_]Id{ .timeline, .shortcuts, .layouts, .about, .exports, .inspector }) |id| moving = bar(a, id).advance(dt, reduced) or moving;
+    for ([_]Id{ .timeline, .shortcuts, .layouts, .about, .exports, .inspector, .lut }) |id| moving = bar(a, id).advance(dt, reduced) or moving;
     return moving;
 }
 

@@ -7,7 +7,8 @@
 //! 2. Exposure, in stops, and white balance, by temperature and tint.
 //! 3. Back to Rec. 709 for display; log footage through a filmic curve that
 //!    rolls highlights off rather than clipping them.
-//! 4. Lift, gamma, and gain wheels, then brightness, contrast, and saturation.
+//! 4. Lift, gamma, and gain wheels, then brightness, contrast, and saturation,
+//!    then curves: a master curve for all channels, then one for each.
 //! 5. A LUT for the look, mixed in by its strength. Grading happens under it,
 //!    so a camera's own LUT works too, with Input left at Rec. 709.
 //!
@@ -15,11 +16,32 @@
 //! set of values, and each pixel costs one lookup.
 const std = @import("std");
 const parallel = @import("parallel.zig");
+const ui = @import("chezui");
 
 const model = @import("../timeline/model.zig");
 
 pub const Input = model.ColorInput;
 pub const Wheel = model.Wheel;
+
+/// Tone curves: a master curve for every channel, then one for each.
+pub const Curves = struct {
+    master: ui.Curve = .{},
+    red: ui.Curve = .{},
+    green: ui.Curve = .{},
+    blue: ui.Curve = .{},
+
+    pub fn isIdentity(self: Curves) bool {
+        return self.master.isIdentity() and self.red.isIdentity() and self.green.isIdentity() and self.blue.isIdentity();
+    }
+
+    pub fn channel(self: *const Curves, c: usize) *const ui.Curve {
+        return switch (c) {
+            0 => &self.red,
+            1 => &self.green,
+            else => &self.blue,
+        };
+    }
+};
 
 /// The color a wheel shows at `angle` radians, as RGB from 0 to 1.
 pub fn hueAt(angle: f32) [3]f32 {
@@ -45,12 +67,14 @@ pub const Grade = struct {
     lut: ?*const Lut = null,
     /// How much of the LUT's look shows, from 0 to 1.
     lut_mix: f32 = 1,
+    curves: ?*const Curves = null,
 
     /// Whether only brightness, contrast, and saturation change, which a
     /// matrix does exactly and faster than a cube.
     pub fn simple(self: Grade) bool {
         return self.input == .rec709 and self.exposure == 0 and self.temperature == 0 and self.tint == 0 and
-            self.lift.isZero() and self.gamma.isZero() and self.gain.isZero() and (self.lut == null or self.lut_mix == 0);
+            self.lift.isZero() and self.gamma.isZero() and self.gain.isZero() and (self.lut == null or self.lut_mix == 0) and
+            (self.curves == null or self.curves.?.isIdentity());
     }
 
     /// Whether the picture changes at all.
@@ -69,8 +93,14 @@ pub const Grade = struct {
         var copy = self;
         const lut: usize = if (self.lut) |l| @intFromPtr(l) else 0;
         copy.lut = null;
+        copy.curves = null;
         var hash = std.hash.Wyhash.init(lut);
         hash.update(std.mem.asBytes(&copy));
+        // Curves count by their shape, wherever they're kept.
+        if (self.curves) |curves| inline for (.{ "master", "red", "green", "blue" }) |name| {
+            const curve = @field(curves, name);
+            hash.update(std.mem.sliceAsBytes(curve.slice()));
+        };
         return hash.final();
     }
 
@@ -119,6 +149,9 @@ pub const Grade = struct {
         const gray = 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2];
         for (&v) |*x| x.* = gray + (x.* - gray) * (1 + self.saturation);
         for (&v) |*x| x.* = std.math.clamp(x.*, 0, 1);
+        if (self.curves) |curves| for (&v, 0..) |*x, c| {
+            x.* = curves.channel(c).at(curves.master.at(x.*));
+        };
         // The look.
         if (self.lut) |lut| if (self.lut_mix > 0) {
             const looked = lut.sample(v);
@@ -351,6 +384,20 @@ pub const Cube = struct {
 
 // --- LUT files -----------------------------------------------------------------
 
+/// Writes `grade` as a .cube LUT named `title`: 33 points a side, as Resolve,
+/// Premiere, and other editors read them.
+pub fn writeCube(writer: *std.Io.Writer, grade: Grade, title: []const u8) !void {
+    const size = Cube.size;
+    try writer.writeAll("# Made with cutl1ne\nTITLE \"");
+    for (title) |b| try writer.writeByte(if (b == '"' or b == '\n') ' ' else b);
+    try writer.print("\"\nLUT_3D_SIZE {d}\n", .{size});
+    const last: f32 = size - 1;
+    for (0..size) |b| for (0..size) |g| for (0..size) |r| {
+        const out = grade.apply(.{ @as(f32, @floatFromInt(r)) / last, @as(f32, @floatFromInt(g)) / last, @as(f32, @floatFromInt(b)) / last });
+        try writer.print("{d:.6} {d:.6} {d:.6}\n", .{ out[0], out[1], out[2] });
+    };
+}
+
 /// A LUT read from a .cube file: a 3D lattice, or one curve per channel.
 pub const Lut = struct {
     size: u32,
@@ -467,6 +514,37 @@ test "S-Log3 gray comes out neutral and middle gray, and exposure brightens it" 
     try std.testing.expect(warm[0] > warm[2]);
     const red = (Grade{ .gain = .{ .x = 1 } }).apply(.{ 0.5, 0.5, 0.5 });
     try std.testing.expect(red[0] > 0.55 and red[1] < 0.5 and red[2] < 0.5);
+}
+
+test "a grade written as a .cube reads back as the same colors" {
+    const a = std.testing.allocator;
+    const grade = Grade{ .exposure = 0.5, .saturation = -0.3, .gain = .{ .x = 0.4 } };
+    var text: std.Io.Writer.Allocating = .init(a);
+    defer text.deinit();
+    try writeCube(&text.writer, grade, "Warm \"day\"");
+    try std.testing.expect(std.mem.startsWith(u8, text.written(), "# Made with cutl1ne\nTITLE \"Warm  day \"\nLUT_3D_SIZE 33\n"));
+    var lut = try Lut.parse(a, text.written());
+    defer lut.deinit(a);
+    for ([_][3]f32{ .{ 0.2, 0.4, 0.6 }, .{ 0.9, 0.1, 0.5 } }) |c| {
+        const want = grade.apply(c);
+        const got = lut.sample(c);
+        for (want, got) |w, g| try std.testing.expectApproxEqAbs(w, g, 0.01);
+    }
+}
+
+test "curves shape each channel after the master" {
+    var curves = Curves{};
+    try std.testing.expect((Grade{ .curves = &curves }).none());
+    // Master: lift the middle; red: pull it back down.
+    _ = curves.master.add(0.5, 0.7);
+    _ = curves.red.add(0.7, 0.5);
+    const out = (Grade{ .curves = &curves }).apply(.{ 0.5, 0.5, 0.5 });
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), out[0], 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.7), out[1], 0.001);
+    // A changed curve changes the key, so cubes bake again.
+    const before = (Grade{ .curves = &curves }).key();
+    curves.blue.move(1, 1, 0.9);
+    try std.testing.expect((Grade{ .curves = &curves }).key() != before);
 }
 
 test "LUT files read, and their look mixes in by strength" {

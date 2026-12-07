@@ -4,6 +4,7 @@ const backend = @import("chezui-sdl");
 const access = @import("chezui-atspi");
 const s = backend.c;
 const layout = @import("layout.zig");
+const windows = @import("windows.zig");
 const model = @import("timeline/model.zig");
 const project = @import("project/project.zig");
 const document = @import("project/document.zig");
@@ -12,6 +13,7 @@ const Engine = @import("engine/playback.zig").Engine;
 const tv = @import("ui/timeline_view.zig");
 const viewer_edit = @import("ui/viewer_edit.zig");
 const form = @import("ui/form.zig");
+const lut_panel = @import("ui/lut_panel.zig");
 const draw = @import("draw.zig");
 const app_mod = @import("app.zig");
 const accessibility = @import("accessibility.zig");
@@ -189,7 +191,7 @@ fn cliRender(args: []const [:0]const u8) u8 {
 // --- Editor ------------------------------------------------------------------
 
 fn upload(app: *App, frame: @import("engine/playback.zig").Frame) void {
-    const renderer = s.SDL_GetRenderer(app.window.?) orelse return;
+    const renderer = app.rendererFor(app.hostOf(.viewer));
     if (app.texture == null or app.texture_size[0] != frame.width or app.texture_size[1] != frame.height) {
         if (app.texture) |t| s.SDL_DestroyTexture(t);
         app.texture = s.SDL_CreateTexture(renderer, s.SDL_PIXELFORMAT_RGBA32, s.SDL_TEXTUREACCESS_STREAMING, @intCast(frame.width), @intCast(frame.height));
@@ -198,6 +200,8 @@ fn upload(app: *App, frame: @import("engine/playback.zig").Frame) void {
     }
     if (app.texture) |t| _ = s.SDL_UpdateTexture(t, null, frame.pixels.ptr, @intCast(frame.width * 4));
     app.texture_frame = frame.t;
+    // The LUT creator previews the frame the viewer shows.
+    if (app.shown(.lut)) app.lut_creator.take(frame.pixels, frame.width, frame.height);
 }
 
 fn runEditor(args: []const [:0]const u8, capture: bool, smoke: bool) !u8 {
@@ -228,6 +232,8 @@ fn runEditor(args: []const [:0]const u8, capture: bool, smoke: bool) !u8 {
     }
     const surface = try backend.Surface.init(.{ .title = "cutl1ne", .width = app.width, .height = app.height, .min_width = layout.min_width, .min_height = layout.min_height, .font_path = s.SDL_getenv("CUTL1NE_FONT"), .titlebar = .integrated });
     defer surface.deinit();
+    // Before the main window closes: panels' own windows, and every picture.
+    defer app.closeWindows();
     app.window = surface.window;
     app.surface = surface;
     // On macOS the traffic lights sit on the header's center line, and the header moves the window.
@@ -247,6 +253,7 @@ fn runEditor(args: []const [:0]const u8, capture: bool, smoke: bool) !u8 {
         app.loadSettings(true);
         app.loadDock(true);
         app.loadPlayback(true);
+        app.loadWindows();
     }
     if (project_arg) |path| app.openProject(path);
 
@@ -314,11 +321,17 @@ fn runEditor(args: []const [:0]const u8, capture: bool, smoke: bool) !u8 {
             const draw_start = s.SDL_GetTicksNS();
             app.syncTextField();
             app.syncColor();
+            if (app.shown(.lut) and !app.windows.has(.lut)) app.lut_creator.refresh(surface.renderer);
+            app.library.preparePosters(0, surface.renderer);
             draw.draw(&app, canvas);
             const present_start = s.SDL_GetTicksNS();
             _ = s.SDL_RenderPresent(surface.renderer);
+            showWindows(&app);
+            for (std.enums.values(layout.Region)) |region| {
+                if (app.windows.open.getPtr(region).*) |*w| presentWindow(&app, w, region);
+            }
             const sync_start = s.SDL_GetTicksNS();
-            acc.sync(&app, s.SDL_GetWindowFlags(surface.window) & s.SDL_WINDOW_INPUT_FOCUS != 0);
+            acc.sync(&app, app.hasKeyboard());
             if (trace_input) {
                 const end = s.SDL_GetTicksNS();
                 std.debug.print("frame handle-us {d} draw-us {d} present-us {d} sync-us {d}\n", .{ handle_ns / 1000, (present_start - draw_start) / 1000, (sync_start - present_start) / 1000, (end - sync_start) / 1000 });
@@ -341,6 +354,8 @@ fn runEditor(args: []const [:0]const u8, capture: bool, smoke: bool) !u8 {
             traced_events += 1;
             dirty = handle(&app, &event) or dirty;
             if (event.type == s.SDL_EVENT_QUIT) return 0;
+            // Closing the main window quits, even with panels in their own.
+            if (event.type == s.SDL_EVENT_WINDOW_CLOSE_REQUESTED and event.window.windowID == s.SDL_GetWindowID(surface.window)) return 0;
             if (!s.SDL_PollEvent(&event)) break;
         }
         handle_ns += s.SDL_GetTicksNS() - handle_start;
@@ -352,6 +367,8 @@ fn runEditor(args: []const [:0]const u8, capture: bool, smoke: bool) !u8 {
                 app.seek(@intFromFloat(@round(set.value)));
             } else if (accessibility.ids.group(set.id) == .wheel) {
                 setWheelPart(&app, accessibility.ids.index(set.id), @floatCast(set.value));
+            } else if (accessibility.ids.group(set.id) == .lut) {
+                setLutValue(&app, accessibility.ids.index(set.id), set.value);
             } else if (app.selectedClipKind()) |kind| {
                 const properties = model.Property.of(kind);
                 const i = accessibility.ids.index(set.id);
@@ -363,6 +380,42 @@ fn runEditor(args: []const [:0]const u8, capture: bool, smoke: bool) !u8 {
         syncTextInput(&app);
         cursors.show(pointerShape(&app));
     }
+}
+
+/// Draws a panel's own window, fitting its panel to the window's size.
+fn presentWindow(app: *App, w: *windows.Window, region: layout.Region) void {
+    const renderer = w.surface.renderer;
+    var pw: c_int = 0;
+    var ph: c_int = 0;
+    _ = s.SDL_GetRenderOutputSize(renderer, &pw, &ph);
+    var canvas = w.surface.canvas();
+    canvas.density = @max(1, s.SDL_GetWindowDisplayScale(w.surface.window));
+    canvas.shift_x = @floatFromInt(windows.origin(region));
+    const width: i32 = @intFromFloat(@as(f32, @floatFromInt(pw)) / canvas.density);
+    const height: i32 = @intFromFloat(@as(f32, @floatFromInt(ph)) / canvas.density);
+    if (width != w.width or height != w.height) {
+        w.width = width;
+        w.height = height;
+        app.clampTimelineView();
+        app.requestFrame();
+    }
+    _ = s.SDL_SetRenderScale(renderer, canvas.density, canvas.density);
+    app.drawing = region;
+    defer app.drawing = null;
+    app.library.preparePosters(windows.index(region), renderer);
+    if (region == .lut) app.lut_creator.refresh(renderer);
+    draw.drawWindow(app, canvas, region);
+    _ = s.SDL_RenderPresent(renderer);
+}
+
+/// Panels' own windows show only while a project is open.
+fn showWindows(app: *App) void {
+    const open = app.doc != null;
+    for (std.enums.values(layout.Region)) |region| if (app.windows.open.get(region)) |w| {
+        const hidden = s.SDL_GetWindowFlags(w.surface.window) & s.SDL_WINDOW_HIDDEN != 0;
+        if (open and hidden) _ = s.SDL_ShowWindow(w.surface.window);
+        if (!open and !hidden) _ = s.SDL_HideWindow(w.surface.window);
+    };
 }
 
 /// Renders one frame and saves it, waiting first for media reads and the viewer's frame.
@@ -383,7 +436,7 @@ fn renderOnce(app: *App, surface: backend.Surface, canvas: *backend.Canvas, dens
         while (pending > 0) {
             var event: s.SDL_Event = undefined;
             if (!s.SDL_WaitEventTimeout(&event, 10_000)) return error.MediaTimeout;
-            if (app.library.finish(surface.renderer, &event) != null) pending -= 1;
+            if (app.library.finish(&event) != null) pending -= 1;
         }
         if (frame) |f| app.playhead = f;
         if (app.timeline()) |t| if (t.tracks.items.len > 0 and t.tracks.items[0].clips.items.len > 0) {
@@ -405,6 +458,8 @@ fn renderOnce(app: *App, surface: backend.Surface, canvas: *backend.Canvas, dens
     _ = app.recent_list.advance(draw.recentRect(app), 0, true);
     app.syncTextField();
     app.syncColor();
+    if (app.shown(.lut)) app.lut_creator.refresh(surface.renderer);
+    app.library.preparePosters(0, surface.renderer);
     // Filmstrip thumbnails decode in the background: draw once to ask for them,
     // and wait for them before the frame that's kept.
     draw.draw(app, canvas.*);
@@ -464,7 +519,9 @@ fn actOn(app: *App, id: c_uint) void {
             const i = ids.index(id);
             switch (ids.group(id) orelse return) {
                 .control, .panel, .property, .wheel => {},
+                .lut => actOnLut(app, i),
                 .hide_panel => if (i < std.enums.values(Region).len) app.hidePanel(@fromBackingInt(@intCast(i))),
+                .panel_window => if (i < std.enums.values(Region).len) app.togglePanelWindow(@fromBackingInt(@intCast(i))),
                 .text_color => if (i < app_mod.text_colors.len) app.setTextColor(app_mod.text_colors[i].rgb),
                 .export_panel => export_panel.act(app, i),
                 .settings => settings_window.act(app, i),
@@ -560,6 +617,11 @@ fn key(app: *App, code: s.SDL_Keycode, mods: u16) bool {
     // The Export panel has the keyboard while it's open; its shortcut closes it.
     if (app.export_panel.open) {
         if (app.settings.keymap.action(keymap.Binding.of(code, mods)) == .export_panel) app.export_panel.close() else export_panel.key(app, code, mods);
+        app.keyboard_focus = true;
+        return true;
+    }
+    // The LUT creator's name field has the keyboard while it's typed in.
+    if (lut_panel.keyDown(app, code, mods)) {
         app.keyboard_focus = true;
         return true;
     }
@@ -667,6 +729,7 @@ fn runAction(app: *App, action: keymap.Action) bool {
         .dock_top => app.dockFocused(.top),
         .dock_bottom => app.dockFocused(.bottom),
         .hide_panel => app.hidePanel(app.focus),
+        .panel_window => app.togglePanelWindow(app.focus),
         .panels_menu => activateControl(app, .panels),
     }
     return true;
@@ -792,6 +855,47 @@ fn pressText(app: *App, x: i32, y: i32, clicks: u8) bool {
     return false;
 }
 
+/// A screen reader's action on one of the LUT creator's controls.
+fn actOnLut(app: *App, i: usize) void {
+    const lut_ids = accessibility.ids.lut_ids;
+    const creator = &app.lut_creator;
+    app.focus = .lut;
+    switch (i) {
+        lut_ids.input => {
+            const r = lut_panel.inputRect(app);
+            app.openLutInputMenu(r.x, r.y + r.h);
+        },
+        lut_ids.channels...lut_ids.channels + 3 => creator.channel = i - lut_ids.channels,
+        lut_ids.name => creator.naming = true,
+        lut_ids.save => lut_panel.save(app),
+        lut_ids.export_lut => app.showDialog(.lut_export),
+        lut_ids.reset => creator.reset(),
+        else => {},
+    }
+}
+
+/// A screen reader's value for one of the LUT creator's sliders or wheels:
+/// wheels take their hue in degrees, and amount and master in percent.
+fn setLutValue(app: *App, i: usize, value: f64) void {
+    const lut_ids = accessibility.ids.lut_ids;
+    const creator = &app.lut_creator;
+    if (i >= lut_ids.sliders and i < lut_ids.wheels) return creator.sliders[i - lut_ids.sliders].set(value);
+    if (i >= lut_ids.wheels and i < lut_ids.channels) {
+        const w = (i - lut_ids.wheels) / 3;
+        const dial = &creator.wheels[w];
+        switch ((i - lut_ids.wheels) % 3) {
+            0 => dial.setPolar(@floatCast(value), dial.amount()),
+            1 => dial.setPolar(dial.degrees(), @floatCast(value / 100)),
+            else => creator.masters[w].set(value / 100),
+        }
+    }
+    if (i == lut_ids.curve) {
+        const curve = creator.curve();
+        const point = creator.editor.active orelse 0;
+        if (point < curve.len) curve.move(point, curve.points[point][0], @floatCast(value / 100));
+    }
+}
+
 /// Sets part of a color wheel from a screen reader: each wheel has its hue in
 /// degrees, its amount in percent, and its master in percent, in that order.
 fn setWheelPart(app: *App, part: usize, value: f32) void {
@@ -826,6 +930,7 @@ fn keyInProject(app: *App, code: s.SDL_Keycode, shift: bool) bool {
             app.picture_picked = false;
         },
         else => switch (app.focus) {
+            .lut => return false,
             .media => switch (code) {
                 s.SDLK_UP => app.bin.key(draw.binRect(app), .up),
                 s.SDLK_DOWN => app.bin.key(draw.binRect(app), .down),
@@ -913,7 +1018,11 @@ fn press(app: *App, x: i32, y: i32, clicks: u8) void {
         app.focus = region;
         app.keyboard_focus = false;
     }
-    if (app.hideButtonAt(x, y)) |region| return app.hidePanel(region);
+    if (app.titleButtonAt(x, y)) |button| return app.pressTitleButton(button);
+    if (app.shown(.lut) and app.view_layout().lut.contains(x, y) and !layout.titleRow(app.view_layout().lut).contains(x, y)) {
+        app.endTextEditing();
+        if (lut_panel.press(app, x, y, clicks)) return;
+    } else app.lut_creator.naming = false;
     if (pressText(app, x, y, clicks)) return;
     // While text is edited in the viewer, pressing on it moves the caret.
     const extend = s.SDL_GetModState() & s.SDL_KMOD_SHIFT != 0;
@@ -1164,9 +1273,9 @@ fn motion(app: *App, x: i32, y: i32) bool {
             // Pointing anywhere along a title row shows its grip and Hide button.
             const title = if (divider == null) app.titleRowAt(x, y) else null;
             const titled = app.dock.hoverTitle(if (title) |region| layout.panel(region) else null);
-            const hide = app.hideButtonAt(x, y);
-            const hide_changed = hide != app.hover_hide;
-            app.hover_hide = hide;
+            const button = app.titleButtonAt(x, y);
+            const hide_changed = !std.meta.eql(button, app.hover_title);
+            app.hover_title = button;
             const expand: ?usize = if (app.timeline()) |t| (if (app.view.hit(app.view_layout().timeline, t.*, x, y)) |h| (if (h == .expand) h.expand else null) else null) else null;
             const expand_changed = !std.meta.eql(expand, app.hover_expand);
             app.hover_expand = expand;
@@ -1194,6 +1303,7 @@ fn motion(app: *App, x: i32, y: i32) bool {
         .scrub => app.seek(app.view.frameAt(r, x)),
         .point => app.dragPoint(x, y),
         .slider => |property| app.dragSlider(draw.sliderValue(inspectorSlider(app, property), property, x)),
+        .lut_control => lut_panel.dragTo(app, x, y),
         .wheel => |w| {
             const i = @backingInt(w.wheel);
             if (w.master) {
@@ -1326,6 +1436,7 @@ fn release(app: *App, x: i32, y: i32) void {
             app.endDraft(!unchanged);
         },
         .trim, .resize, .point, .slider => app.endDraft(true),
+        .lut_control => lut_panel.release(app),
         .wheel => |w| {
             app.wheels[@backingInt(w.wheel)].end();
             app.masters[@backingInt(w.wheel)].dragging = false;
@@ -1343,9 +1454,49 @@ fn release(app: *App, x: i32, y: i32) void {
     }
 }
 
+/// Where a pointer event at (x, y) in `place`'s window, in its own units, lands
+/// in shared coordinates. Media and panels dragged out of their window land
+/// in the window they're over.
+fn pointerAt(app: *App, place: windows.Place, x: f32, y: f32) [2]i32 {
+    var target = place;
+    var tx = x;
+    var ty = y;
+    const crossing = app.drag == .media or app.drag == .media_pending or app.drag == .panel;
+    if (crossing) {
+        const screen = windows.toScreen(app.sdlWindow(place), x, y);
+        if (app.windows.atScreen(app.window.?, screen[0], screen[1])) |over| {
+            target = over.place;
+            tx = over.x;
+            ty = over.y;
+        }
+    }
+    var rx: f32 = 0;
+    var ry: f32 = 0;
+    _ = s.SDL_RenderCoordinatesFromWindow(app.rendererFor(target), tx, ty, &rx, &ry);
+    const shift = if (target) |region| windows.origin(region) else 0;
+    return .{ @as(i32, @intFromFloat(rx)) + shift, @intFromFloat(ry) };
+}
+
+/// A panel dragged out of the main window and let go: it opens in a window
+/// of its own there. Returns whether it did.
+fn dropOutside(app: *App, place: windows.Place, x: f32, y: f32) bool {
+    if (app.drag != .panel or !app.drag.panel.moving) return false;
+    const screen = windows.toScreen(app.sdlWindow(place), x, y);
+    if (app.windows.atScreen(app.window.?, screen[0], screen[1])) |over| if (over.place == null) return false;
+    const held = app.drag.panel;
+    const region: layout.Region = @fromBackingInt(@intCast(held.panel));
+    const r = app.view_layout().rect(region);
+    app.drag = .none;
+    app.dock_drop = null;
+    // The title stays under the pointer.
+    const corner = .{ screen[0] - @as(f32, @floatFromInt(held.x - r.x + layout.gap)), screen[1] - @as(f32, @floatFromInt(held.y - r.y + layout.gap)) };
+    app.detach(region, corner);
+    return true;
+}
+
 fn handle(app: *App, event: *s.SDL_Event) bool {
-    if (app.library.finish(s.SDL_GetRenderer(app.window.?).?, event) != null) return true;
-    if (app.filmstrip) |filmstrip| if (filmstrip.finish(s.SDL_GetRenderer(app.window.?).?, event)) return true;
+    if (app.library.finish(event) != null) return true;
+    if (app.filmstrip) |filmstrip| if (filmstrip.finish(app.rendererFor(app.hostOf(.timeline)), event)) return true;
     if (app.waveforms) |waveforms| if (waveforms.finish(event)) return true;
     if (event.type == app.events.dialog) {
         app.dialogFinished(event);
@@ -1360,7 +1511,10 @@ fn handle(app: *App, event: *s.SDL_Event) bool {
         return true;
     }
     if (event.type == app.events.wake) return true;
-    const renderer = s.SDL_GetRenderer(app.window.?).?;
+    // Window, key, text, and pointer events all say which window they're for.
+    const place: windows.Place = app.windows.byId(event.window.windowID);
+    const renderer = app.rendererFor(place);
+    const shift: i32 = if (place) |region| windows.origin(region) else 0;
     switch (event.type) {
         s.SDL_EVENT_KEY_DOWN => return key(app, event.key.key, event.key.mod),
         s.SDL_EVENT_TEXT_INPUT => if (event.text.text != null) {
@@ -1369,6 +1523,8 @@ fn handle(app: *App, event: *s.SDL_Event) bool {
                 settings_window.text(app, typed);
             } else if (app.export_panel.wantsText()) {
                 export_panel.text(app, typed);
+            } else if (app.lut_creator.naming) {
+                lut_panel.text(app, typed);
             } else if (app.text_focus) |control| {
                 switch (control) {
                     .field => app.text_field.insert(typed) catch {},
@@ -1379,7 +1535,7 @@ fn handle(app: *App, event: *s.SDL_Event) bool {
             return true;
         },
         s.SDL_EVENT_MOUSE_BUTTON_DOWN => if (s.SDL_ConvertEventToRenderCoordinates(renderer, event)) {
-            const x: i32 = @intFromFloat(event.button.x);
+            const x: i32 = @as(i32, @intFromFloat(event.button.x)) + shift;
             const y: i32 = @intFromFloat(event.button.y);
             switch (event.button.button) {
                 s.SDL_BUTTON_LEFT => press(app, x, y, event.button.clicks),
@@ -1388,16 +1544,19 @@ fn handle(app: *App, event: *s.SDL_Event) bool {
             }
             return true;
         },
-        s.SDL_EVENT_MOUSE_BUTTON_UP => if (event.button.button == s.SDL_BUTTON_LEFT and s.SDL_ConvertEventToRenderCoordinates(renderer, event)) {
-            const x: i32 = @intFromFloat(event.button.x);
-            const y: i32 = @intFromFloat(event.button.y);
+        s.SDL_EVENT_MOUSE_BUTTON_UP => if (event.button.button == s.SDL_BUTTON_LEFT) {
+            if (dropOutside(app, place, event.button.x, event.button.y)) return true;
+            const p = pointerAt(app, place, event.button.x, event.button.y);
+            const x = p[0];
+            const y = p[1];
             release(app, x, y);
             app.hover_edge = edgeAt(app, x, y);
             return true;
         },
-        s.SDL_EVENT_MOUSE_MOTION => if (s.SDL_ConvertEventToRenderCoordinates(renderer, event)) {
-            const x: i32 = @intFromFloat(event.motion.x);
-            const y: i32 = @intFromFloat(event.motion.y);
+        s.SDL_EVENT_MOUSE_MOTION => {
+            const p = pointerAt(app, place, event.motion.x, event.motion.y);
+            const x = p[0];
+            const y = p[1];
             app.pointer = .{ x, y };
             if (app.drag == .scrollbar) {
                 scrollbars.drag(app, app.drag.scrollbar, y);
@@ -1407,7 +1566,10 @@ fn handle(app: *App, event: *s.SDL_Event) bool {
             if (app.settings_window.open) return settings_window.motion(app, x, y) or bars;
             if (app.export_panel.open) return export_panel.motion(app, x, y) or bars;
             const revealed = app.drag == .none and app.pointWindowControls(.{ x, y });
-            return motion(app, x, y) or revealed or bars;
+            const moved = motion(app, x, y);
+            // A panel dragged out of the main window drops nowhere in it.
+            if (app.drag == .panel and windows.placeOf(x) != null) app.dock_drop = null;
+            return moved or revealed or bars;
         },
         s.SDL_EVENT_WINDOW_MOUSE_LEAVE => {
             const had_edge = app.hover_edge != null;
@@ -1415,7 +1577,7 @@ fn handle(app: *App, event: *s.SDL_Event) bool {
             return app.pointWindowControls(null) or had_edge;
         },
         s.SDL_EVENT_MOUSE_WHEEL => if (s.SDL_ConvertEventToRenderCoordinates(renderer, event)) {
-            const x: i32 = @intFromFloat(event.wheel.mouse_x);
+            const x: i32 = @as(i32, @intFromFloat(event.wheel.mouse_x)) + shift;
             const y: i32 = @intFromFloat(event.wheel.mouse_y);
             if (app.settings_window.open) {
                 settings_window.wheel(app, x, y, event.wheel.y);
@@ -1432,6 +1594,8 @@ fn handle(app: *App, event: *s.SDL_Event) bool {
             const r = app.view_layout().timeline;
             if (draw.binRect(app).contains(x, y)) {
                 app.bin.wheel(draw.binRect(app), event.wheel.y);
+            } else if (app.shown(.lut) and lut_panel.controlsView(app).contains(x, y)) {
+                lut_panel.scrollBy(app, event.wheel.y);
             } else if (draw.inspectorView(app).contains(x, y)) {
                 app.inspector_scroll = draw.inspectorOffset(app) - @as(i32, @intFromFloat(event.wheel.y * 40));
                 app.inspector_scroll = draw.inspectorOffset(app);
@@ -1459,7 +1623,16 @@ fn handle(app: *App, event: *s.SDL_Event) bool {
             app.applyAppearance();
             return true;
         },
-        s.SDL_EVENT_WINDOW_EXPOSED, s.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED, s.SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED, s.SDL_EVENT_WINDOW_FOCUS_GAINED, s.SDL_EVENT_WINDOW_FOCUS_LOST => return true,
+        s.SDL_EVENT_WINDOW_CLOSE_REQUESTED => if (place) |region| {
+            app.attach(region);
+            return true;
+        },
+        s.SDL_EVENT_WINDOW_FOCUS_GAINED => {
+            // A panel's own window gives it the keyboard.
+            if (place) |region| app.focus = region;
+            return true;
+        },
+        s.SDL_EVENT_WINDOW_EXPOSED, s.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED, s.SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED, s.SDL_EVENT_WINDOW_FOCUS_LOST => return true,
         else => {},
     }
     return false;
@@ -1467,11 +1640,21 @@ fn handle(app: *App, event: *s.SDL_Event) bool {
 
 /// Turns the system's text input on while a text field has the keyboard, so
 /// typing arrives as text, and off otherwise, so keys stay shortcuts.
+/// Text arrives in the window that has the keyboard.
 fn syncTextInput(app: *App) void {
-    const typing = app.settings_window.wantsText() or app.export_panel.wantsText() or app.text_focus != null;
-    if (typing != s.SDL_TextInputActive(app.window.?)) {
-        if (typing) _ = s.SDL_StartTextInput(app.window.?) else _ = s.SDL_StopTextInput(app.window.?);
-    }
+    const typing = app.settings_window.wantsText() or app.export_panel.wantsText() or app.text_focus != null or app.lut_creator.naming;
+    const focused = s.SDL_GetKeyboardFocus();
+    var all: [windows.count]?*s.SDL_Window = @splat(null);
+    all[0] = app.window.?;
+    for (std.enums.values(layout.Region)) |region| if (app.windows.open.get(region)) |w| {
+        all[windows.index(region)] = w.surface.window;
+    };
+    for (all) |slot| if (slot) |window| {
+        const wanted = typing and (window == focused or (focused == null and window == app.window.?));
+        if (wanted != s.SDL_TextInputActive(window)) {
+            if (wanted) _ = s.SDL_StartTextInput(window) else _ = s.SDL_StopTextInput(window);
+        }
+    };
 }
 
 test "Ctrl-dragging an edge stretches a clip between its neighbors" {
@@ -1521,4 +1704,5 @@ test {
     _ = @import("settings.zig");
     _ = @import("about.zig");
     _ = @import("render/exports.zig");
+    _ = windows;
 }

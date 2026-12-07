@@ -119,6 +119,14 @@ pub const Filmstrip = struct {
         return null;
     }
 
+    /// Lets go of every thumbnail's picture, as the timeline moves to another
+    /// window's renderer. Thumbnails still decoding arrive as usual.
+    pub fn clear(self: *Filmstrip) void {
+        var textures = self.textures.valueIterator();
+        while (textures.next()) |entry| s.SDL_DestroyTexture(entry.texture);
+        self.textures.clearRetainingCapacity();
+    }
+
     /// Whether thumbnails are still being decoded.
     pub fn busy(self: *const Filmstrip) bool {
         return self.pending.count() > 0;

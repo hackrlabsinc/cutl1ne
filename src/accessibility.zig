@@ -5,6 +5,7 @@ const ui = @import("chezui");
 const access = @import("chezui-atspi");
 const s = @import("chezui-sdl").c;
 const layout = @import("layout.zig");
+const windows = @import("windows.zig");
 const model = @import("timeline/model.zig");
 const media = @import("media/library.zig");
 const tv = @import("ui/timeline_view.zig");
@@ -13,6 +14,8 @@ const app_mod = @import("app.zig");
 const settings_window = @import("ui/settings_window.zig");
 const keymap = @import("keymap.zig");
 const about = @import("about.zig");
+const lut_panel = @import("ui/lut_panel.zig");
+const lut_ids = ids.lut_ids;
 const project = @import("project/project.zig");
 const App = app_mod.App;
 const Region = layout.Region;
@@ -35,6 +38,18 @@ pub const ids = struct {
     pub const speed_menu = 33;
     pub const panels = 35;
     pub const add_media = 36;
+    /// Within the `lut` group.
+    pub const lut_ids = struct {
+        pub const input = 0;
+        pub const sliders = 1;
+        pub const wheels = 6;
+        pub const channels = 15;
+        pub const curve = 19;
+        pub const name = 20;
+        pub const save = 21;
+        pub const export_lut = 22;
+        pub const reset = 23;
+    };
     pub const input_menu = 39;
     pub const lut_menu = 40;
     pub const text_field = 37;
@@ -59,10 +74,14 @@ pub const ids = struct {
         settings,
         /// Each panel's Hide button, numbered as `Region` orders panels.
         hide_panel,
+        /// Each panel's button that moves it to a window of its own, or back.
+        panel_window,
         /// A text clip's colors; see `app.text_colors`.
         text_color,
         /// The color wheels: for each, its hue, amount, and master; see `setWheelPart`.
         wheel,
+        /// The LUT creator's controls; see `lut_ids`.
+        lut,
     };
 
     /// Export panel controls. Each export has two IDs from `job`, and each
@@ -144,6 +163,8 @@ pub const Accessibility = struct {
     built: bool = false,
     /// Nodes attached to the window; removing them removes their subtrees.
     top: std.ArrayList(*access.Node) = .empty,
+    /// The windows of panels in windows of their own.
+    windows: std.EnumArray(Region, ?*access.Node) = .initFill(null),
 
     pub fn init(app: *App) Accessibility {
         access.chez_value_handler(setValue);
@@ -167,7 +188,12 @@ pub const Accessibility = struct {
         h.update(std.mem.asBytes(&@as(u8, @intFromBool(app.statusText() != null))));
         h.update(std.mem.asBytes(&app.recent.paths.items.len));
         h.update(std.mem.asBytes(&@as(u8, @intFromBool(app.menuOpen()))));
-        for (std.enums.values(Region)) |region| h.update(std.mem.asBytes(&@as(u8, @intFromBool(app.shown(region)))));
+        for (std.enums.values(Region)) |region| {
+            const state: u8 = @as(u8, @intFromBool(app.shown(region))) | @as(u8, @intFromBool(app.windows.has(region))) << 1;
+            h.update(std.mem.asBytes(&state));
+        }
+        // A menu shows in the window it opened in.
+        if (app.menu.anchor) |anchor| h.update(std.mem.asBytes(&windows.index(windows.placeOf(anchor.x))));
         if (app.currentProject()) |p| h.update(std.mem.asBytes(&p.media.len));
         if (app.timeline()) |t| for (t.tracks.items) |track| h.update(std.mem.asBytes(&track.clips.items.len));
         var info = draw.Inspector{};
@@ -209,6 +235,10 @@ pub const Accessibility = struct {
             // Removing top-level nodes removes their subtrees.
             for (self.top.items) |n| access.remove(self.tree.window, n);
             self.top.clearRetainingCapacity();
+            for (std.enums.values(Region)) |region| {
+                if (self.windows.get(region)) |node| self.tree.removeWindow(node);
+                self.windows.set(region, if (app.windows.has(region)) self.tree.addWindow(region.title()) else null);
+            }
             self.nodes.clearRetainingCapacity();
             self.signature = signature;
             self.built = true;
@@ -239,7 +269,7 @@ pub const Accessibility = struct {
         const p = app.currentProject() orelse return;
         const timeline = app.timeline() orelse return;
         // Hidden panels, and what's in them, are left out.
-        var panels: [4]?*access.Node = @splat(null);
+        var panels: [std.enums.values(Region).len]?*access.Node = @splat(null);
         for (std.enums.values(Region), 0..) |region, i| {
             if (!app.shown(region)) continue;
             // Panels report focus only when no child holds it.
@@ -248,25 +278,66 @@ pub const Accessibility = struct {
                 .viewer => true,
                 .inspector => app.selection.track == null or app.selection.clip != null,
                 .timeline => app.selection.track == null,
+                .lut => true,
             };
-            const panel = b.node(w, .{ .name = region.title(), .role = .tab_panel, .disabled = false, .focused = kb and app.focus == region and owns }, ids.of(.panel, i));
-            if (rebuild) self.top.append(std.heap.c_allocator, panel) catch {};
+            // A panel in its own window is that window's.
+            const own = self.windows.get(region);
+            const panel = b.node(own orelse w, .{ .name = region.title(), .role = .tab_panel, .disabled = false, .focused = kb and app.focus == region and owns }, ids.of(.panel, i));
+            if (rebuild and own == null) self.top.append(std.heap.c_allocator, panel) catch {};
             var hide: [32]u8 = undefined;
             const last = app.dock.count() < 2;
-            _ = b.node(panel, .{ .name = std.fmt.bufPrintSentinel(&hide, "Hide {s}", .{region.title()}, 0) catch "Hide", .role = .button, .disabled = last, .focused = false }, ids.of(.hide_panel, i));
+            if (own == null) _ = b.node(panel, .{ .name = std.fmt.bufPrintSentinel(&hide, "Hide {s}", .{region.title()}, 0) catch "Hide", .role = .button, .disabled = last, .focused = false }, ids.of(.hide_panel, i));
+            var move: [48]u8 = undefined;
+            const move_name = if (own != null) "Return to main window" else "Open in new window";
+            _ = b.node(panel, .{ .name = std.fmt.bufPrintSentinel(&move, "{s}", .{move_name}, 0) catch move_name, .role = .button, .disabled = own == null and last, .focused = false }, ids.of(.panel_window, i));
             panels[i] = panel;
         }
         if (panels[0]) |panel| mediaNodes(&b, panel, app, p, kb);
         if (panels[1]) |panel| viewerNodes(&b, panel, app, kb);
         if (panels[2]) |panel| inspectorNodes(&b, panel, app, kb);
         if (panels[3]) |panel| timelineNodes(&b, panel, app, p, timeline, kb);
+        if (panels[4]) |panel| lutNodes(&b, panel, app, kb);
         if (app.menuOpen()) {
-            const menu = b.node(w, .{ .name = app.menuName(), .role = .menu, .disabled = false, .focused = false }, 0);
-            if (rebuild) self.top.append(std.heap.c_allocator, menu) catch {};
+            const in = if (windows.placeOf(app.menu.anchor.?.x)) |region| self.windows.get(region) orelse w else w;
+            const menu = b.node(in, .{ .name = app.menuName(), .role = .menu, .disabled = false, .focused = false }, 0);
+            if (rebuild and in == w) self.top.append(std.heap.c_allocator, menu) catch {};
             for (0..app.menu.labels.len) |i| {
                 _ = b.node(menu, app.menu.node(i, true), ids.of(.menu_item, i));
             }
         }
+    }
+
+    /// The LUT creator's controls; see `lut_panel`. Each has an ID from the
+    /// `lut` group: the input menu, then sliders, wheels, channels, the curve,
+    /// the name, and the buttons.
+    fn lutNodes(b: *Builder, panel: *access.Node, app: *const App, kb: bool) void {
+        const creator = &app.lut_creator;
+        const focused = kb and app.focus == .lut;
+        var input_name: [64]u8 = undefined;
+        _ = b.node(panel, .{ .name = std.fmt.bufPrintSentinel(&input_name, "Input, {s}", .{creator.input.label()}, 0) catch "Input", .role = .button, .disabled = false, .focused = false }, ids.of(.lut, lut_ids.input));
+        for (creator.sliders, 0..) |slider, i| _ = b.node(panel, slider.node(false), ids.of(.lut, lut_ids.sliders + i));
+        const names = [3][3][:0]const u8{
+            .{ "Lift hue", "Lift amount", "Lift master" },
+            .{ "Gamma hue", "Gamma amount", "Gamma master" },
+            .{ "Gain hue", "Gain amount", "Gain master" },
+        };
+        for (creator.wheels, creator.masters, names, 0..) |wheel, master, name, i| {
+            _ = b.node(panel, wheel.hueNode(name[0]), ids.of(.lut, lut_ids.wheels + i * 3));
+            _ = b.node(panel, wheel.amountNode(name[1]), ids.of(.lut, lut_ids.wheels + i * 3 + 1));
+            var node = master.node(false);
+            node.name = name[2];
+            _ = b.node(panel, node, ids.of(.lut, lut_ids.wheels + i * 3 + 2));
+        }
+        for (lut_panel.channel_labels, 0..) |label, i| {
+            var name: [32]u8 = undefined;
+            _ = b.node(panel, .{ .name = std.fmt.bufPrintSentinel(&name, "{s} curve", .{label}, 0) catch label, .role = .radio, .disabled = false, .pressed = creator.channel == i, .focused = false }, ids.of(.lut, lut_ids.channels + i));
+        }
+        _ = b.node(panel, creator.editor.node(creator.shownCurve().*, false), ids.of(.lut, lut_ids.curve));
+        const name = b.node(panel, .{ .name = "Name", .role = .entry, .disabled = false, .focused = focused and creator.naming }, ids.of(.lut, lut_ids.name));
+        access.editor(name, &creator.name, false);
+        _ = b.node(panel, .{ .name = "Save", .role = .button, .disabled = app.doc == null, .focused = false }, ids.of(.lut, lut_ids.save));
+        _ = b.node(panel, .{ .name = "Export…", .role = .button, .disabled = false, .focused = false }, ids.of(.lut, lut_ids.export_lut));
+        _ = b.node(panel, .{ .name = "Reset", .role = .button, .disabled = false, .focused = false }, ids.of(.lut, lut_ids.reset));
     }
 
     fn mediaNodes(b: *Builder, panel: *access.Node, app: *const App, p: *const project.Project, kb: bool) void {
@@ -554,7 +625,7 @@ pub const Accessibility = struct {
     }
 
     fn setValue(_: *anyopaque, id: c_uint, value: f64) callconv(.c) void {
-        if (id != ids.playhead and ids.group(id) != .property and ids.group(id) != .wheel) return;
+        if (id != ids.playhead and ids.group(id) != .property and ids.group(id) != .wheel and ids.group(id) != .lut) return;
         pending_value = .{ .id = id, .value = value };
         wake();
     }

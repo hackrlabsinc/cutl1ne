@@ -9,6 +9,8 @@ pub const Region = enum {
     viewer,
     inspector,
     timeline,
+    /// Building LUTs; hidden until it's opened.
+    lut,
 
     pub fn title(self: Region) [:0]const u8 {
         return switch (self) {
@@ -16,6 +18,7 @@ pub const Region = enum {
             .viewer => "Viewer",
             .inspector => "Inspector",
             .timeline => "Timeline",
+            .lut => "LUT creator",
         };
     }
 
@@ -23,6 +26,8 @@ pub const Region = enum {
     /// standard layout has it, given which panels are `shown`. Media, Viewer, and
     /// Inspector run in that order along the top, above the Timeline.
     pub fn home(self: Region, shown: std.EnumArray(Region, bool)) ui.Dock.Drop {
+        // The LUT creator goes beside the Inspector, or else at the right.
+        if (self == .lut) return if (shown.get(.inspector)) .{ .target = panel(.inspector), .side = .left } else .{ .target = null, .side = .right };
         const top = [_]Region{ .media, .viewer, .inspector };
         const at = std.mem.indexOfScalar(Region, &top, self) orelse return .{ .target = null, .side = .bottom };
         // Beside the nearest shown panel along the top, before the one after it
@@ -45,6 +50,8 @@ pub const Region = enum {
 
 pub const header_height = 48;
 pub const gap = 8;
+/// The smallest a panel's own window gets.
+pub const window_min = [2]i32{ 320, 240 };
 pub const min_width = 960;
 pub const min_height = 600;
 /// Header, ruler and four 40 px track rows, plus bottom padding.
@@ -83,6 +90,7 @@ pub fn dock(saved: ?[]const u8) ui.Dock {
     result.min[@backingInt(Region.viewer)] = .{ 320, 200 };
     result.min[@backingInt(Region.inspector)] = .{ 220, 160 };
     result.min[@backingInt(Region.timeline)] = .{ 400, timeline_min_height };
+    result.min[@backingInt(Region.lut)] = .{ 260, 240 };
     return result;
 }
 
@@ -115,6 +123,7 @@ pub const Layout = struct {
     viewer: Rect,
     inspector: Rect,
     timeline: Rect,
+    lut: Rect,
 
     /// Panels where `panels` draws them, including partway through a move.
     pub fn of(width: i32, height: i32, panels: *const ui.Dock) Layout {
@@ -125,7 +134,18 @@ pub const Layout = struct {
             .viewer = frames[panel(.viewer)],
             .inspector = frames[panel(.inspector)],
             .timeline = frames[panel(.timeline)],
+            .lut = frames[panel(.lut)],
         };
+    }
+
+    pub fn set(self: *Layout, region: Region, r: Rect) void {
+        switch (region) {
+            .media => self.media = r,
+            .viewer => self.viewer = r,
+            .inspector => self.inspector = r,
+            .timeline => self.timeline = r,
+            .lut => self.lut = r,
+        }
     }
 
     pub fn rect(self: Layout, region: Region) Rect {
@@ -134,6 +154,7 @@ pub const Layout = struct {
             .viewer => self.viewer,
             .inspector => self.inspector,
             .timeline => self.timeline,
+            .lut => self.lut,
         };
     }
 
@@ -180,6 +201,8 @@ test "panels tile the window without overlapping at the minimum and a large size
         const l = Layout.of(size[0], size[1], &panels);
         const regions = std.enums.values(Region);
         for (regions, 0..) |a, i| {
+            // The LUT creator starts hidden.
+            if (!panels.shown(panel(a))) continue;
             const r = l.rect(a);
             try std.testing.expect(r.w > 0 and r.h > 0);
             try std.testing.expect(r.x >= 0 and r.y >= header_height and r.x + r.w <= @max(size[0], min_width) and r.y + r.h <= @max(size[1], min_height));
@@ -192,8 +215,9 @@ test "panels tile the window without overlapping at the minimum and a large size
 
 test "Tab order wraps both ways and points resolve to panels" {
     try std.testing.expectEqual(Region.viewer, Region.media.next(false));
-    try std.testing.expectEqual(Region.media, Region.timeline.next(false));
-    try std.testing.expectEqual(Region.timeline, Region.media.next(true));
+    try std.testing.expectEqual(Region.lut, Region.timeline.next(false));
+    try std.testing.expectEqual(Region.media, Region.lut.next(false));
+    try std.testing.expectEqual(Region.lut, Region.media.next(true));
     const panels = dock(null);
     const l = Layout.of(1280, 800, &panels);
     try std.testing.expectEqual(Region.inspector, l.regionAt(l.inspector.x + 1, l.inspector.y + 1).?);

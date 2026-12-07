@@ -324,8 +324,24 @@ wait(lambda: panel("Media") is None, "Hide Media hides the Media panel")
 act(find(window, "Panels"))
 panels_menu = lambda: next((c for c in window if c.name == "Panels" and c.getRole() == spi.ROLE_MENU), None)
 wait(panels_menu, "the Panels button opens its menu")
-assert [(item.name, state(item, spi.STATE_CHECKED)) for item in panels_menu()] == [("Media", False), ("Viewer", True), ("Inspector", True), ("Timeline", True)]
+assert [(item.name, state(item, spi.STATE_CHECKED)) for item in panels_menu()][:5] == [("Media", False), ("Viewer", True), ("Inspector", True), ("Timeline", True), ("LUT creator", False)]
 act(find(panels_menu(), "Media"))
 wait(lambda: panel("Media") is not None and bin() is not None, "choosing Media brings it back")
 
-print("cutl1ne: imported files are read; Enter places video with linked audio and saves; arrows, Shift, ruler clicks and drags, and AT-SPI scrub; Space plays and pauses; S cuts; Delete, undo and redo; dragging resizes a track; Shift+] and the Inspector change a clip's speed; Edit as code opens the file and outside edits reload; Export writes a 3 s file; Settings saves the theme, a new shortcut that works at once, and a named layout; panels hide and show again; new text is saved and recolored; a clip's input and wheels are saved")
+# Windows: the Panels menu moves the focused panel to a window of its own,
+# and its Return button brings it back.
+act(find(window, "Panels"))
+act(find(wait(panels_menu, "the Panels menu opens again"), "LUT creator"))
+wait(lambda: find(panel("LUT creator"), "Save"), "the LUT creator opens beside the Inspector")
+act(find(panel("LUT creator"), "Save"))
+wait(lambda: re.search(r'^\tluts = \{\n\t\tlook = "assets/Look\.cube"', source(), re.M), "Save adds the look to the project's LUTs")
+act(find(window, "Panels"))
+act(wait(lambda: find(panels_menu(), "Open LUT creator in new window"), "the menu offers a window for the focused panel"))
+own = wait(lambda: find(app, "LUT creator"), "the LUT creator gets a window of its own")
+assert panel("LUT creator") is None and find(find(own, "LUT creator"), "Save")
+act(find(find(own, "LUT creator"), "Return to main window"))
+wait(lambda: find(app, "LUT creator") is None and panel("LUT creator") is not None, "Return puts it back in the main window")
+act(find(panel("LUT creator"), "Hide LUT creator"))
+wait(lambda: panel("LUT creator") is None, "and Hide hides it")
+
+print("cutl1ne: imported files are read; Enter places video with linked audio and saves; arrows, Shift, ruler clicks and drags, and AT-SPI scrub; Space plays and pauses; S cuts; Delete, undo and redo; dragging resizes a track; Shift+] and the Inspector change a clip's speed; Edit as code opens the file and outside edits reload; Export writes a 3 s file; Settings saves the theme, a new shortcut that works at once, and a named layout; panels hide and show again, and move to windows of their own and back; new text is saved and recolored; a clip's input and wheels are saved")

@@ -6,6 +6,7 @@ const backend = @import("chezui-sdl");
 const s = backend.c;
 const layout = @import("layout.zig");
 const viewer_edit = @import("ui/viewer_edit.zig");
+const lut_panel = @import("ui/lut_panel.zig");
 const text_render = @import("render/text.zig");
 
 /// Measures text on the UI thread; see `App.textSize`.
@@ -31,6 +32,7 @@ const export_panel = @import("ui/export_panel.zig");
 const settings_window = @import("ui/settings_window.zig");
 const shortcut = @import("shortcut.zig");
 const settings_mod = @import("settings.zig");
+const windows = @import("windows.zig");
 pub const Settings = settings_mod.Settings;
 const Rect = ui.Rect;
 const Region = layout.Region;
@@ -63,7 +65,7 @@ pub fn formatValue(buffer: []u8, property: model.Property, v: f32, size: [2]u32)
 const track_actions = [_][:0]const u8{"Delete track"};
 
 /// What the open menu acts on.
-pub const MenuFor = union(enum) { track: usize, speed, jump, panels, add, input, lut };
+pub const MenuFor = union(enum) { track: usize, speed, jump, panels, add, input, lut, lut_input };
 
 /// The color inputs a clip can have, as the Inspector's menu lists them.
 const input_labels = blk: {
@@ -89,6 +91,13 @@ const panel_labels = blk: {
     var labels: [std.enums.values(Region).len][:0]const u8 = undefined;
     for (std.enums.values(Region), 0..) |region, i| labels[i] = region.title();
     break :blk labels;
+};
+
+/// A button in a panel's title row: Hide, and moving the panel to a window
+/// of its own or back.
+pub const TitleButton = struct {
+    region: Region,
+    action: enum { hide, detach, attach },
 };
 
 /// Playback speeds offered by the speed button, in both directions.
@@ -151,6 +160,8 @@ pub const Drag = union(enum) {
     point: PointRef,
     /// A property slider in the Inspector.
     slider: model.Property,
+    /// A control in the LUT creator; see `lut_panel.Grab`.
+    lut_control,
     /// A color wheel's puck, or its master slider, in the Inspector.
     wheel: struct { wheel: Wheel, master: bool, moved: bool = false },
     /// A clip's picture in the viewer, moving, scaling, or turning.
@@ -223,7 +234,7 @@ pub const Events = struct {
     exported: u32,
 };
 
-const DialogPurpose = enum(u8) { import, open, create, export_path, export_folder, lut };
+const DialogPurpose = enum(u8) { import, open, create, export_path, export_folder, lut, lut_export };
 
 pub const App = struct {
     width: i32 = 1280,
@@ -234,6 +245,13 @@ pub const App = struct {
     reduced_motion: bool = false,
     window: ?*s.SDL_Window = null,
     surface: ?backend.Surface = null,
+    /// Panels in windows of their own.
+    windows: windows.Windows = .{},
+    /// The window being drawn, for pictures kept once per window.
+    drawing: windows.Place = null,
+    /// The Panels menu's items: one per panel, then moving the focused one.
+    panel_menu: [panel_labels.len + 1][:0]const u8 = panel_labels ++ .{""},
+    window_label: [64]u8 = undefined,
     /// The macOS traffic lights, revealed by hovering the wordmark.
     window_controls: ui.WindowControls = .{},
     events: Events,
@@ -286,6 +304,8 @@ pub const App = struct {
     text_size: ui.NumberField = .{ .label = "Size", .range = .{ .min = project.Text.min_size, .max = project.Text.max_size, .value = project.default_text_size }, .step = 2 },
     text_media: ?u32 = null,
     text_focus: ?TextControl = null,
+    /// The LUT creator panel's look, preview, and controls.
+    lut_creator: lut_panel.Creator = .{},
     /// The Inspector's color wheels and their master sliders, showing the
     /// selected clip's; see `syncColor`.
     wheels: [3]ui.ColorWheel = .{ .{ .label = "Lift" }, .{ .label = "Gamma" }, .{ .label = "Gain" } },
@@ -295,18 +315,21 @@ pub const App = struct {
         .{ .label = "Gain master", .range = .{ .min = -1, .max = 1 }, .step = 0 },
     },
     /// The color menus' checks and the LUT menu's names, as they stood when it opened.
-    color_checks: [lut_menu_size + 2]?bool = @splat(null),
-    lut_labels: [lut_menu_size + 2][:0]const u8 = @splat(""),
+    // None, the LUTs, Import LUT, and Create LUT.
+    color_checks: [lut_menu_size + 3]?bool = @splat(null),
+    lut_labels: [lut_menu_size + 3][:0]const u8 = @splat(""),
     lut_names: [lut_menu_size][64]u8 = undefined,
     /// Whether the selected clip was picked by its picture in the viewer, so
     /// the arrow keys move the picture rather than the playhead.
     picture_picked: bool = false,
     /// The clip whose picture in the viewer is under the pointer.
     hover_picture: ?viewer_edit.ClipRef = null,
-    /// The panel whose Hide button is under the pointer.
-    hover_hide: ?Region = null,
+    /// The title-row button under the pointer.
+    hover_title: ?TitleButton = null,
+    /// Whether panels' own windows are saved for the next session.
+    windows_remembered: bool = false,
     /// Which panels the Panels menu checks as shown, as they stood when it opened.
-    panel_checks: [panel_labels.len]?bool = @splat(true),
+    panel_checks: [panel_labels.len + 1]?bool = @splat(true),
     /// The gap between panels under the pointer.
     hover_divider: ?ui.Dock.Divider = null,
     /// Where a moved panel would land if dropped now.
@@ -355,7 +378,17 @@ pub const App = struct {
         return .{ .events = events, .engine = engine, .exports = .{ .allocator = allocator, .event = events.exported }, .library = media.Library.init(allocator), .filmstrip = Filmstrip.create(allocator) catch null, .waveforms = Waveforms.create(allocator) catch null };
     }
 
+    /// Closes panels' own windows, saving where they were, and lets go of
+    /// every picture on a renderer. Call before the main window closes.
+    pub fn closeWindows(self: *App) void {
+        self.saveWindows();
+        for (std.enums.values(Region)) |region| self.releasePictures(region);
+        for (0..windows.count) |i| self.library.dropPosters(i);
+        self.windows.deinit();
+    }
+
     pub fn deinit(self: *App) void {
+        self.lut_creator.deinit();
         ui_typesetter.deinit();
         text_sizes.deinit(allocator);
         self.exports.deinit();
@@ -742,8 +775,22 @@ pub const App = struct {
     /// Every panel, to hide or show, opened from the header's Panels button.
     pub fn openPanelsMenu(self: *App, x: i32, y: i32) void {
         for (std.enums.values(Region), 0..) |region, i| self.panel_checks[i] = self.shown(region);
-        self.openMenu(.panels, &panel_labels, @backingInt(self.focus), x, y);
-        self.menu.checked = &self.panel_checks;
+        // Last, moving the focused panel to a window of its own, or back.
+        const title = self.focus.title();
+        const label: ?[:0]const u8 = if (self.windows.has(self.focus))
+            std.fmt.bufPrintSentinel(&self.window_label, "Return {s} to main window", .{title}, 0) catch null
+        else if (self.shown(self.focus) and self.dock.count() > 1)
+            std.fmt.bufPrintSentinel(&self.window_label, "Open {s} in new window", .{title}, 0) catch null
+        else
+            null;
+        var items: usize = panel_labels.len;
+        if (label) |text| {
+            self.panel_menu[items] = text;
+            self.panel_checks[items] = null;
+            items += 1;
+        }
+        self.openMenu(.panels, self.panel_menu[0..items], @backingInt(self.focus), x, y);
+        self.menu.checked = self.panel_checks[0..items];
     }
 
     /// The color inputs, with the selected clip's checked.
@@ -767,9 +814,25 @@ pub const App = struct {
         }
         self.lut_labels[listed + 1] = "Import LUT…";
         self.color_checks[listed + 1] = null;
+        self.lut_labels[listed + 2] = "Create LUT…";
+        self.color_checks[listed + 2] = null;
         const current: usize = if (clip.lut) |l| @min(l + 1, listed) else 0;
-        self.openMenu(.lut, self.lut_labels[0 .. listed + 2], current, x, y);
-        self.menu.checked = self.color_checks[0 .. listed + 2];
+        self.openMenu(.lut, self.lut_labels[0 .. listed + 3], current, x, y);
+        self.menu.checked = self.color_checks[0 .. listed + 3];
+    }
+
+    /// The LUT creator's input, with its current one checked.
+    pub fn openLutInputMenu(self: *App, x: i32, y: i32) void {
+        for (std.enums.values(model.ColorInput), 0..) |input, i| self.color_checks[i] = self.lut_creator.input == input;
+        self.openMenu(.lut_input, &input_labels, @backingInt(self.lut_creator.input), x, y);
+        self.menu.checked = self.color_checks[0..input_labels.len];
+    }
+
+    /// Shows the LUT creator and gives it the keyboard.
+    pub fn openLutCreator(self: *App) void {
+        if (!self.shown(.lut)) self.showPanel(.lut);
+        self.focus = .lut;
+        self.requestFrame();
     }
 
     /// The selected clip, as the timeline has it now.
@@ -809,13 +872,22 @@ pub const App = struct {
 
     /// Adds a .cube file to the project's LUTs and gives the selected clip its look.
     pub fn importLut(self: *App, path: []const u8) void {
-        const doc = &(self.doc orelse return);
-        const name = doc.addLut(path) catch |err| return self.explain(err);
+        const index = self.addLut(path) orelse return;
+        self.setClipLut(index);
+    }
+
+    /// Adds a .cube file to the project's LUTs, and returns where it is in them.
+    pub fn addLut(self: *App, path: []const u8) ?u32 {
+        const doc = &(self.doc orelse return null);
+        const name = doc.addLut(path) catch |err| {
+            self.explain(err);
+            return null;
+        };
         defer allocator.free(name);
         self.projectChanged();
-        const p = self.currentProject() orelse return;
-        self.setClipLut(p.lutIndex(name));
-        self.say(false, "LUT {s}", .{name});
+        self.say(false, "LUT {s} added to the project", .{name});
+        const p = self.currentProject() orelse return null;
+        return p.lutIndex(name);
     }
 
     /// Shows the selected clip's wheels, unless one is being dragged.
@@ -920,12 +992,15 @@ pub const App = struct {
             .input => if (i < input_labels.len) self.setClipInput(@fromBackingInt(@intCast(i))),
             .lut => {
                 const luts = if (self.currentProject()) |p| @min(p.luts.len, lut_menu_size) else 0;
-                if (i == 0) self.setClipLut(null) else if (i <= luts) self.setClipLut(@intCast(i - 1)) else self.showDialog(.lut);
+                if (i == 0) self.setClipLut(null) else if (i <= luts) self.setClipLut(@intCast(i - 1)) else if (i == luts + 1) self.showDialog(.lut) else self.openLutCreator();
+            },
+            .lut_input => if (i < input_labels.len) {
+                self.lut_creator.input = @fromBackingInt(@intCast(i));
             },
             .panels => if (i < panel_labels.len) {
                 const region: Region = @fromBackingInt(@intCast(i));
                 if (self.shown(region)) self.hidePanel(region) else self.showPanel(region);
-            },
+            } else self.togglePanelWindow(self.focus),
         }
     }
 
@@ -938,13 +1013,16 @@ pub const App = struct {
             .jump => "Jump by",
             .panels => "Panels",
             .add => "Add to Media",
-            .input => "Input",
+            .input, .lut_input => "Input",
             .lut => "LUT",
         };
     }
 
     /// The whole window, which menus stay inside.
+    /// The window a menu is open in, which it stays inside.
     pub fn viewport(self: *const App) ui.Rect {
+        const anchor = self.menu.anchor orelse return .{ .x = 0, .y = 0, .w = self.width, .h = self.height };
+        if (windows.placeOf(anchor.x)) |region| return self.windows.bounds(region);
         return .{ .x = 0, .y = 0, .w = self.width, .h = self.height };
     }
 
@@ -1622,6 +1700,12 @@ pub const App = struct {
                 const filters = [_]s.SDL_DialogFileFilter{ .{ .name = "LUTs", .pattern = "cube" }, .{ .name = "All files", .pattern = "*" } };
                 s.SDL_ShowOpenFileDialog(onDialog, userdata, w, &filters, filters.len, null, false);
             },
+            .lut_export => {
+                const filters = [_]s.SDL_DialogFileFilter{.{ .name = "LUTs", .pattern = "cube" }};
+                var name: [80]u8 = undefined;
+                const suggested = std.fmt.bufPrintSentinel(&name, "{s}.cube", .{std.mem.trim(u8, self.lut_creator.name.value(), " ")}, 0) catch "Look.cube";
+                s.SDL_ShowSaveFileDialog(onDialog, userdata, w, &filters, filters.len, suggested.ptr);
+            },
             .export_path => {
                 const filters = [_]s.SDL_DialogFileFilter{
                     .{ .name = "Video files", .pattern = "mp4;mov;mkv;webm" },
@@ -1670,6 +1754,11 @@ pub const App = struct {
         switch (result.purpose) {
             .import => self.importFiles(@ptrCast(result.paths.items)),
             .lut => if (result.paths.items.len > 0) self.importLut(result.paths.items[0]),
+            .lut_export => if (result.paths.items.len > 0) {
+                const path = allocator.dupeSentinel(u8, result.paths.items[0], 0) catch return;
+                defer allocator.free(path);
+                lut_panel.exportTo(self, path);
+            },
             .open => self.openProject(result.paths.items[0]),
             .create => self.createProject(result.paths.items[0]),
             .export_path => {
@@ -1717,7 +1806,127 @@ pub const App = struct {
     }
 
     pub fn view_layout(self: *const App) layout.Layout {
-        return layout.Layout.of(self.width, self.height, &self.dock);
+        var l = layout.Layout.of(self.width, self.height, &self.dock);
+        for (std.enums.values(Region)) |region| if (self.windows.has(region)) l.set(region, self.windows.panelRect(region));
+        return l;
+    }
+
+    // --- Windows -------------------------------------------------------------
+
+    /// The window `region` is in: null for the main one.
+    pub fn hostOf(self: *const App, region: Region) windows.Place {
+        return if (self.windows.has(region)) region else null;
+    }
+
+    pub fn sdlWindow(self: *const App, in: windows.Place) *s.SDL_Window {
+        if (in) |region| if (self.windows.open.get(region)) |w| return w.surface.window;
+        return self.window.?;
+    }
+
+    /// Whether any of the app's windows has the keyboard.
+    pub fn hasKeyboard(self: *const App) bool {
+        const focused = s.SDL_GetKeyboardFocus() orelse return false;
+        if (focused == self.window) return true;
+        return self.windows.byId(s.SDL_GetWindowID(focused)) != null;
+    }
+
+    pub fn rendererFor(self: *const App, in: windows.Place) *s.SDL_Renderer {
+        if (in) |region| if (self.windows.open.get(region)) |w| return w.surface.renderer;
+        return self.surface.?.renderer;
+    }
+
+    /// Moves `region` to a window of its own, at `at` on screen or else where
+    /// it was. The main window keeps at least one panel.
+    pub fn detach(self: *App, region: Region, at: ?[2]f32) void {
+        if (self.windows.has(region) or self.window == null) return;
+        const was = self.view_layout().rect(region);
+        const docked = self.dock.shown(layout.panel(region));
+        if (docked and !self.dock.hide(self.dockArea(), layout.panel(region))) return;
+        const width = @max(was.w, layout.window_min[0]) + 2 * layout.gap;
+        const height = @max(was.h, layout.window_min[1]) + 2 * layout.gap;
+        const corner = at orelse windows.toScreen(self.window.?, @floatFromInt(was.x), @floatFromInt(was.y));
+        // Pictures on the main window's renderer are made again on the new one.
+        self.releasePictures(region);
+        if (!self.windows.openAt(region, @intFromFloat(corner[0]), @intFromFloat(corner[1]), width, height)) {
+            if (docked) self.showPanel(region);
+            return self.say(true, "Couldn't open a window for {s}", .{region.title()});
+        }
+        self.focus = region;
+        self.hover_title = null;
+        self.panelsChanged();
+    }
+
+    /// Moves `region` to a window of its own, or back to the main window.
+    pub fn togglePanelWindow(self: *App, region: Region) void {
+        if (self.windows.has(region)) self.attach(region) else self.detach(region, null);
+    }
+
+    /// Puts `region` back in the main window, where it was.
+    pub fn attach(self: *App, region: Region) void {
+        if (!self.windows.has(region)) return;
+        self.closeWindow(region);
+        self.showPanel(region);
+    }
+
+    fn closeWindow(self: *App, region: Region) void {
+        self.releasePictures(region);
+        self.library.dropPosters(windows.index(region));
+        self.windows.close(region);
+        self.hover_title = null;
+    }
+
+    /// Lets go of `region`'s pictures on its window's renderer, as it moves
+    /// to another window; they're made again where it's drawn next.
+    fn releasePictures(self: *App, region: Region) void {
+        switch (region) {
+            .viewer => {
+                if (self.texture) |t| s.SDL_DestroyTexture(t);
+                self.texture = null;
+                self.texture_size = .{ 0, 0 };
+            },
+            .timeline => if (self.filmstrip) |strip| strip.clear(),
+            .lut => self.lut_creator.dropTextures(),
+            .media, .inspector => {},
+        }
+    }
+
+    /// Restores panels' own windows from the last session.
+    pub fn loadWindows(self: *App) void {
+        self.windows_remembered = true;
+        const file = user_files.path(allocator, "windows") orelse return;
+        defer allocator.free(file);
+        const saved = user_files.read(allocator, file) orelse return;
+        defer allocator.free(saved);
+        var lines = std.mem.tokenizeScalar(u8, saved, '\n');
+        while (lines.next()) |line| {
+            var words = std.mem.tokenizeScalar(u8, line, ' ');
+            const name = words.next() orelse continue;
+            const region = std.meta.stringToEnum(Region, name) orelse continue;
+            var numbers: [4]i32 = undefined;
+            for (&numbers) |*n| n.* = std.fmt.parseInt(i32, words.next() orelse "", 10) catch break;
+            if (words.next() != null) continue;
+            self.detach(region, .{ @floatFromInt(numbers[0]), @floatFromInt(numbers[1]) });
+            if (self.windows.open.get(region)) |w| _ = s.SDL_SetWindowSize(w.surface.window, @max(numbers[2], layout.window_min[0]), @max(numbers[3], layout.window_min[1]));
+        }
+    }
+
+    /// Saves where panels' own windows are, for the next session.
+    pub fn saveWindows(self: *const App) void {
+        if (!self.windows_remembered) return;
+        const file = user_files.path(allocator, "windows") orelse return;
+        defer allocator.free(file);
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+        for (std.enums.values(Region)) |region| if (self.windows.open.get(region)) |w| {
+            var x: c_int = 0;
+            var y: c_int = 0;
+            var width: c_int = 0;
+            var height: c_int = 0;
+            _ = s.SDL_GetWindowPosition(w.surface.window, &x, &y);
+            _ = s.SDL_GetWindowSize(w.surface.window, &width, &height);
+            out.writer.print("{s} {d} {d} {d} {d}\n", .{ @tagName(region), x, y, width, height }) catch return;
+        };
+        user_files.write(file, out.written());
     }
 
     // --- Panels --------------------------------------------------------------
@@ -1740,6 +1949,7 @@ pub const App = struct {
         self.clampTimelineView();
         self.requestFrame();
         self.saveDock();
+        self.saveWindows();
     }
 
     pub fn saveDock(self: *const App) void {
@@ -1752,38 +1962,63 @@ pub const App = struct {
         return layout.dockArea(self.width, self.height);
     }
 
-    /// The panel whose title, which picks the panel up, is at (x, y).
+    /// The docked panel whose title, which picks the panel up, is at (x, y).
     pub fn titleAt(self: *const App, x: i32, y: i32) ?Region {
         const l = self.view_layout();
-        for (std.enums.values(Region)) |region| if (layout.titleRect(l.rect(region)).contains(x, y)) return region;
+        for (std.enums.values(Region)) |region| if (!self.windows.has(region) and layout.titleRect(l.rect(region)).contains(x, y)) return region;
         return null;
     }
 
-    /// The panel whose title row is at (x, y).
+    /// The docked panel whose title row is at (x, y).
     pub fn titleRowAt(self: *const App, x: i32, y: i32) ?Region {
         const l = self.view_layout();
-        for (std.enums.values(Region)) |region| if (layout.titleRow(l.rect(region)).contains(x, y)) return region;
+        for (std.enums.values(Region)) |region| if (!self.windows.has(region) and layout.titleRow(l.rect(region)).contains(x, y)) return region;
         return null;
     }
 
-    /// The panel whose Hide button is at (x, y). The last panel shown has none.
-    pub fn hideButtonAt(self: *const App, x: i32, y: i32) ?Region {
-        if (self.dock.count() < 2) return null;
-        const l = self.view_layout();
-        for (std.enums.values(Region)) |region| if (self.shown(region) and ui.Dock.closeRect(l.rect(region)).contains(x, y)) return region;
+    /// Where a panel's title-row button goes. Docked panels have Hide, then
+    /// the one that moves them to a window, while another panel stays docked;
+    /// a panel in its own window has the one that brings it back.
+    pub fn titleButtonRect(self: *const App, button: TitleButton) ?Rect {
+        if (!self.shown(button.region)) return null;
+        const r = self.view_layout().rect(button.region);
+        const detached = self.windows.has(button.region);
+        return switch (button.action) {
+            .attach => if (detached) ui.Dock.actionRect(r, 0) else null,
+            .hide => if (!detached and self.dock.count() > 1) ui.Dock.actionRect(r, 0) else null,
+            .detach => if (!detached and self.dock.count() > 1) ui.Dock.actionRect(r, 1) else null,
+        };
+    }
+
+    pub fn titleButtonAt(self: *const App, x: i32, y: i32) ?TitleButton {
+        for (std.enums.values(Region)) |region| for ([_]@FieldType(TitleButton, "action"){ .hide, .detach, .attach }) |action| {
+            const button = TitleButton{ .region = region, .action = action };
+            if (self.titleButtonRect(button)) |r| if (r.contains(x, y)) return button;
+        };
         return null;
     }
 
+    pub fn pressTitleButton(self: *App, button: TitleButton) void {
+        switch (button.action) {
+            .hide => self.hidePanel(button.region),
+            .detach => self.detach(button.region, null),
+            .attach => self.attach(button.region),
+        }
+    }
+
+    /// Whether `region` is shown, docked or in a window of its own.
     pub fn shown(self: *const App, region: Region) bool {
-        return self.dock.shown(layout.panel(region));
+        return self.dock.shown(layout.panel(region)) or self.windows.has(region);
     }
 
     /// Hides `region`; the panels beside it take its space, and focus moves on
-    /// if it was there.
+    /// if it was there. A panel in its own window closes it.
     pub fn hidePanel(self: *App, region: Region) void {
-        if (!self.dock.hide(self.dockArea(), layout.panel(region))) return;
+        if (self.windows.has(region)) {
+            self.closeWindow(region);
+        } else if (!self.dock.hide(self.dockArea(), layout.panel(region))) return;
         if (self.focus == region) self.focus = self.nextShown(region, false);
-        self.hover_hide = null;
+        self.hover_title = null;
         self.panelsChanged();
     }
 
@@ -1797,9 +2032,11 @@ pub const App = struct {
     }
 
     /// The next shown panel after `region`, or before it when `backward`.
+    /// Only panels in the same window take turns.
     pub fn nextShown(self: *const App, region: Region, backward: bool) Region {
+        const host = self.hostOf(region);
         var next = region.next(backward);
-        while (!self.shown(next) and next != region) next = next.next(backward);
+        while ((!self.shown(next) or self.hostOf(next) != host) and next != region) next = next.next(backward);
         return next;
     }
 
@@ -1810,6 +2047,8 @@ pub const App = struct {
 
     /// Docks the focused panel along an edge of the window, as dragging it there would.
     pub fn dockFocused(self: *App, side: ui.Dock.Side) void {
+        // A panel in its own window comes back first.
+        self.attach(self.focus);
         self.dock.move(self.dockArea(), layout.panel(self.focus), .{ .target = null, .side = side });
         self.panelsChanged();
     }

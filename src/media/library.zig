@@ -42,6 +42,8 @@ extern fn cut_probe(path: [*:0]const u8, info: *Info, max_w: c_int, max_h: c_int
 extern fn cut_media_free(info: *Info) void;
 
 /// Poster frames are decoded at this size or smaller, keeping their aspect ratio.
+/// Windows that can show posters: the main one and each panel's own.
+pub const max_windows = 8;
 pub const poster_width = 640;
 pub const poster_height = 360;
 
@@ -50,7 +52,15 @@ pub const Clip = struct {
     path: [:0]u8,
     state: enum { reading, ready, failed } = .reading,
     info: Info = .{},
-    poster: ?*s.SDL_Texture = null,
+    /// The poster frame's RGBA pixels, `info.poster_width` across, and its
+    /// picture on each window's renderer; see `preparePosters`.
+    poster_pixels: []u8 = &.{},
+    posters: [max_windows]?*s.SDL_Texture = @splat(null),
+
+    /// The poster frame's picture in window `window`.
+    pub fn poster(self: *const Clip, window: usize) ?*s.SDL_Texture {
+        return self.posters[window];
+    }
 
     /// The file name, for display and accessibility.
     pub fn name(self: *const Clip) [:0]const u8 {
@@ -84,7 +94,8 @@ pub const Library = struct {
 
     pub fn deinit(self: *Library) void {
         for (self.clips.items) |clip| {
-            if (clip.poster) |texture| s.SDL_DestroyTexture(texture);
+            for (clip.posters) |picture| if (picture) |texture| s.SDL_DestroyTexture(texture);
+            self.allocator.free(clip.poster_pixels);
             self.allocator.free(clip.path);
         }
         self.clips.deinit(self.allocator);
@@ -154,9 +165,26 @@ pub const Library = struct {
         }
     }
 
-    /// Applies a finished read to its clip, uploading the poster frame. Returns
+    /// Makes posters' pictures for window `window` on `renderer`, where they're
+    /// missing. Call before drawing that window.
+    pub fn preparePosters(self: *Library, window: usize, renderer: *s.SDL_Renderer) void {
+        for (self.clips.items) |*clip| {
+            if (clip.posters[window] != null or clip.poster_pixels.len == 0) continue;
+            clip.posters[window] = backend.texture(renderer, clip.info.poster_width, clip.info.poster_height, clip.poster_pixels) catch null;
+        }
+    }
+
+    /// Lets go of posters' pictures for window `window`, before it closes.
+    pub fn dropPosters(self: *Library, window: usize) void {
+        for (self.clips.items) |*clip| if (clip.posters[window]) |texture| {
+            s.SDL_DestroyTexture(texture);
+            clip.posters[window] = null;
+        };
+    }
+
+    /// Applies a finished read to its clip, keeping the poster frame. Returns
     /// the clip's index, or null when the event is not a read or the clip was removed.
-    pub fn finish(self: *Library, renderer: *s.SDL_Renderer, event: *const s.SDL_Event) ?usize {
+    pub fn finish(self: *Library, event: *const s.SDL_Event) ?usize {
         if (event.type != self.event) return null;
         const result: *Result = @ptrCast(@alignCast(event.user.data1 orelse return null));
         defer {
@@ -170,7 +198,7 @@ pub const Library = struct {
             if (result.info.poster) |pixels| {
                 const w = result.info.poster_width;
                 const h = result.info.poster_height;
-                clip.poster = backend.texture(renderer, w, h, pixels[0..@intCast(w * h * 4)]) catch null;
+                clip.poster_pixels = self.allocator.dupe(u8, pixels[0..@intCast(w * h * 4)]) catch &.{};
             }
             return i;
         };

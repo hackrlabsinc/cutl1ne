@@ -14,10 +14,12 @@ const shortcut = @import("shortcut.zig");
 const export_panel = @import("ui/export_panel.zig");
 const scrollbars = @import("ui/scrollbars.zig");
 const form = @import("ui/form.zig");
+const lut_panel = @import("ui/lut_panel.zig");
 const viewer_edit = @import("ui/viewer_edit.zig");
 const keymap = @import("keymap.zig");
 const settings_window = @import("ui/settings_window.zig");
 const app_mod = @import("app.zig");
+const windows = @import("windows.zig");
 const App = app_mod.App;
 const Control = app_mod.Control;
 const Rect = ui.Rect;
@@ -88,9 +90,15 @@ pub fn binRect(a: *const App) Rect {
 }
 /// The + button in Media's title row, before its Hide button, that imports
 /// files or adds text.
+/// Left of the Media panel's title-row buttons.
 fn addMediaRect(a: *const App) Rect {
-    const hide = ui.Dock.closeRect(a.view_layout().media);
-    return .{ .x = hide.x - 4 - hide.w, .y = hide.y, .w = hide.w, .h = hide.h };
+    var buttons: u8 = 0;
+    for ([_]@FieldType(app_mod.TitleButton, "action"){ .hide, .detach, .attach }) |action| {
+        if (a.titleButtonRect(.{ .region = .media, .action = action }) != null) buttons += 1;
+    }
+    var r = ui.Dock.actionRect(a.view_layout().media, @max(buttons, 1));
+    r.x -= 4;
+    return r;
 }
 
 /// The part of the Inspector that scrolls: everything below its title row.
@@ -277,40 +285,73 @@ pub fn draw(a: *const App, c: Canvas) void {
     }
     if (a.filmstrip) |strip| strip.beginFrame();
     drawHeader(a, c);
-    const l = a.view_layout();
     const moving: ?ui.Dock.Panel = if (a.drag == .panel and a.drag.panel.moving) a.drag.panel.panel else null;
     for (std.enums.values(Region)) |region| {
-        if (!a.shown(region)) continue;
-        const r = l.rect(region);
-        const p = layout.panel(region);
-        // The panel being moved fades back, so the drop area reads above it.
-        var panel = c;
-        if (moving == p) panel.opacity *= 0.45;
-        if (a.keyboard_focus and a.focus == region) panel.rounded(.{ .x = r.x - 2, .y = r.y - 2, .w = r.w + 4, .h = r.h + 4 }, ui.Dock.radius + 2, t.ring);
-        panel.rounded(r, ui.Dock.radius, t.panel);
-        // The grip slides in before the title, which moves aside for it.
-        a.dock.drawGrip(panel, p, r.x + 12, r.y + 10, t);
-        const hovered = a.dock.hovered == p or moving == p;
-        panel.text(r.x + 14 + a.dock.titleShift(p), r.y + 11, region.title(), if (a.focus == region or hovered) t.ink else t.muted);
-        if (a.dock.count() > 1) a.dock.drawClose(panel, p, ui.Dock.closeRect(r), a.hover_hide == region, t);
-        const clipped = panel.clipTo(r);
-        defer clipped.unclip(c);
-        switch (region) {
-            .media => drawMedia(a, clipped),
-            .viewer => drawViewer(a, clipped),
-            .inspector => drawInspector(a, clipped),
-            .timeline => drawTimeline(a, clipped),
-        }
+        if (a.dock.shown(layout.panel(region))) drawPanel(a, c, region, moving);
     }
     const area = a.dockArea();
     const divider: ?ui.Dock.Divider = if (a.drag == .divider) a.drag.divider else if (a.drag == .none) a.hover_divider else null;
     if (divider) |d| ui.Dock.drawDivider(c, a.dock.dividerRect(a.dock.rects(area), d), a.dock.axis(d), t);
     if (moving != null) if (a.dock_drop) |drop| ui.Dock.drawDrop(c, a.dock.previewRect(area, drop), t);
-    if (a.drag == .media) drawMediaGhost(a, c);
-    a.menu.draw(c, a.viewport(), t);
+    drawOverlays(a, c, null);
     export_panel.draw(a, c);
     drawTip(a, c);
     settings_window.draw(a, c);
+}
+
+/// A panel in a window of its own, filling it. `c` is shifted to the window.
+pub fn drawWindow(a: *const App, c: Canvas, region: Region) void {
+    c.color(a.theme.background);
+    _ = s.SDL_RenderClear(c.renderer);
+    if (a.doc == null) return;
+    drawPanel(a, c, region, null);
+    drawOverlays(a, c, region);
+}
+
+/// What floats over the panels in window `place`: a menu opened there, and
+/// media dragged over it.
+fn drawOverlays(a: *const App, c: Canvas, place: windows.Place) void {
+    if (a.drag == .media and windows.placeOf(a.pointer[0]) == place) drawMediaGhost(a, c);
+    if (a.menu.anchor) |anchor| if (windows.placeOf(anchor.x) == place) a.menu.draw(c, a.viewport(), a.theme);
+}
+
+/// A panel's background, title, title-row buttons, and contents.
+fn drawPanel(a: *const App, c: Canvas, region: Region, moving: ?ui.Dock.Panel) void {
+    const t = a.theme;
+    const r = a.view_layout().rect(region);
+    const p = layout.panel(region);
+    const detached = a.windows.has(region);
+    // The panel being moved fades back, so the drop area reads above it.
+    var panel = c;
+    if (moving == p) panel.opacity *= 0.45;
+    if (a.keyboard_focus and a.focus == region) panel.rounded(.{ .x = r.x - 2, .y = r.y - 2, .w = r.w + 4, .h = r.h + 4 }, ui.Dock.radius + 2, t.ring);
+    panel.rounded(r, ui.Dock.radius, t.panel);
+    const hovered = a.dock.hovered == p or moving == p;
+    if (detached) {
+        panel.text(r.x + 14, r.y + 11, region.title(), t.ink);
+        const back = app_mod.TitleButton{ .region = region, .action = .attach };
+        if (a.titleButtonRect(back)) |spot| {
+            const over = std.meta.eql(a.hover_title, back);
+            (ui.Button{ .label = "Return to main window", .icon = ui.Icon.lucide.arrow_down_left_from_square, .label_hidden = true, .subdued = true }).drawQuiet(panel, spot, t, if (over) 0.8 else 0);
+        }
+    } else {
+        // The grip slides in before the title, which moves aside for it.
+        a.dock.drawGrip(panel, p, r.x + 12, r.y + 10, t);
+        panel.text(r.x + 14 + a.dock.titleShift(p), r.y + 11, region.title(), if (a.focus == region or hovered) t.ink else t.muted);
+        const hide = app_mod.TitleButton{ .region = region, .action = .hide };
+        if (a.titleButtonRect(hide)) |spot| a.dock.drawClose(panel, p, spot, std.meta.eql(a.hover_title, hide), t);
+        const out = app_mod.TitleButton{ .region = region, .action = .detach };
+        if (a.titleButtonRect(out)) |spot| a.dock.drawAction(panel, p, spot, "Open in new window", ui.Icon.lucide.arrow_up_right_from_square, std.meta.eql(a.hover_title, out), t);
+    }
+    const clipped = panel.clipTo(r);
+    defer clipped.unclip(c);
+    switch (region) {
+        .media => drawMedia(a, clipped),
+        .viewer => drawViewer(a, clipped),
+        .inspector => drawInspector(a, clipped),
+        .timeline => drawTimeline(a, clipped),
+        .lut => lut_panel.draw(a, clipped),
+    }
 }
 
 /// The name and first shortcut of the header button the pointer rests on, below it.
@@ -486,7 +527,7 @@ fn drawMedia(a: *const App, c: Canvas) void {
         }
         const clip = a.library.byPath(m.path);
         if (clip) |info| {
-            if (info.poster) |texture| list.image(texture, layout.fitInside(thumb, info.info.poster_width, info.info.poster_height)) else if (info.state == .ready and info.info.has_video == 0) list.centerSized(thumb, "Audio", 0x8c8c8c, 11);
+            if (info.poster(windows.index(a.drawing))) |texture| list.image(texture, layout.fitInside(thumb, info.info.poster_width, info.info.poster_height)) else if (info.state == .ready and info.info.has_video == 0) list.centerSized(thumb, "Audio", 0x8c8c8c, 11);
         }
         const text_x = thumb.x + thumb.w + 12;
         const row_text = list.clipTo(.{ .x = text_x, .y = row.y, .w = row.x + row.w - text_x - 8, .h = row.h });
@@ -1040,7 +1081,7 @@ fn drawFilmstrip(a: *const App, c: Canvas, area: Rect, visible: Rect, track_inde
         const at = std.math.clamp(a.view.frameAt(r, middle), clip.at, clip.end() - 1);
         const frame = filmstrip.snap(track.sourceFrame(clip_index, at), frames_per_tile);
         const texture = if (a.filmstrip) |strip| strip.get(.{ .media = file.id, .frame = frame }, file.path, rate.seconds(frame), thumb_w) else null;
-        if (texture orelse file.poster) |picture| c.image(picture, tile);
+        if (texture orelse file.poster(windows.index(a.drawing))) |picture| c.image(picture, tile);
     }
 }
 
@@ -1146,10 +1187,7 @@ fn drawMediaGhost(a: *const App, c: Canvas) void {
     if (a.drag.media.landing != null) return;
     const p = a.currentProject() orelse return;
     const m = p.media[a.drag.media.media];
-    var x: f32 = 0;
-    var y: f32 = 0;
-    _ = s.SDL_GetMouseState(&x, &y);
-    const r = Rect{ .x = @as(i32, @intFromFloat(x / App.density)) + 10, .y = @as(i32, @intFromFloat(y / App.density)) + 10, .w = c.measure(m.name) + 20, .h = 28 };
+    const r = Rect{ .x = a.pointer[0] + 10, .y = a.pointer[1] + 10, .w = c.measure(m.name) + 20, .h = 28 };
     c.shadow(r, 8, 4, 2, a.theme);
     c.rounded(r, 8, a.theme.raised);
     var name: [256]u8 = undefined;
