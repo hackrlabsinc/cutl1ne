@@ -50,7 +50,14 @@ pub fn formatValue(buffer: []u8, property: model.Property, v: f32) []const u8 {
 const track_actions = [_][:0]const u8{"Delete track"};
 
 /// What the open menu acts on.
-pub const MenuFor = union(enum) { track: usize, speed, jump };
+pub const MenuFor = union(enum) { track: usize, speed, jump, panels };
+
+/// The Panels menu's items, one per panel in `Region` order.
+const panel_labels = blk: {
+    var labels: [std.enums.values(Region).len][:0]const u8 = undefined;
+    for (std.enums.values(Region), 0..) |region, i| labels[i] = region.title();
+    break :blk labels;
+};
 
 /// Playback speeds offered by the speed button, in both directions.
 pub const transport_speeds = [_]f64{ 0.25, 0.5, 1, 1.5, 2, 4 };
@@ -138,7 +145,7 @@ pub const Edge = union(enum) {
 };
 
 /// Buttons and other click targets outside the panels' own content.
-pub const Control = enum { settings, code, export_project, play, play_backward, jump_back, jump_forward, speed, add_video, add_audio, new_project, open_project };
+pub const Control = enum { settings, code, export_project, panels, play, play_backward, jump_back, jump_forward, speed, add_video, add_audio, new_project, open_project };
 
 pub const Events = struct {
     /// File dialog results carry a list of paths and what to do with them.
@@ -199,6 +206,10 @@ pub const App = struct {
     hover_expand: ?usize = null,
     /// The button adding a track under the pointer.
     hover_add: ?model.Kind = null,
+    /// The panel whose Hide button is under the pointer.
+    hover_hide: ?Region = null,
+    /// Which panels the Panels menu checks as shown, as they stood when it opened.
+    panel_checks: [panel_labels.len]?bool = @splat(true),
     /// The gap between panels under the pointer.
     hover_divider: ?ui.Dock.Divider = null,
     /// Where a moved panel would land if dropped now.
@@ -557,6 +568,7 @@ pub const App = struct {
     /// Opens a menu of `labels` at (x, y), with `current` highlighted.
     fn openMenu(self: *App, purpose: MenuFor, labels: []const [:0]const u8, current: usize, x: i32, y: i32) void {
         self.menu.labels = labels;
+        self.menu.checked = &.{};
         self.menu_for = purpose;
         // The menu covers what was hovered, so nothing beneath it stays highlighted.
         self.hover_edge = null;
@@ -576,6 +588,13 @@ pub const App = struct {
     /// The playback speeds, opened from the speed button.
     pub fn openSpeedMenu(self: *App, x: i32, y: i32) void {
         self.openMenu(.speed, &speed_labels, self.transport_speed, x, y);
+    }
+
+    /// Every panel, to hide or show, opened from the header's Panels button.
+    pub fn openPanelsMenu(self: *App, x: i32, y: i32) void {
+        for (std.enums.values(Region), 0..) |region, i| self.panel_checks[i] = self.shown(region);
+        self.openMenu(.panels, &panel_labels, @backingInt(self.focus), x, y);
+        self.menu.checked = &self.panel_checks;
     }
 
     /// How far the jump buttons move, opened by right-clicking them.
@@ -599,6 +618,10 @@ pub const App = struct {
                 self.jump = i;
                 self.savePlayback();
             },
+            .panels => if (i < panel_labels.len) {
+                const region: Region = @fromBackingInt(@intCast(i));
+                if (self.shown(region)) self.hidePanel(region) else self.showPanel(region);
+            },
         }
     }
 
@@ -609,6 +632,7 @@ pub const App = struct {
             .track => "Track menu",
             .speed => "Playback speed",
             .jump => "Jump by",
+            .panels => "Panels",
         };
     }
 
@@ -1003,7 +1027,7 @@ pub const App = struct {
     /// The Export button lists exports instead, once there are some.
     pub fn updateTip(self: *App, now: u64) bool {
         const draw = @import("draw.zig");
-        const over: ?Control = for ([_]Control{ .settings, .code, .export_project }) |control| {
+        const over: ?Control = for ([_]Control{ .panels, .settings, .code, .export_project }) |control| {
             if (draw.controlRect(self, control).contains(self.pointer[0], self.pointer[1])) break control;
         } else null;
         const wanted = if (over == .export_project and self.exports.jobs.items.len > 0) null else over;
@@ -1270,6 +1294,48 @@ pub const App = struct {
         const l = self.view_layout();
         for (std.enums.values(Region)) |region| if (layout.titleRect(l.rect(region)).contains(x, y)) return region;
         return null;
+    }
+
+    /// The panel whose title row is at (x, y).
+    pub fn titleRowAt(self: *const App, x: i32, y: i32) ?Region {
+        const l = self.view_layout();
+        for (std.enums.values(Region)) |region| if (layout.titleRow(l.rect(region)).contains(x, y)) return region;
+        return null;
+    }
+
+    /// The panel whose Hide button is at (x, y). The last panel shown has none.
+    pub fn hideButtonAt(self: *const App, x: i32, y: i32) ?Region {
+        if (self.dock.count() < 2) return null;
+        const l = self.view_layout();
+        for (std.enums.values(Region)) |region| if (self.shown(region) and ui.Dock.closeRect(l.rect(region)).contains(x, y)) return region;
+        return null;
+    }
+
+    pub fn shown(self: *const App, region: Region) bool {
+        return self.dock.shown(layout.panel(region));
+    }
+
+    /// Hides `region`; the panels beside it take its space, and focus moves on
+    /// if it was there.
+    pub fn hidePanel(self: *App, region: Region) void {
+        if (!self.dock.hide(self.dockArea(), layout.panel(region))) return;
+        if (self.focus == region) self.focus = self.nextShown(region, false);
+        self.hover_hide = null;
+        self.panelsChanged();
+    }
+
+    /// Shows `region` where it was, and focuses it.
+    pub fn showPanel(self: *App, region: Region) void {
+        self.dock.show(self.dockArea(), layout.panel(region), region.home());
+        self.focus = region;
+        self.panelsChanged();
+    }
+
+    /// The next shown panel after `region`, or before it when `backward`.
+    pub fn nextShown(self: *const App, region: Region, backward: bool) Region {
+        var next = region.next(backward);
+        while (!self.shown(next) and next != region) next = next.next(backward);
+        return next;
     }
 
     /// The panel being moved, whose grip stays shown.

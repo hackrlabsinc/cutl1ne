@@ -293,4 +293,14 @@ wait(lambda: find(find(find(settings(), "Layouts"), "Layouts"), "Mine"), "the sa
 keys("Escape")
 wait(lambda: settings() is None, "Escape closes Settings again")
 
-print("cutl1ne: imported files are read; Enter places video with linked audio and saves; arrows, Shift, ruler clicks and drags, and AT-SPI scrub; Space plays and pauses; S cuts; Delete, undo and redo; dragging resizes a track; Shift+] and the Inspector change a clip's speed; Edit as code opens the file and outside edits reload; Export writes a 3 s file; Settings saves the theme, a new shortcut that works at once, and a named layout")
+# Panels: a panel's Hide button hides it, and the Panels menu shows it again.
+act(find(panel("Media"), "Hide Media"))
+wait(lambda: panel("Media") is None, "Hide Media hides the Media panel")
+act(find(window, "Panels"))
+panels_menu = lambda: next((c for c in window if c.name == "Panels" and c.getRole() == spi.ROLE_MENU), None)
+wait(panels_menu, "the Panels button opens its menu")
+assert [(item.name, state(item, spi.STATE_CHECKED)) for item in panels_menu()] == [("Media", False), ("Viewer", True), ("Inspector", True), ("Timeline", True)]
+act(find(panels_menu(), "Media"))
+wait(lambda: panel("Media") is not None and bin() is not None, "choosing Media brings it back")
+
+print("cutl1ne: imported files are read; Enter places video with linked audio and saves; arrows, Shift, ruler clicks and drags, and AT-SPI scrub; Space plays and pauses; S cuts; Delete, undo and redo; dragging resizes a track; Shift+] and the Inspector change a clip's speed; Edit as code opens the file and outside edits reload; Export writes a 3 s file; Settings saves the theme, a new shortcut that works at once, and a named layout; panels hide and show again")

@@ -19,6 +19,17 @@ pub const Region = enum {
         };
     }
 
+    /// Where the panel goes when shown again with none of its old neighbors
+    /// left: where the standard layout has it.
+    pub fn home(self: Region) ui.Dock.Drop {
+        return switch (self) {
+            .media => .{ .target = panel(.viewer), .side = .left },
+            .viewer => .{ .target = panel(.inspector), .side = .left },
+            .inspector => .{ .target = panel(.viewer), .side = .right },
+            .timeline => .{ .target = null, .side = .bottom },
+        };
+    }
+
     /// Tab moves forward through the panels and wraps; Shift+Tab moves back.
     pub fn next(self: Region, backward: bool) Region {
         const count = std.enums.values(Region).len;
@@ -88,6 +99,11 @@ pub fn titleRect(r: Rect) Rect {
     return .{ .x = r.x, .y = r.y, .w = @min(@max(0, r.w - 100), 100), .h = 36 };
 }
 
+/// A panel's title row, which shows its grip and its Hide button while pointed at.
+pub fn titleRow(r: Rect) Rect {
+    return .{ .x = r.x, .y = r.y, .w = r.w, .h = 36 };
+}
+
 pub const Layout = struct {
     header: Rect,
     media: Rect,
@@ -116,6 +132,7 @@ pub const Layout = struct {
         };
     }
 
+    /// Hidden panels have empty rectangles, so nothing lands in them.
     pub fn regionAt(self: Layout, x: i32, y: i32) ?Region {
         for (std.enums.values(Region)) |region| if (self.rect(region).contains(x, y)) return region;
         return null;
@@ -187,12 +204,14 @@ test "the default arrangement matches the earlier fixed layout at 1280 × 800" {
     try std.testing.expectEqual(Rect{ .x = 8, .y = 520, .w = 1264, .h = 272 }, l.timeline);
 }
 
-test "a saved arrangement is used only when it holds every panel" {
+test "a saved arrangement is used when it's valid, and may leave panels hidden" {
     var buffer: [64]u8 = undefined;
     const saved = dock("r0.300(3,c0.500(r0.500(0,2),1))\n");
     try std.testing.expectEqualStrings("r0.300(3,c0.500(r0.500(0,2),1))", try saved.format(&buffer));
     try std.testing.expectEqual(@as(i32, timeline_min_height), saved.min[panel(.timeline)][1]);
-    for ([_][]const u8{ "r0.5(0,1)", "garbage" }) |bad| {
+    const partial = dock("r0.5(0,1)");
+    try std.testing.expect(partial.shown(panel(.viewer)) and !partial.shown(panel(.timeline)));
+    for ([_][]const u8{ "r0.5(0,0)", "garbage" }) |bad| {
         try std.testing.expectEqualStrings(default_dock, try dock(bad).format(&buffer));
     }
 }

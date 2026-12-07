@@ -110,7 +110,7 @@ On macOS, use Command (⌘) in place of Ctrl for the shortcuts below, except Ctr
 
 Later video tracks cover earlier ones: V2 plays over V1. Tab, Shift+Tab, and F6 move between panels.
 
-Arrange the panels as you like. Drag a panel by its title to move it: drop it on a side of another panel to split that panel, on its middle to swap the two, or near an edge of the window to run it along that edge. Drag the gaps between panels to resize them. Alt+Shift and an arrow key moves the focused panel to that edge of the window. The arrangement is kept for next time, unless Settings › Layouts names another to open with.
+Arrange the panels as you like. Drag a panel by its title to move it: drop it on a side of another panel to split that panel, on its middle to swap the two, or near an edge of the window to run it along that edge. Drag the gaps between panels to resize them. Alt+Shift and an arrow key moves the focused panel to that edge of the window. To hide a panel, use the × at the right of its title, or Alt+Shift+H for the focused panel; the panels beside it take its space. The Panels button at the top right, or Alt+Shift+P, lists the panels with a check beside those shown; choose one to hide it, or to show it again where it was. The arrangement is kept for next time, unless Settings › Layouts names another to open with.
 
 ### Exporting
 

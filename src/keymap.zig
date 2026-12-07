@@ -206,6 +206,8 @@ pub const Action = enum {
     dock_right,
     dock_top,
     dock_bottom,
+    hide_panel,
+    panels_menu,
 
     pub fn label(self: Action) [:0]const u8 {
         return switch (self) {
@@ -233,6 +235,8 @@ pub const Action = enum {
             .dock_right => "Dock panel right",
             .dock_top => "Dock panel top",
             .dock_bottom => "Dock panel bottom",
+            .hide_panel => "Hide panel",
+            .panels_menu => "Show or hide panels",
         };
     }
 
@@ -242,7 +246,7 @@ pub const Action = enum {
             .undo, .redo, .cut, .delete => .editing,
             .play_pause, .play_backward, .pause, .play_forward, .jump_back, .jump_forward => .playback,
             .clip_slower, .clip_faster, .zoom_in, .zoom_out => .timeline,
-            .dock_left, .dock_right, .dock_top, .dock_bottom => .panels,
+            .dock_left, .dock_right, .dock_top, .dock_bottom, .hide_panel, .panels_menu => .panels,
         };
     }
 
@@ -281,6 +285,8 @@ pub const Action = enum {
             .dock_right => .{ .{ .key = s.SDLK_RIGHT, .alt = true, .shift = true }, null },
             .dock_top => .{ .{ .key = s.SDLK_UP, .alt = true, .shift = true }, null },
             .dock_bottom => .{ .{ .key = s.SDLK_DOWN, .alt = true, .shift = true }, null },
+            .hide_panel => .{ .{ .key = s.SDLK_H, .alt = true, .shift = true }, null },
+            .panels_menu => .{ .{ .key = s.SDLK_P, .alt = true, .shift = true }, null },
         };
     }
 };

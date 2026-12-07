@@ -13,6 +13,7 @@ const app_mod = @import("app.zig");
 const settings_window = @import("ui/settings_window.zig");
 const keymap = @import("keymap.zig");
 const about = @import("about.zig");
+const project = @import("project/project.zig");
 const App = app_mod.App;
 const Region = layout.Region;
 
@@ -33,6 +34,7 @@ pub const ids = struct {
     pub const jump_back = 31;
     pub const jump_forward = 32;
     pub const speed_menu = 33;
+    pub const panels = 35;
 
     pub const Group = enum(u8) {
         control = 0,
@@ -51,6 +53,8 @@ pub const ids = struct {
         export_panel,
         /// Settings controls; see `settings_window.act`.
         settings,
+        /// Each panel's Hide button, numbered as `Region` orders panels.
+        hide_panel,
     };
 
     /// Export panel controls. Each export has two IDs from `job`, and each
@@ -155,6 +159,7 @@ pub const Accessibility = struct {
         h.update(std.mem.asBytes(&@as(u8, @intFromBool(app.statusText() != null))));
         h.update(std.mem.asBytes(&app.recent.paths.items.len));
         h.update(std.mem.asBytes(&@as(u8, @intFromBool(app.menuOpen()))));
+        for (std.enums.values(Region)) |region| h.update(std.mem.asBytes(&@as(u8, @intFromBool(app.shown(region)))));
         if (app.currentProject()) |p| h.update(std.mem.asBytes(&p.media.len));
         if (app.timeline()) |t| for (t.tracks.items) |track| h.update(std.mem.asBytes(&track.clips.items.len));
         var info = draw.Inspector{};
@@ -216,14 +221,17 @@ pub const Accessibility = struct {
             }
             return;
         }
+        self.topNode(&b, w, .{ .name = "Panels", .role = .button, .disabled = false, .focused = false }, ids.panels);
         self.topNode(&b, w, .{ .name = "Settings", .role = .button, .disabled = false, .focused = false }, ids.settings);
         self.topNode(&b, w, .{ .name = "Edit as code", .role = .button, .disabled = false, .focused = false }, ids.code);
         self.exportNodes(&b, w, app);
         if (app.statusText()) |text| self.status(&b, w, text);
         const p = app.currentProject() orelse return;
         const timeline = app.timeline() orelse return;
-        var panels: [4]*access.Node = undefined;
+        // Hidden panels, and what's in them, are left out.
+        var panels: [4]?*access.Node = @splat(null);
         for (std.enums.values(Region), 0..) |region, i| {
+            if (!app.shown(region)) continue;
             // Panels report focus only when no child holds it.
             const owns = switch (region) {
                 .media => p.media.len == 0,
@@ -231,63 +239,86 @@ pub const Accessibility = struct {
                 .inspector => app.selection.track == null or app.selection.clip != null,
                 .timeline => app.selection.track == null,
             };
-            panels[i] = b.node(w, .{ .name = region.title(), .role = .tab_panel, .disabled = false, .focused = kb and app.focus == region and owns }, ids.of(.panel, i));
-            if (rebuild) self.top.append(std.heap.c_allocator, panels[i]) catch {};
+            const panel = b.node(w, .{ .name = region.title(), .role = .tab_panel, .disabled = false, .focused = kb and app.focus == region and owns }, ids.of(.panel, i));
+            if (rebuild) self.top.append(std.heap.c_allocator, panel) catch {};
+            var hide: [32]u8 = undefined;
+            const last = app.dock.count() < 2;
+            _ = b.node(panel, .{ .name = std.fmt.bufPrintSentinel(&hide, "Hide {s}", .{region.title()}, 0) catch "Hide", .role = .button, .disabled = last, .focused = false }, ids.of(.hide_panel, i));
+            panels[i] = panel;
         }
+        if (panels[0]) |panel| mediaNodes(&b, panel, app, p, kb);
+        if (panels[1]) |panel| viewerNodes(&b, panel, app, kb);
+        if (panels[2]) |panel| inspectorNodes(&b, panel, app, kb);
+        if (panels[3]) |panel| timelineNodes(&b, panel, app, p, timeline, kb);
+        if (app.menuOpen()) {
+            const menu = b.node(w, .{ .name = app.menuName(), .role = .menu, .disabled = false, .focused = false }, 0);
+            if (rebuild) self.top.append(std.heap.c_allocator, menu) catch {};
+            for (0..app.menu.labels.len) |i| {
+                _ = b.node(menu, app.menu.node(i, true), ids.of(.menu_item, i));
+            }
+        }
+    }
 
-        _ = b.node(panels[0], .{ .name = "Import", .role = .button, .disabled = false, .focused = false }, ids.import);
-        const bin = b.node(panels[0], app.bin.node(), 0);
+    fn mediaNodes(b: *Builder, panel: *access.Node, app: *const App, p: *const project.Project, kb: bool) void {
+        _ = b.node(panel, .{ .name = "Import", .role = .button, .disabled = false, .focused = false }, ids.import);
+        const bin = b.node(panel, app.bin.node(), 0);
         for (p.media, 0..) |m, i| {
             const n = b.node(bin, app.bin.child(i, sentinel(m.name), kb and app.focus == .media), ids.of(.media_item, i));
             var d: [96]u8 = undefined;
             access.chez_description(n, describeMedia(app, m.path, &d));
         }
+    }
 
+    fn viewerNodes(b: *Builder, panel: *access.Node, app: *const App, kb: bool) void {
         const forward = app.engine.playing and app.engine.direction > 0;
         const backward = app.engine.playing and app.engine.direction < 0;
         var jump_back: [48]u8 = undefined;
         var jump_forward: [48]u8 = undefined;
         var speed_name: [32]u8 = undefined;
         const jump = app_mod.jumps[app.jump].label;
-        _ = b.node(panels[1], .{ .name = std.fmt.bufPrintSentinel(&jump_back, "Jump back {s}", .{jump}, 0) catch "Jump back", .role = .button, .disabled = false, .focused = false }, ids.jump_back);
-        _ = b.node(panels[1], .{ .name = "Play backwards", .role = .toggle_button, .disabled = false, .focused = false, .pressed = backward }, ids.play_backward);
-        _ = b.node(panels[1], .{ .name = "Play", .role = .toggle_button, .disabled = false, .focused = false, .pressed = forward }, ids.play);
-        _ = b.node(panels[1], .{ .name = std.fmt.bufPrintSentinel(&jump_forward, "Jump forward {s}", .{jump}, 0) catch "Jump forward", .role = .button, .disabled = false, .focused = false }, ids.jump_forward);
-        _ = b.node(panels[1], .{ .name = std.fmt.bufPrintSentinel(&speed_name, "Playback speed, {s}", .{app_mod.speed_labels[app.transport_speed]}, 0) catch "Playback speed", .role = .button, .disabled = false, .focused = false }, ids.speed_menu);
+        _ = b.node(panel, .{ .name = std.fmt.bufPrintSentinel(&jump_back, "Jump back {s}", .{jump}, 0) catch "Jump back", .role = .button, .disabled = false, .focused = false }, ids.jump_back);
+        _ = b.node(panel, .{ .name = "Play backwards", .role = .toggle_button, .disabled = false, .focused = false, .pressed = backward }, ids.play_backward);
+        _ = b.node(panel, .{ .name = "Play", .role = .toggle_button, .disabled = false, .focused = false, .pressed = forward }, ids.play);
+        _ = b.node(panel, .{ .name = std.fmt.bufPrintSentinel(&jump_forward, "Jump forward {s}", .{jump}, 0) catch "Jump forward", .role = .button, .disabled = false, .focused = false }, ids.jump_forward);
+        _ = b.node(panel, .{ .name = std.fmt.bufPrintSentinel(&speed_name, "Playback speed, {s}", .{app_mod.speed_labels[app.transport_speed]}, 0) catch "Playback speed", .role = .button, .disabled = false, .focused = false }, ids.speed_menu);
         const duration: f64 = @floatFromInt(@max(app.duration(), 1));
-        _ = b.node(panels[1], .{ .name = "Playhead", .role = .slider, .disabled = false, .focused = kb and app.focus == .viewer, .range = .{ .min = 0, .max = duration, .value = @floatFromInt(app.playhead) }, .increment = 1 }, ids.playhead);
+        _ = b.node(panel, .{ .name = "Playhead", .role = .slider, .disabled = false, .focused = kb and app.focus == .viewer, .range = .{ .min = 0, .max = duration, .value = @floatFromInt(app.playhead) }, .increment = 1 }, ids.playhead);
+    }
 
+    fn inspectorNodes(b: *Builder, panel: *access.Node, app: *const App, kb: bool) void {
         var info = draw.Inspector{};
         info.fill(app);
         if (info.mode != .empty) {
-            const title = b.node(panels[2], .{ .name = sentinel(info.title), .role = .label, .disabled = false, .focused = false }, 0);
+            const title = b.node(panel, .{ .name = sentinel(info.title), .role = .label, .disabled = false, .focused = false }, 0);
             if (info.subtitle.len > 0) access.chez_description(title, sentinel(info.subtitle)) else access.chez_description(title, "");
         }
         for (info.entries[0..info.count]) |entry| {
             var name: [160]u8 = undefined;
-            _ = b.node(panels[2], .{ .name = ui.PropertyList.entryName(entry, &name), .role = .label, .disabled = false, .focused = false }, 0);
+            _ = b.node(panel, .{ .name = ui.PropertyList.entryName(entry, &name), .role = .label, .disabled = false, .focused = false }, 0);
         }
         // The selected clip's properties, in percent: Volume 0 to 200, Brightness -100 to 100.
         if (info.mode == .clip) if (app.selectedClipKind()) |kind| for (model.Property.of(kind), 0..) |property, i| {
             const range = property.range();
             const value = app.inspectedValue(property) orelse continue;
             const slider = ui.AccessibleNode{ .name = property.label(), .role = .slider, .disabled = false, .focused = kb and app.focus == .inspector and app.inspector_property == i, .range = .{ .min = range[0] * 100, .max = range[1] * 100, .value = @round(value * 100) }, .increment = 5 };
-            _ = b.node(panels[2], slider, ids.of(.property, i));
+            _ = b.node(panel, slider, ids.of(.property, i));
         };
         if (info.mode == .clip) for (app_mod.speeds, 0..) |speed, i| {
             var label: [16]u8 = undefined;
             const active = @abs(info.speed - speed) < 1e-6;
-            _ = b.node(panels[2], .{ .name = std.fmt.bufPrintSentinel(&label, "{d}× speed", .{speed}, 0) catch "speed", .role = .radio, .disabled = !active and !app.speedFits(speed), .pressed = active, .focused = kb and app.focus == .inspector and active }, ids.of(.speed, i));
+            _ = b.node(panel, .{ .name = std.fmt.bufPrintSentinel(&label, "{d}× speed", .{speed}, 0) catch "speed", .role = .radio, .disabled = !active and !app.speedFits(speed), .pressed = active, .focused = kb and app.focus == .inspector and active }, ids.of(.speed, i));
         };
+    }
 
-        _ = b.node(panels[3], .{ .name = "Add video track", .role = .button, .disabled = false, .focused = false }, ids.add_video);
-        _ = b.node(panels[3], .{ .name = "Add audio track", .role = .button, .disabled = false, .focused = false }, ids.add_audio);
+    fn timelineNodes(b: *Builder, panel: *access.Node, app: *const App, p: *const project.Project, timeline: *const model.Timeline, kb: bool) void {
+        _ = b.node(panel, .{ .name = "Add video track", .role = .button, .disabled = false, .focused = false }, ids.add_video);
+        _ = b.node(panel, .{ .name = "Add audio track", .role = .button, .disabled = false, .focused = false }, ids.add_audio);
         var order = tv.View.order(timeline.*);
         while (order.next()) |ti| {
             const track = timeline.tracks.items[ti];
             var label: [8]u8 = undefined;
             const selected_track = app.selection.track == ti and app.selection.clip == null;
-            const group = b.node(panels[3], .{ .name = tv.trackLabel(&label, timeline.*, ti), .role = .list_box, .disabled = false, .focused = kb and app.focus == .timeline and selected_track }, 0);
+            const group = b.node(panel, .{ .name = tv.trackLabel(&label, timeline.*, ti), .role = .list_box, .disabled = false, .focused = kb and app.focus == .timeline and selected_track }, 0);
             var d: [64]u8 = undefined;
             access.chez_description(group, std.fmt.bufPrintSentinel(&d, "{s} track, {d} clips", .{ if (track.kind == .video) "Video" else "Audio", track.clips.items.len }, 0) catch "");
             for (track.clips.items, 0..) |clip, ci| {
@@ -297,13 +328,6 @@ pub const Accessibility = struct {
                 var len: [16]u8 = undefined;
                 var cd: [80]u8 = undefined;
                 access.chez_description(n, std.fmt.bufPrintSentinel(&cd, "Starts {s}, length {s}", .{ model.formatTime(&at, clip.at, p.rate), model.formatTime(&len, clip.length(), p.rate) }, 0) catch "");
-            }
-        }
-        if (app.menuOpen()) {
-            const menu = b.node(w, .{ .name = app.menuName(), .role = .menu, .disabled = false, .focused = false }, 0);
-            if (rebuild) self.top.append(std.heap.c_allocator, menu) catch {};
-            for (app.menu.labels, 0..) |label, i| {
-                _ = b.node(menu, .{ .name = label, .role = .menu_item, .disabled = false, .focused = app.menu.active == i }, ids.of(.menu_item, i));
             }
         }
     }

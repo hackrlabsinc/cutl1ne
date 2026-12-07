@@ -31,6 +31,7 @@ pub fn controlRect(a: *const App, control: Control) Rect {
         .code => .{ .x = l.header.w - 8 - 48 - 8 - 40, .y = 8, .w = 40, .h = 32 },
         // Without a project, Settings sits alone at the top right of the start screen.
         .settings => if (a.doc == null) .{ .x = a.width - 8 - 40, .y = 8, .w = 40, .h = 32 } else .{ .x = l.header.w - 8 - 48 - 8 - 40 - 6 - 40, .y = 8, .w = 40, .h = 32 },
+        .panels => .{ .x = l.header.w - 8 - 48 - 8 - 40 - 6 - 40 - 6 - 40, .y = 8, .w = 40, .h = 32 },
         .play, .play_backward, .jump_back, .jump_forward, .speed => transportRect(l.viewer, control),
         .add_video, .add_audio => addTrackRect(a, if (control == .add_video) .video else .audio),
         .new_project => welcomeButton(a, 0),
@@ -84,7 +85,8 @@ pub fn binRect(a: *const App) Rect {
 }
 pub fn importRect(a: *const App) Rect {
     const r = a.view_layout().media;
-    return .{ .x = r.x + r.w - 92, .y = r.y + 6, .w = 84, .h = 28 };
+    // Clear of the Hide button at the right of the title row.
+    return .{ .x = r.x + r.w - 92 - 30, .y = r.y + 6, .w = 84, .h = 28 };
 }
 
 /// The Inspector's speed buttons for the selected clip, below its `entries` details.
@@ -119,6 +121,7 @@ pub fn draw(a: *const App, c: Canvas) void {
     const l = a.view_layout();
     const moving: ?ui.Dock.Panel = if (a.drag == .panel and a.drag.panel.moving) a.drag.panel.panel else null;
     for (std.enums.values(Region)) |region| {
+        if (!a.shown(region)) continue;
         const r = l.rect(region);
         const p = layout.panel(region);
         // The panel being moved fades back, so the drop area reads above it.
@@ -130,6 +133,7 @@ pub fn draw(a: *const App, c: Canvas) void {
         a.dock.drawGrip(panel, p, r.x + 12, r.y + 10, t);
         const hovered = a.dock.hovered == p or moving == p;
         panel.text(r.x + 14 + a.dock.titleShift(p), r.y + 11, region.title(), if (a.focus == region or hovered) t.ink else t.muted);
+        if (a.dock.count() > 1) a.dock.drawClose(panel, p, ui.Dock.closeRect(r), a.hover_hide == region, t);
         const clipped = panel.clipTo(r);
         defer clipped.unclip(c);
         switch (region) {
@@ -156,6 +160,7 @@ fn drawTip(a: *const App, c: Canvas) void {
     const control = a.tip_for orelse return;
     const name: []const u8, const action: keymap.Action = switch (control) {
         .settings => .{ "Settings", .settings },
+        .panels => .{ "Panels", .panels_menu },
         .code => .{ "Edit as code", .edit_as_code },
         .export_project => .{ "Export", .export_panel },
         else => return,
@@ -285,6 +290,7 @@ fn drawHeader(a: *const App, c: Canvas) void {
         c.text(x, 15, ui.fitText(c, text, right - x, &buffer), if (is_error) t.error_ink else t.muted);
     }
     // Screen readers hear these buttons' labels; see accessibility.zig.
+    (ui.Button{ .label = "Panels", .icon = ui.Icon.lucide.layout_dashboard, .label_hidden = true, .secondary = true, .down = a.press == .panels }).draw(c, controlRect(a, .panels), t, false);
     (ui.Button{ .label = "Settings", .icon = ui.Icon.lucide.settings, .label_hidden = true, .secondary = true, .down = a.press == .settings }).draw(c, controlRect(a, .settings), t, false);
     (ui.Button{ .label = "Edit as code", .icon = ui.Icon.lucide.code, .label_hidden = true, .secondary = true, .down = a.press == .code }).draw(c, controlRect(a, .code), t, false);
     export_panel.drawButton(a, c, controlRect(a, .export_project));

@@ -419,6 +419,7 @@ fn actOn(app: *App, id: c_uint) void {
         ids.code => app.openInEditor(),
         ids.export_project => app.toggleExportPanel(),
         ids.settings => settings_window.show(app, null),
+        ids.panels => activateControl(app, .panels),
         ids.play => app.playForward(),
         ids.play_backward => app.playBackward(),
         ids.jump_back => app.jumpBy(false),
@@ -433,6 +434,7 @@ fn actOn(app: *App, id: c_uint) void {
             const i = ids.index(id);
             switch (ids.group(id) orelse return) {
                 .control, .panel, .property => {},
+                .hide_panel => if (i < std.enums.values(Region).len) app.hidePanel(@fromBackingInt(@intCast(i))),
                 .export_panel => export_panel.act(app, i),
                 .settings => settings_window.act(app, i),
                 .menu_item => if (i < app.menu.labels.len) app.chooseMenu(i),
@@ -466,7 +468,7 @@ fn controlAt(app: *const App, x: i32, y: i32) ?Control {
         for ([_]Control{ .new_project, .open_project, .settings }) |c| if (draw.controlRect(app, c).contains(x, y)) return c;
         return null;
     }
-    const candidates = [_]Control{ .settings, .code, .export_project, .play, .play_backward, .jump_back, .jump_forward, .speed, .add_video, .add_audio };
+    const candidates = [_]Control{ .panels, .settings, .code, .export_project, .play, .play_backward, .jump_back, .jump_forward, .speed, .add_video, .add_audio };
     for (candidates) |c| if (draw.controlRect(app, c).contains(x, y)) return c;
     return null;
 }
@@ -476,6 +478,10 @@ fn activateControl(app: *App, control: Control) void {
         .code => app.openInEditor(),
         .export_project => app.toggleExportPanel(),
         .settings => settings_window.show(app, null),
+        .panels => {
+            const r = draw.controlRect(app, .panels);
+            app.openPanelsMenu(r.x, r.y + r.h);
+        },
         .play => app.playForward(),
         .play_backward => app.playBackward(),
         .jump_back => app.jumpBy(false),
@@ -617,6 +623,8 @@ fn runAction(app: *App, action: keymap.Action) bool {
         .dock_right => app.dockFocused(.right),
         .dock_top => app.dockFocused(.top),
         .dock_bottom => app.dockFocused(.bottom),
+        .hide_panel => app.hidePanel(app.focus),
+        .panels_menu => activateControl(app, .panels),
     }
     return true;
 }
@@ -624,7 +632,7 @@ fn runAction(app: *App, action: keymap.Action) bool {
 fn keyInProject(app: *App, code: s.SDL_Keycode, shift: bool) bool {
     const fps: i64 = if (app.currentProject()) |p| p.rate.nominal() else 24;
     switch (code) {
-        s.SDLK_TAB, s.SDLK_F6 => app.focus = app.focus.next(shift),
+        s.SDLK_TAB, s.SDLK_F6 => app.focus = app.nextShown(app.focus, shift),
         s.SDLK_ESCAPE => {
             app.selection = .{};
         },
@@ -700,6 +708,7 @@ fn press(app: *App, x: i32, y: i32, clicks: u8) void {
         app.focus = region;
         app.keyboard_focus = false;
     }
+    if (app.hideButtonAt(x, y)) |region| return app.hidePanel(region);
     if (draw.importRect(app).contains(x, y)) {
         app.showDialog(.import);
         return;
@@ -897,8 +906,12 @@ fn motion(app: *App, x: i32, y: i32) bool {
             const over = app.bin.hit(draw.binRect(app), x, y);
             const edge = edgeAt(app, x, y);
             const divider = app.dock.dividerAt(app.dockArea(), x, y);
-            const title = if (divider == null) app.titleAt(x, y) else null;
+            // Pointing anywhere along a title row shows its grip and Hide button.
+            const title = if (divider == null) app.titleRowAt(x, y) else null;
             const titled = app.dock.hoverTitle(if (title) |region| layout.panel(region) else null);
+            const hide = app.hideButtonAt(x, y);
+            const hide_changed = hide != app.hover_hide;
+            app.hover_hide = hide;
             const expand: ?usize = if (app.timeline()) |t| (if (app.view.hit(app.view_layout().timeline, t.*, x, y)) |h| (if (h == .expand) h.expand else null) else null) else null;
             const expand_changed = !std.meta.eql(expand, app.hover_expand);
             app.hover_expand = expand;
@@ -912,7 +925,7 @@ fn motion(app: *App, x: i32, y: i32) bool {
             } else null;
             const add_changed = add != app.hover_add;
             app.hover_add = add;
-            const changed = expand_changed or point_changed or add_changed or titled or !std.meta.eql(over, app.hover_clip) or !std.meta.eql(edge, app.hover_edge) or !std.meta.eql(divider, app.hover_divider);
+            const changed = expand_changed or point_changed or add_changed or hide_changed or titled or !std.meta.eql(over, app.hover_clip) or !std.meta.eql(edge, app.hover_edge) or !std.meta.eql(divider, app.hover_divider);
             app.hover_clip = over;
             app.hover_edge = edge;
             app.hover_divider = divider;

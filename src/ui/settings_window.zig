@@ -1192,6 +1192,7 @@ fn drawPreview(c: Canvas, r: Rect, text_dock: []const u8, t: ui.Theme) void {
     dock.gap = 2;
     const panels = dock.layout(r);
     for (std.enums.values(layout.Region)) |region| {
+        if (!dock.shown(layout.panel(region))) continue;
         const p = panels[layout.panel(region)];
         c.rounded(p, 2, ui.blend(t.background, t.muted, if (region == .viewer) 0.55 else 0.25));
     }
