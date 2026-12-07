@@ -128,7 +128,9 @@ pub const Document = struct {
             var buffer: [96]u8 = undefined;
             const name = try self.allocator.dupe(u8, edit.mediaName(&buffer, path, names.items));
             try names.append(self.allocator, name);
-            const relative = if (std.mem.startsWith(u8, path, self.dir) and path.len > self.dir.len and path[self.dir.len] == '/') path[self.dir.len + 1 ..] else path;
+            const kept = try self.adopt(path);
+            defer self.allocator.free(kept);
+            const relative = if (std.mem.startsWith(u8, kept, self.dir) and kept.len > self.dir.len and kept[self.dir.len] == '/') kept[self.dir.len + 1 ..] else kept;
             const next = try edit.addMedia(self.allocator, source, name, relative);
             self.allocator.free(source);
             source = next;
@@ -140,6 +142,34 @@ pub const Document = struct {
         }
         try self.replace(source);
         return added;
+    }
+
+    /// Moves an imported file into the project's `assets` folder, so the
+    /// project keeps its media with it, and returns where it is now. A file
+    /// already there stays; a file that can't be found keeps its path, and
+    /// shows as unreadable. The caller frees the result.
+    fn adopt(self: *Document, path: []const u8) Error![:0]u8 {
+        const assets = try std.fs.path.join(self.allocator, &.{ self.dir, assets_folder });
+        defer self.allocator.free(assets);
+        if (std.mem.startsWith(u8, path, assets) and path.len > assets.len and path[assets.len] == '/') return self.allocator.dupeSentinel(u8, path, 0);
+        const from = try self.allocator.dupeSentinel(u8, path, 0);
+        defer self.allocator.free(from);
+        if (!exists(from)) return self.allocator.dupeSentinel(u8, path, 0);
+        const assets_z = try self.allocator.dupeSentinel(u8, assets, 0);
+        defer self.allocator.free(assets_z);
+        _ = s.SDL_CreateDirectory(assets_z.ptr);
+        const to = try freeName(self.allocator, assets, std.fs.path.basename(path));
+        errdefer self.allocator.free(to);
+        // Within a drive the file just moves; across drives it's copied, then
+        // the original is removed once the copy is whole.
+        if (!s.SDL_RenamePath(from.ptr, to.ptr)) {
+            if (!s.SDL_CopyFile(from.ptr, to.ptr)) {
+                self.allocator.free(to);
+                return self.allocator.dupeSentinel(u8, path, 0);
+            }
+            _ = s.SDL_RemovePath(from.ptr);
+        }
+        return to;
     }
 
     /// Writes `timeline` into the file's `timeline` table.
@@ -177,6 +207,24 @@ pub const Document = struct {
         return edit.editable(self.source, "timeline") catch false;
     }
 };
+
+/// Where imported media goes, beside the project file.
+pub const assets_folder = "assets";
+
+/// `file` in `dir`, or "name 2.ext", "name 3.ext", and so on when that's taken.
+fn freeName(allocator: std.mem.Allocator, dir: []const u8, file: []const u8) Error![:0]u8 {
+    const extension = std.fs.path.extension(file);
+    const stem = file[0 .. file.len - extension.len];
+    var n: usize = 1;
+    while (true) : (n += 1) {
+        const candidate = if (n == 1)
+            try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ dir, file }, 0)
+        else
+            try std.fmt.allocPrintSentinel(allocator, "{s}/{s} {d}{s}", .{ dir, stem, n, extension }, 0);
+        if (!exists(candidate)) return candidate;
+        allocator.free(candidate);
+    }
+}
 
 fn read(allocator: std.mem.Allocator, path: [:0]const u8) Error![]u8 {
     var size: usize = 0;
@@ -259,12 +307,34 @@ test "a new project opens, records edits, and undoes them" {
     try std.testing.expectEqualStrings("/elsewhere/final.mov", doc.current.?.output.path);
     try std.testing.expect(doc.current.?.output.video == .prores);
 
-    const inside = try std.fmt.allocPrint(a, "{s}/media/Room Tone.wav", .{dir});
-    defer a.free(inside);
-    try std.testing.expectEqual(@as(usize, 2), try doc.addMedia(&.{ "/footage/Interview A.mov", inside }));
+    // Imported files move into the project's assets folder. A file that
+    // can't be found keeps its path, and importing a path again adds nothing.
+    const downloads = try std.fmt.allocPrint(a, "{s}-downloads", .{dir});
+    defer a.free(downloads);
+    const downloads_z = try a.dupeSentinel(u8, downloads, 0);
+    defer a.free(downloads_z);
+    _ = s.SDL_CreateDirectory(downloads_z.ptr);
+    const outside = try std.fmt.allocPrintSentinel(a, "{s}/Room Tone.wav", .{downloads}, 0);
+    defer a.free(outside);
+    try write(outside, "tone");
+    try std.testing.expectEqual(@as(usize, 2), try doc.addMedia(&.{ "/footage/Interview A.mov", outside }));
     try std.testing.expectEqual(@as(usize, 0), try doc.addMedia(&.{"/footage/Interview A.mov"}));
     try std.testing.expect(std.mem.indexOf(u8, doc.source, "interview_a = \"/footage/Interview A.mov\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, doc.source, "room_tone = \"media/Room Tone.wav\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, doc.source, "room_tone = \"assets/Room Tone.wav\"") != null);
+    try std.testing.expect(!exists(outside));
+    const moved = try std.fmt.allocPrintSentinel(a, "{s}/assets/Room Tone.wav", .{dir}, 0);
+    defer a.free(moved);
+    try std.testing.expect(exists(moved));
+    // Another file of the same name gets a name of its own; a file already in
+    // assets stays where it is.
+    try write(outside, "other tone");
+    try std.testing.expectEqual(@as(usize, 1), try doc.addMedia(&.{outside}));
+    try std.testing.expect(std.mem.indexOf(u8, doc.source, "\"assets/Room Tone 2.wav\"") != null);
+    const already = try std.fmt.allocPrintSentinel(a, "{s}/assets/Ambience.wav", .{dir}, 0);
+    defer a.free(already);
+    try write(already, "ambience");
+    try std.testing.expectEqual(@as(usize, 1), try doc.addMedia(&.{already}));
+    try std.testing.expect(std.mem.indexOf(u8, doc.source, "\"assets/Ambience.wav\"") != null and exists(already));
 
     var timeline = try doc.current.?.timeline.clone(a);
     defer timeline.deinit(a);

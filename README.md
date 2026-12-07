@@ -65,7 +65,7 @@ The automated suite runs on a virtual display, which has no file dialogs, drag a
 
 ```sh
 cutl1ne new film.c1                  # create a project
-cutl1ne import film.c1 a.mov b.wav   # add media files
+cutl1ne import film.c1 a.mov b.wav   # move media files into the project
 cutl1ne film.c1                      # open it in the editor
 cutl1ne check film.c1                # report errors
 cutl1ne render film.c1               # export without the editor
@@ -76,7 +76,7 @@ Running `cutl1ne` with no arguments shows a window to create or open a project. 
 A project returns `cutl1ne.project { ... }` with:
 
 - `name`, `width`, `height`, and `fps`, which is a number or a string such as `"30000/1001"`.
-- `media`: names for files, relative to the project folder.
+- `media`: names for files, relative to the project folder. Importing moves each file into an `assets` folder beside the project file, so the project keeps its media with it; a file whose name is taken there gets a number, such as `Interview 2.mov`.
 - `timeline`: `video` and `audio` lists of tracks. Each track has `clips`, and optionally `speed`, `height`, and `expanded`. A clip has `media`, `at`, `from`, and `to`. Times are timecodes (`"00:01:02:12"`), durations such as `"1m30s"`, `"2.5s"`, or `"48f"`, or numbers of seconds.
 - Clip properties, optionally: `volume` for audio clips, from 0 to 2; `opacity`, from 0 to 1, and `brightness`, from -1 to 1, for video clips. Each is a number, or a list of any number of `{ time, value }` points, such as `volume = { { "00:00:01:00", 1 }, { "00:00:03:00", 0 } }`, which glides from one to the next. Point times are in the clip's media, so a curve stays on the same pictures and sounds when the clip is trimmed, cut, or sped up.
 - `export`: `path`, `video` (`"h264"`, `"hevc"`, `"av1"`, `"vp9"`, or `"prores"`), `audio` (`"aac"`, `"opus"`, `"flac"`, or `"mp3"`), and `quality`, from 0 (best) to 51.
@@ -93,7 +93,7 @@ On macOS, use Command (⌘) in place of Ctrl for the shortcuts below, except Ctr
 
 | Action | How |
 | --- | --- |
-| Import | Drop files on the window, click **Import**, or press Ctrl+I |
+| Import | Drop files on the window, click **Import**, or press Ctrl+I. Files move into the project's `assets` folder |
 | Place a clip | Drag a file onto a track, double-click it, or press Enter in Media. Video goes on a video track, with its sound on an audio track |
 | Scrub | Click or drag on the ruler; ← and → step a frame, Shift steps a second; Home and End |
 | Play | The buttons under the Viewer play backward or forward, jump back or forward, and set the playback speed. Right-click a jump button, or press Shift+F10 in the Viewer, to choose how far it jumps; Alt+← and Alt+→ jump too. Space plays and pauses; J, K, and L play backward, pause, and play forward, and pressing J or L again plays faster |
