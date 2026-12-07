@@ -578,6 +578,16 @@ fn readTimeline(allocator: std.mem.Allocator, L: *c.lua_State, project: *const P
                         var clip = model.Clip{ .media = media, .at = times[0], .from = times[1], .to = times[2], .speed = clip_speed };
                         var kept = false;
                         defer if (!kept) clip.deinit(allocator);
+                        _ = c.lua_getfield(L, -1, "link");
+                        if (c.lua_type(L, -1) != c.LUA_TNIL) {
+                            const link = c.lua_tonumberx(L, -1, null);
+                            if (c.lua_type(L, -1) != c.LUA_TNUMBER or !(link >= 1 and link <= 1e9) or link != @floor(link)) {
+                                c.lua_settop(L, -2);
+                                return complain(problem, "timeline.{s}[{d}].clips[{d}].link must be a whole number from 1", .{ kind_name, ti, ci });
+                            }
+                            clip.link = @intFromFloat(link);
+                        }
+                        c.lua_settop(L, -2);
                         if (kind == .video) try readColor(L, project, problem, &clip, kind_name, ti, ci);
                         for (std.enums.values(model.Property)) |property| {
                             _ = c.lua_getfield(L, -1, @tagName(property).ptr);

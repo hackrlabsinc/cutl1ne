@@ -5,6 +5,7 @@ const access = @import("chezui-atspi");
 const s = backend.c;
 const layout = @import("layout.zig");
 const windows = @import("windows.zig");
+const group = @import("timeline/group.zig");
 const model = @import("timeline/model.zig");
 const project = @import("project/project.zig");
 const document = @import("project/document.zig");
@@ -714,6 +715,7 @@ fn runAction(app: *App, action: keymap.Action) bool {
             if (app.focus != .timeline and app.focus != .viewer) return false;
             app.deleteSelected();
         },
+        .unlink => app.unlinkSelected(),
         .play_pause => app.togglePlay(),
         .play_backward => app.shuttle(false),
         .pause => app.engine.pause(),
@@ -1099,25 +1101,76 @@ fn press(app: *App, x: i32, y: i32, clicks: u8) void {
             if (clicks >= 2) if (app.pointAt(curve.track, ci, curve.property, x, y)) |i| return app.removePoint(curve.track, ci, curve.property, i);
             app.beginPoint(curve.track, ci, curve.property, x, y);
         },
+        // A press on a lane moves the playhead there; dragging on from it
+        // draws a box that selects the clips it touches.
         .lane => |lane| {
             app.selection = .{ .track = lane.track };
             app.engine.pause();
             app.seek(lane.frame);
+            app.drag = .{ .marquee = .{ .x = x, .y = y, .to_x = x, .to_y = y } };
         },
         .resize => |t| {
             if (!app.beginDraft()) return;
             app.drag = .{ .resize = .{ .track = t, .y = y, .height = timeline.tracks.items[t].height } };
         },
         .clip => |c| {
-            app.selection = .{ .track = c.track, .clip = c.clip };
-            if (!app.beginDraft()) return;
-            const clip = app.draft.?.tracks.items[c.track].clips.items[c.clip];
-            app.drag = switch (c.part) {
-                .body => .{ .move = .{ .track = c.track, .clip = c.clip, .grab = app.view.frameAt(r, x) - clip.at, .original = clip, .current_track = c.track } },
-                .start, .end => .{ .trim = .{ .track = c.track, .clip = c.clip, .start = c.part == .start, .original = clip } },
-            };
+            const ref = app_mod.Ref{ .track = c.track, .clip = c.clip };
+            // Shift or Ctrl adds a clip to the selection, or takes it out.
+            const mods = s.SDL_GetModState();
+            const adding = c.part == .body and mods & (s.SDL_KMOD_SHIFT | s.SDL_KMOD_CTRL | s.SDL_KMOD_GUI) != 0;
+            if (adding and app.selection.has(ref)) {
+                app.selection.remove(ref);
+                return;
+            }
+            if (adding) {
+                if (app.selection.clip == null) app.selection = .{};
+                app.selection.add(ref);
+            } else if (c.part == .body and app.selection.has(ref)) {
+                // Pressing a selected clip keeps the others, to move them all.
+                app.selection.lead(ref);
+            } else app.selection = .{ .track = c.track, .clip = c.clip };
+            switch (c.part) {
+                .body => app.beginMove(ref, app.view.frameAt(r, x)),
+                .start, .end => {
+                    if (!app.beginDraft()) return;
+                    const clip = app.draft.?.tracks.items[c.track].clips.items[c.clip];
+                    app.drag = .{ .trim = .{ .track = c.track, .clip = c.clip, .start = c.part == .start, .original = clip } };
+                },
+            }
         },
     }
+}
+
+/// `partner` trimmed as `original` became `trimmed`: its edges move as far,
+/// and it takes the same speed.
+fn trimmedLike(partner: model.Clip, original: model.Clip, trimmed: model.Clip) model.Clip {
+    var out = partner;
+    out.at += trimmed.at - original.at;
+    out.from += trimmed.from - original.from;
+    out.to += trimmed.to - original.to;
+    out.speed = trimmed.speed;
+    return out;
+}
+
+/// Gives `target` the times and speed of `clip`; its curves stay its own.
+fn setTimes(target: *model.Clip, clip: model.Clip) void {
+    target.at = clip.at;
+    target.from = clip.from;
+    target.to = clip.to;
+    target.speed = clip.speed;
+}
+
+/// The track under (x, y) in the timeline, if any.
+fn laneTrack(app: *const App, x: i32, y: i32) ?usize {
+    const t = app.timeline() orelse return null;
+    const hit = app.view.hit(app.view_layout().timeline, t.*, x, y) orelse return null;
+    return switch (hit) {
+        .ruler => null,
+        .head, .resize, .expand => |i| i,
+        .clip => |c| c.track,
+        .lane => |lane| lane.track,
+        .curve => |curve| curve.track,
+    };
 }
 
 /// Right-clicking a track's header opens its menu.
@@ -1133,6 +1186,13 @@ fn rightPress(app: *App, x: i32, y: i32) void {
     const hit = app.view.hit(app.view_layout().timeline, timeline.*, x, y) orelse return;
     switch (hit) {
         .head => |track| app.openTrackMenu(track, x, y),
+        // Right-clicking a clip selects it, unless it's selected already, and
+        // opens its menu.
+        .clip => |c| {
+            const ref = app_mod.Ref{ .track = c.track, .clip = c.clip };
+            if (app.selection.has(ref)) app.selection.lead(ref) else app.selection = .{ .track = c.track, .clip = c.clip };
+            app.openClipMenu(x, y);
+        },
         // Right-clicking a curve point removes it.
         .curve => |curve| if (curve.clip) |ci| if (app.pointAt(curve.track, ci, curve.property, x, y)) |i| app.removePoint(curve.track, ci, curve.property, i),
         else => {},
@@ -1140,7 +1200,8 @@ fn rightPress(app: *App, x: i32, y: i32) void {
 }
 
 /// Shift+F10 or the Menu key opens a menu: in the Viewer, how far the jump
-/// buttons go; in the Timeline, the selected track's menu beside its header.
+/// buttons go; in the Timeline, the selected clip's menu over it, or the
+/// selected track's beside its header.
 fn openMenuFromKeyboard(app: *App) bool {
     if (app.focus == .viewer) {
         const r = draw.controlRect(app, .jump_back);
@@ -1148,8 +1209,13 @@ fn openMenuFromKeyboard(app: *App) bool {
         return true;
     }
     const track = app.selection.track orelse return false;
-    if (app.selection.clip != null) return false;
     const timeline = app.timeline() orelse return false;
+    // A selected clip's menu opens over it.
+    if (app.selection.clip) |clip| {
+        const cr = app.view.clipRect(app.view_layout().timeline, timeline.*, track, clip);
+        app.openClipMenu(cr.x + 12, cr.y + @divTrunc(cr.h, 2));
+        return true;
+    }
     const row = app.view.row(app.view_layout().timeline, timeline.*, track);
     app.openTrackMenu(track, row.x + 24, row.y + @divTrunc(row.h, 2));
     return true;
@@ -1336,45 +1402,13 @@ fn motion(app: *App, x: i32, y: i32) bool {
             var d = &(app.draft orelse return false);
             d.tracks.items[rs.track].height = @max(model.min_track_height, rs.height + y - rs.y);
         },
-        .move => |*mv| {
-            var d = &(app.draft orelse return false);
-            const original = mv.original;
-            // Moving across tracks keeps the clip on tracks of the same kind.
-            const kind = d.tracks.items[mv.track].kind;
-            var target = mv.current_track;
-            if (app.view.hit(r, d.*, x, y)) |h| switch (h) {
-                .lane => |lane| if (d.tracks.items[lane.track].kind == kind) {
-                    target = lane.track;
-                },
-                .clip => |c| if (d.tracks.items[c.track].kind == kind) {
-                    target = c.track;
-                },
-                else => {},
-            };
-            var at = app.view.frameAt(r, x) - mv.grab;
-            const length = original.length();
-            const start_snap = app.snap(r, at, mv.current_track, mv.clip);
-            const end_snap = app.snap(r, at + length, mv.current_track, mv.clip) - length;
-            at = if (@abs(start_snap - at) <= @abs(end_snap - at)) start_snap else end_snap;
-            var moved = d.tracks.items[mv.current_track].clips.items[mv.clip];
-            moved.at = @max(0, at);
-            if (target == mv.current_track) {
-                if (d.tracks.items[target].fits(moved, mv.clip)) d.tracks.items[target].clips.items[mv.clip] = moved;
-            } else if (d.tracks.items[target].fits(moved, null)) {
-                _ = d.tracks.items[mv.current_track].clips.orderedRemove(mv.clip);
-                d.tracks.items[target].clips.append(allocator, moved) catch return false;
-                d.tracks.items[target].sort();
-                mv.current_track = target;
-                mv.clip = for (d.tracks.items[target].clips.items, 0..) |c, i| {
-                    if (c.at == moved.at and c.media == moved.media) break i;
-                } else 0;
-                app.selection = .{ .track = target, .clip = mv.clip };
-            }
-            d.tracks.items[mv.current_track].sort();
-            mv.clip = for (d.tracks.items[mv.current_track].clips.items, 0..) |c, i| {
-                if (c.at == d.tracks.items[mv.current_track].clips.items[mv.clip].at and c.media == moved.media) break i;
-            } else mv.clip;
-            app.selection.clip = mv.clip;
+        .move => app.dragMove(app.view.frameAt(r, x), laneTrack(app, x, y)),
+        .marquee => |*box| {
+            box.to_x = x;
+            box.to_y = y;
+            if (!box.active and @abs(x - box.x) + @abs(y - box.y) > 4) box.active = true;
+            if (box.active) app.selectBox(r, box.x, box.y, x, y);
+            return box.active;
         },
         .trim => |tr| {
             var d = &(app.draft orelse return false);
@@ -1400,14 +1434,21 @@ fn motion(app: *App, x: i32, y: i32) bool {
                     if (limit > 0 and info.info.loops == 0) clip.to = @min(clip.to, limit);
                 };
             }
-            // Only the times and speed change; the draft's clip keeps its own curves.
-            if (track.fits(clip, tr.clip)) {
-                const target = &track.clips.items[tr.clip];
-                target.at = clip.at;
-                target.from = clip.from;
-                target.to = clip.to;
-                target.speed = clip.speed;
+            if (!track.fits(clip, tr.clip)) return false;
+            // Linked clips' edges move as much, where they all fit.
+            const base = app.committed() orelse return false;
+            var linked = group.partners(allocator, base.*, .{ .track = tr.track, .clip = tr.clip }) catch return false;
+            defer linked.deinit(allocator);
+            for (linked.items) |ref| {
+                const was = base.tracks.items[ref.track].clips.items[ref.clip];
+                const moved = trimmedLike(was, tr.original, clip);
+                if (moved.from < 0 or moved.to <= moved.from or !d.tracks.items[ref.track].fits(moved, ref.clip)) return false;
             }
+            for (linked.items) |ref| {
+                const was = base.tracks.items[ref.track].clips.items[ref.clip];
+                setTimes(&d.tracks.items[ref.track].clips.items[ref.clip], trimmedLike(was, tr.original, clip));
+            }
+            setTimes(&track.clips.items[tr.clip], clip);
         },
     }
     // The engine gets the draft once per frame, not once per pointer event.
@@ -1431,10 +1472,7 @@ fn release(app: *App, x: i32, y: i32) void {
     if (drag == .scrollbar) return scrollbars.end(app, drag.scrollbar);
     switch (drag) {
         .media => |m| if (mediaAim(app, x, y)) |aim| app.place(m.media, aim),
-        .move => |mv| {
-            const unchanged = app.draft != null and app.draft.?.tracks.items[mv.current_track].clips.items[mv.clip].samePlace(mv.original) and mv.current_track == mv.track;
-            app.endDraft(!unchanged);
-        },
+        .move => |mv| app.endMove(mv),
         .trim, .resize, .point, .slider => app.endDraft(true),
         .lut_control => lut_panel.release(app),
         .wheel => |w| {
@@ -1683,6 +1721,7 @@ test {
     _ = @import("media/library.zig");
     _ = @import("project/project.zig");
     _ = @import("timeline/model.zig");
+    _ = @import("timeline/group.zig");
     _ = @import("project/edit.zig");
     _ = @import("media/stream.zig");
     _ = @import("render/compose.zig");

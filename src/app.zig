@@ -33,6 +33,8 @@ const settings_window = @import("ui/settings_window.zig");
 const shortcut = @import("shortcut.zig");
 const settings_mod = @import("settings.zig");
 const windows = @import("windows.zig");
+const group = @import("timeline/group.zig");
+pub const Ref = group.Ref;
 pub const Settings = settings_mod.Settings;
 const Rect = ui.Rect;
 const Region = layout.Region;
@@ -65,7 +67,7 @@ pub fn formatValue(buffer: []u8, property: model.Property, v: f32, size: [2]u32)
 const track_actions = [_][:0]const u8{"Delete track"};
 
 /// What the open menu acts on.
-pub const MenuFor = union(enum) { track: usize, speed, jump, panels, add, input, lut, lut_input };
+pub const MenuFor = union(enum) { track: usize, clip, speed, jump, panels, add, input, lut, lut_input };
 
 /// The color inputs a clip can have, as the Inspector's menu lists them.
 const input_labels = blk: {
@@ -142,9 +144,72 @@ test "the saved jump setting reads back, and unknown values are ignored" {
 /// Track speeds offered by Shift+[ and Shift+], and by the Inspector.
 pub const speeds = [_]f64{ 0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4 };
 
+/// The selected track, or clips: `clip` is the one the Inspector shows, and
+/// `more` the others chosen with it, such as by Shift-clicking them.
 pub const Selection = struct {
     track: ?usize = null,
     clip: ?usize = null,
+    more: [max_more]Ref = undefined,
+    more_len: usize = 0,
+
+    pub const max_more = 255;
+
+    /// Every selected clip, the Inspector's first.
+    pub fn clips(self: *const Selection, out: *[max_more + 1]Ref) []Ref {
+        const ti = self.track orelse return out[0..0];
+        const ci = self.clip orelse return out[0..0];
+        out[0] = .{ .track = ti, .clip = ci };
+        @memcpy(out[1 .. 1 + self.more_len], self.more[0..self.more_len]);
+        return out[0 .. 1 + self.more_len];
+    }
+
+    pub fn has(self: *const Selection, ref: Ref) bool {
+        if (self.track == ref.track and self.clip == ref.clip) return true;
+        return group.has(self.more[0..self.more_len], ref);
+    }
+
+    /// Adds `ref`, which the Inspector then shows.
+    pub fn add(self: *Selection, ref: Ref) void {
+        if (self.has(ref)) return self.lead(ref);
+        if (self.clip) |ci| if (self.more_len < max_more) {
+            self.more[self.more_len] = .{ .track = self.track.?, .clip = ci };
+            self.more_len += 1;
+        };
+        self.track = ref.track;
+        self.clip = ref.clip;
+    }
+
+    /// Makes `ref`, already selected, the one the Inspector shows.
+    pub fn lead(self: *Selection, ref: Ref) void {
+        const i = group.indexOf(self.more[0..self.more_len], ref) orelse return;
+        self.more[i] = .{ .track = self.track.?, .clip = self.clip.? };
+        self.track = ref.track;
+        self.clip = ref.clip;
+    }
+
+    pub fn remove(self: *Selection, ref: Ref) void {
+        if (group.indexOf(self.more[0..self.more_len], ref)) |i| {
+            self.more[i] = self.more[self.more_len - 1];
+            self.more_len -= 1;
+        } else if (self.track == ref.track and self.clip == ref.clip) {
+            if (self.more_len == 0) {
+                self.clip = null;
+                return;
+            }
+            self.more_len -= 1;
+            self.track = self.more[self.more_len].track;
+            self.clip = self.more[self.more_len].clip;
+        }
+    }
+
+    /// Exactly `refs`, the first shown in the Inspector.
+    pub fn of(refs: []const Ref) Selection {
+        if (refs.len == 0) return .{};
+        var out = Selection{ .track = refs[0].track, .clip = refs[0].clip };
+        out.more_len = @min(refs.len - 1, max_more);
+        @memcpy(out.more[0..out.more_len], refs[1 .. 1 + out.more_len]);
+        return out;
+    }
 };
 
 pub const Drag = union(enum) {
@@ -154,7 +219,13 @@ pub const Drag = union(enum) {
     media_pending: struct { media: u32, x: i32, y: i32 },
     /// Media dragged from the bin; `landing` is where it would go if dropped now.
     media: struct { media: u32, landing: ?Placement = null },
-    move: struct { track: usize, clip: usize, grab: i64, original: model.Clip, current_track: usize },
+    /// Selected clips, and those linked to them, moving together; see
+    /// `App.moving`. `track` and `clip` are the one held, as the file had it,
+    /// `grab` how far into it the pointer is, and `dt` and `tracks` how far
+    /// the group has gone.
+    move: struct { track: usize, clip: usize, grab: i64, dt: i64 = 0, tracks: isize = 0 },
+    /// A box dragged across the tracks, selecting the clips it touches.
+    marquee: struct { x: i32, y: i32, to_x: i32, to_y: i32, active: bool = false },
     trim: struct { track: usize, clip: usize, start: bool, original: model.Clip },
     /// A point on a clip's property curve, being dragged.
     point: PointRef,
@@ -179,8 +250,10 @@ pub const Drag = union(enum) {
 /// or a new track of a kind when it's over the row that adds one.
 pub const Aim = struct { at: i64, track: ?usize = null, new: ?model.Kind = null };
 
-/// Where media lands: its clip, and the tracks its picture and sound go on.
-/// Tracks numbered at or past the timeline's count are new, added in order.
+/// Where media lands: its clip, and which video and audio track, counting
+/// from 0 among tracks of each kind, its picture and sound go on. Together
+/// they take tracks with the same number, as V2 and A2. Tracks past those
+/// there are now are added.
 pub const Placement = struct {
     clip: model.Clip,
     video: ?usize = null,
@@ -304,6 +377,12 @@ pub const App = struct {
     text_size: ui.NumberField = .{ .label = "Size", .range = .{ .min = project.Text.min_size, .max = project.Text.max_size, .value = project.default_text_size }, .step = 2 },
     text_media: ?u32 = null,
     text_focus: ?TextControl = null,
+    /// The clips moving together in a `move` drag, as the file has them, and
+    /// where each is now.
+    moving: std.ArrayList(Ref) = .empty,
+    moving_slots: std.ArrayList(group.Slot) = .empty,
+    /// How many of `moving` were selected; the rest came along linked.
+    moving_picked: usize = 0,
     /// The LUT creator panel's look, preview, and controls.
     lut_creator: lut_panel.Creator = .{},
     /// The Inspector's color wheels and their master sliders, showing the
@@ -388,6 +467,8 @@ pub const App = struct {
     }
 
     pub fn deinit(self: *App) void {
+        self.moving.deinit(allocator);
+        self.moving_slots.deinit(allocator);
         self.lut_creator.deinit();
         ui_typesetter.deinit();
         text_sizes.deinit(allocator);
@@ -478,6 +559,15 @@ pub const App = struct {
                 self.selection.clip = null;
             };
         }
+        // Other selected clips that are gone drop out.
+        var kept: usize = 0;
+        for (self.selection.more[0..self.selection.more_len]) |ref| {
+            if (self.selection.clip == null) break;
+            if (ref.track >= tracks.len or ref.clip >= tracks[ref.track].clips.items.len) continue;
+            self.selection.more[kept] = ref;
+            kept += 1;
+        }
+        self.selection.more_len = kept;
         self.clampTimelineView();
         self.pushSnapshot();
     }
@@ -622,38 +712,24 @@ pub const App = struct {
         }
         const spot = self.landing(index, aim) orelse return;
         var next = self.editable() orelse return;
-        inline for (.{ model.Kind.video, model.Kind.audio }) |kind| if (spot.track(kind)) |ti| {
-            if (ti >= next.tracks.items.len) next.tracks.append(allocator, .{ .kind = kind }) catch return next.deinit(allocator);
-            next.tracks.items[ti].clips.append(allocator, spot.clip) catch {};
-            next.tracks.items[ti].sort();
+        // A file's picture and sound go in linked, so they move together.
+        const link: ?u32 = if (spot.video != null and spot.audio != null) next.nextLink() else null;
+        inline for (.{ model.Kind.video, model.Kind.audio }) |kind| if (spot.track(kind)) |ordinal| {
+            while (group.trackOf(next, kind, ordinal) == null) next.tracks.append(allocator, .{ .kind = kind }) catch return next.deinit(allocator);
+            const track = &next.tracks.items[group.trackOf(next, kind, ordinal).?];
+            var clip = spot.clip;
+            clip.link = link;
+            track.clips.append(allocator, clip) catch {};
+            track.sort();
         };
         const kind: model.Kind = if (spot.video != null) .video else .audio;
-        const ordinal = kindOrdinal(next, spot.track(kind) orelse return next.deinit(allocator));
         self.commit(&next);
-        // The file lists video tracks before audio ones, so after the commit the
-        // clip is found by its track's place among those of its kind.
         const current = self.timeline() orelse return;
-        var seen: usize = 0;
-        for (current.tracks.items, 0..) |track, ti| if (track.kind == kind) {
-            if (seen == ordinal) {
-                for (track.clips.items, 0..) |c, ci| if (c.at == spot.clip.at and c.media == index) {
-                    self.selection = .{ .track = ti, .clip = ci };
-                };
-                break;
-            }
-            seen += 1;
-        };
+        if (group.find(current.*, .{ .kind = kind, .ordinal = spot.track(kind).?, .at = spot.clip.at })) |ref| {
+            self.selection = .{ .track = ref.track, .clip = ref.clip };
+        }
         self.focus = .timeline;
         self.say(false, "Added {s} at {s}", .{ p.media[index].label(), self.timecode(spot.clip.at) });
-    }
-
-    /// How many tracks of track `ti`'s kind come before it.
-    fn kindOrdinal(t: model.Timeline, ti: usize) usize {
-        var count: usize = 0;
-        for (t.tracks.items[0..ti]) |track| if (track.kind == t.tracks.items[ti].kind) {
-            count += 1;
-        };
-        return count;
     }
 
     /// Where media `index` would land for `aim`, or null while it can't be placed.
@@ -671,31 +747,21 @@ pub const App = struct {
         return plan(t.*, .{ .media = index, .at = @max(0, aim.at), .from = 0, .to = length }, info.has_video != 0, info.has_audio != 0, aim);
     }
 
-    /// The tracks `clip` lands on: a new one when aimed at one, else the aimed
-    /// track, then the first other where it fits, then a new one.
+    /// The tracks `clip` lands on: from the track aimed at, or the new one,
+    /// or else from the first, the first where it fits. Picture and sound
+    /// take the same number among their kinds, where both fit.
     fn plan(t: model.Timeline, clip: model.Clip, video: bool, audio: bool, aim: Aim) ?Placement {
-        var result = Placement{ .clip = clip };
-        var added: usize = 0;
-        inline for (.{ model.Kind.video, model.Kind.audio }) |kind| {
-            const wanted = if (kind == .video) video else audio;
-            if (wanted) {
-                const tracks = t.tracks.items;
-                const aimed: ?usize = if (aim.new == kind) null else if (aim.track) |h|
-                    (if (h < tracks.len and tracks[h].kind == kind and tracks[h].fits(clip, null)) h else null)
-                else
-                    null;
-                const first: ?usize = if (aim.new == kind) null else for (tracks, 0..) |track, i| {
-                    if (track.kind == kind and track.fits(clip, null)) break i;
-                } else null;
-                const chosen = aimed orelse first orelse blk: {
-                    added += 1;
-                    break :blk tracks.len + added - 1;
-                };
-                if (kind == .video) result.video = chosen else result.audio = chosen;
-            }
-        }
-        if (result.video == null and result.audio == null) return null;
-        return result;
+        if (!video and !audio) return null;
+        var n: usize = if (aim.new) |kind| t.count(kind) else if (aim.track) |h| (if (h < t.tracks.items.len) group.ordinalOf(t, h) else 0) else 0;
+        while (!((!video or fitsAt(t, .video, n, clip)) and (!audio or fitsAt(t, .audio, n, clip)))) n += 1;
+        return .{ .clip = clip, .video = if (video) n else null, .audio = if (audio) n else null };
+    }
+
+    /// Whether `clip` fits on track `ordinal` of `kind`, which a track not
+    /// there yet always does.
+    fn fitsAt(t: model.Timeline, kind: model.Kind, ordinal: usize, clip: model.Clip) bool {
+        const ti = group.trackOf(t, kind, ordinal) orelse return true;
+        return t.tracks.items[ti].fits(clip, null);
     }
 
     var timecode_buffer: [16]u8 = undefined;
@@ -716,14 +782,204 @@ pub const App = struct {
         self.say(false, "Cut {d} clip{s} at {s}", .{ count, if (count == 1) "" else "s", self.timecode(self.playhead) });
     }
 
-    /// Deletes the selected clip, or the selected track when no clip is selected.
+    /// Deletes the selected clips and those linked to them, or the selected
+    /// track when no clip is selected.
     pub fn deleteSelected(self: *App) void {
         const track = self.selection.track orelse return;
-        const clip = self.selection.clip orelse return self.deleteTrack(track);
+        if (self.selection.clip == null) return self.deleteTrack(track);
+        var refs = self.selectedWithPartners() orelse return;
+        defer refs.deinit(allocator);
         var next = self.editable() orelse return;
-        next.tracks.items[track].removeClip(allocator, clip);
+        std.mem.sort(Ref, refs.items, {}, struct {
+            fn later(_: void, a: Ref, b: Ref) bool {
+                return if (a.track != b.track) a.track > b.track else a.clip > b.clip;
+            }
+        }.later);
+        for (refs.items) |ref| next.tracks.items[ref.track].removeClip(allocator, ref.clip);
         self.commit(&next);
-        self.selection.clip = null;
+        self.selection = .{ .track = track };
+    }
+
+    /// The selected clips and the clips linked to them, in the timeline shown.
+    pub fn selectedWithPartners(self: *const App) ?std.ArrayList(Ref) {
+        const t = self.timeline() orelse return null;
+        var buffer: [Selection.max_more + 1]Ref = undefined;
+        var refs: std.ArrayList(Ref) = .empty;
+        refs.appendSlice(allocator, self.selection.clips(&buffer)) catch return null;
+        group.addPartners(allocator, t.*, &refs) catch {
+            refs.deinit(allocator);
+            return null;
+        };
+        return refs;
+    }
+
+    /// Unlinks the selected clips from the clips linked to them, for good:
+    /// they then move on their own.
+    pub fn unlinkSelected(self: *App) void {
+        const t = self.timeline() orelse return;
+        var buffer: [Selection.max_more + 1]Ref = undefined;
+        var links: std.ArrayList(u32) = .empty;
+        defer links.deinit(allocator);
+        for (self.selection.clips(&buffer)) |ref| {
+            if (t.tracks.items[ref.track].clips.items[ref.clip].link) |l| links.append(allocator, l) catch return;
+        }
+        if (links.items.len == 0) return self.say(false, "Nothing selected is linked", .{});
+        var next = self.editable() orelse return;
+        for (next.tracks.items) |*track| for (track.clips.items) |*clip| {
+            if (clip.link) |l| if (std.mem.indexOfScalar(u32, links.items, l) != null) {
+                clip.link = null;
+            };
+        };
+        self.commit(&next);
+        self.say(false, "Unlinked; picture and sound now move on their own", .{});
+    }
+
+    /// Whether any selected clip is linked to another.
+    pub fn selectionLinked(self: *const App) bool {
+        const t = self.timeline() orelse return false;
+        var buffer: [Selection.max_more + 1]Ref = undefined;
+        for (self.selection.clips(&buffer)) |ref| {
+            if (t.tracks.items[ref.track].clips.items[ref.clip].link != null) return true;
+        }
+        return false;
+    }
+
+    /// Unlink, when something selected is linked, and Delete, for selected clips.
+    pub fn openClipMenu(self: *App, x: i32, y: i32) void {
+        self.focus = .timeline;
+        const labels: []const [:0]const u8 = if (self.selectionLinked()) &clip_actions else clip_actions[1..];
+        self.openMenu(.clip, labels, 0, x, y);
+    }
+
+    // --- Moving clips together -----------------------------------------------
+
+    /// The timeline as the file has it, under any draft.
+    pub fn committed(self: *const App) ?*const model.Timeline {
+        const doc = &(self.doc orelse return null);
+        return if (doc.current) |*p| &p.timeline else null;
+    }
+
+    /// Picks up the selected clips, and those linked to them, by clip `held`
+    /// at frame `frame`.
+    pub fn beginMove(self: *App, held: Ref, frame: i64) void {
+        const base = self.committed() orelse return;
+        var buffer: [Selection.max_more + 1]Ref = undefined;
+        self.moving.clearRetainingCapacity();
+        self.moving.appendSlice(allocator, self.selection.clips(&buffer)) catch return;
+        self.moving_picked = self.moving.items.len;
+        group.addPartners(allocator, base.*, &self.moving) catch return;
+        self.moving_slots.resize(allocator, self.moving.items.len) catch return;
+        if (!self.beginDraft()) return;
+        const clip = base.tracks.items[held.track].clips.items[held.clip];
+        self.drag = .{ .move = .{ .track = held.track, .clip = held.clip, .grab = frame - clip.at } };
+    }
+
+    /// Moves the group so the held clip is at `frame` less the grab, snapped,
+    /// and on track `over` when it's of the held clip's kind. Where the group
+    /// doesn't fit, it keeps the last place it did.
+    pub fn dragMove(self: *App, frame: i64, over: ?usize) void {
+        const mv = &self.drag.move;
+        const base = self.committed() orelse return;
+        const held = base.tracks.items[mv.track].clips.items[mv.clip];
+        var at = frame - mv.grab;
+        const start_snap = self.snapIn(base.*, at, self.moving.items);
+        const end_snap = self.snapIn(base.*, at + held.length(), self.moving.items) - held.length();
+        at = if (@abs(start_snap - at) <= @abs(end_snap - at)) start_snap else end_snap;
+        // The group stops at the timeline's start.
+        var earliest = held.at;
+        for (self.moving.items) |ref| earliest = @min(earliest, base.tracks.items[ref.track].clips.items[ref.clip].at);
+        const dt = @max(at - held.at, -earliest);
+        const kind = base.tracks.items[mv.track].kind;
+        var tracks = mv.tracks;
+        if (over) |ti| if (ti < base.tracks.items.len and base.tracks.items[ti].kind == kind) {
+            tracks = @as(isize, @intCast(group.ordinalOf(base.*, ti))) - @as(isize, @intCast(group.ordinalOf(base.*, mv.track)));
+        };
+        // Where it can't go, it slides along its tracks, or stays.
+        for ([_][2]i64{ .{ dt, tracks }, .{ dt, mv.tracks }, .{ mv.dt, tracks } }) |step| {
+            if (step[0] == mv.dt and step[1] == mv.tracks) return;
+            var next = group.move(allocator, base.*, self.moving.items, step[0], @intCast(step[1]), self.moving_slots.items) catch continue;
+            if (self.draft) |*d| d.deinit(allocator);
+            self.draft = next;
+            next = undefined;
+            mv.dt = step[0];
+            mv.tracks = @intCast(step[1]);
+            self.selectSlots(self.draft.?, mv.track, mv.clip);
+            self.draft_changed = true;
+            return;
+        }
+    }
+
+    /// Lets go of the group: it stays where it is, or with nowhere new, the
+    /// file stays as it was.
+    pub fn endMove(self: *App, mv: @FieldType(Drag, "move")) void {
+        if (mv.dt == 0 and mv.tracks == 0) return self.endDraft(false);
+        self.endDraft(true);
+        // The file lists tracks by kind, so the clips are found again by slot.
+        const t = self.timeline() orelse return;
+        self.selectSlots(t.*, mv.track, mv.clip);
+    }
+
+    /// Selects the moving clips where `moving_slots` says they are in `t`,
+    /// the held one, `held` in the file, first.
+    fn selectSlots(self: *App, t: model.Timeline, held_track: usize, held_clip: usize) void {
+        // Only what was selected stays selected, not what came along linked.
+        const picked = self.moving_picked;
+        var refs: [Selection.max_more + 1]Ref = undefined;
+        var n: usize = 0;
+        for (self.moving.items[0..picked], self.moving_slots.items[0..picked]) |was, slot| {
+            const ref = group.find(t, slot) orelse continue;
+            if (n == refs.len) break;
+            const first = was.track == held_track and was.clip == held_clip;
+            if (first and n > 0) {
+                refs[n] = refs[0];
+                refs[0] = ref;
+            } else refs[n] = ref;
+            n += 1;
+        }
+        self.selection = Selection.of(refs[0..n]);
+    }
+
+    /// Selects the clips that touch the box from (x0, y0) to (x1, y1).
+    pub fn selectBox(self: *App, r: Rect, x0: i32, y0: i32, x1: i32, y1: i32) void {
+        const t = self.timeline() orelse return;
+        const box = Rect{ .x = @min(x0, x1), .y = @min(y0, y1), .w = @max(1, @as(i32, @intCast(@abs(x1 - x0)))), .h = @max(1, @as(i32, @intCast(@abs(y1 - y0)))) };
+        var refs: [Selection.max_more + 1]Ref = undefined;
+        var n: usize = 0;
+        for (t.tracks.items, 0..) |track, ti| for (0..track.clips.items.len) |ci| {
+            const cr = self.view.clipRect(r, t.*, ti, ci);
+            const touches = cr.x < box.x + box.w and box.x < cr.x + cr.w and cr.y < box.y + box.h and box.y < cr.y + cr.h;
+            if (touches and n < refs.len) {
+                refs[n] = .{ .track = ti, .clip = ci };
+                n += 1;
+            }
+        };
+        self.selection = Selection.of(refs[0..n]);
+    }
+
+    /// Snaps `frame` to the playhead or an edge of a clip in `t` within 8 px,
+    /// leaving out the clips in `skip`.
+    pub fn snapIn(self: *const App, t: model.Timeline, frame: i64, skip: []const Ref) i64 {
+        const reach: i64 = @intFromFloat(@ceil(8 / self.view.zoom));
+        var best = frame;
+        var best_distance = reach + 1;
+        for ([_]i64{ self.playhead, 0 }) |candidate| {
+            const distance: i64 = @intCast(@abs(candidate - frame));
+            if (distance < best_distance) {
+                best_distance = distance;
+                best = candidate;
+            }
+        }
+        for (t.tracks.items, 0..) |track, ti| for (track.clips.items, 0..) |clip, ci| {
+            if (group.has(skip, .{ .track = ti, .clip = ci })) continue;
+            for ([_]i64{ clip.at, clip.end() }) |candidate| {
+                const distance: i64 = @intCast(@abs(candidate - frame));
+                if (distance < best_distance) {
+                    best_distance = distance;
+                    best = candidate;
+                }
+            }
+        };
+        return best;
     }
 
     /// Removes a track and its clips. Undo brings both back.
@@ -761,6 +1017,8 @@ pub const App = struct {
     }
 
     /// Opens the track menu for `track` at (x, y), selecting the track.
+    pub const clip_actions = [_][:0]const u8{ "Unlink", "Delete" };
+
     pub fn openTrackMenu(self: *App, track: usize, x: i32, y: i32) void {
         self.selection = .{ .track = track };
         self.focus = .timeline;
@@ -977,6 +1235,10 @@ pub const App = struct {
         self.closeMenu();
         switch (purpose) {
             .track => |track| if (i == 0) self.deleteTrack(track),
+            .clip => {
+                const linked = self.selectionLinked();
+                if (linked and i == 0) self.unlinkSelected() else self.deleteSelected();
+            },
             .speed => self.setTransportSpeed(i),
             .jump => if (i < jumps.len) {
                 self.jump = i;
@@ -1009,6 +1271,7 @@ pub const App = struct {
         const purpose = self.menu_for orelse return "Menu";
         return switch (purpose) {
             .track => "Track menu",
+            .clip => "Clip menu",
             .speed => "Playback speed",
             .jump => "Jump by",
             .panels => "Panels",
@@ -1151,10 +1414,14 @@ pub const App = struct {
     /// Plays a clip at `speed`, keeping its start; it can't grow into the next clip.
     pub fn setClipSpeed(self: *App, track: usize, clip: usize, speed: f64) void {
         var next = self.editable() orelse return;
-        if (!next.tracks.items[track].setClipSpeed(clip, speed)) {
+        // Clips linked to it change too, so they stay in step.
+        var linked = group.partners(allocator, next, .{ .track = track, .clip = clip }) catch return next.deinit(allocator);
+        defer linked.deinit(allocator);
+        linked.append(allocator, .{ .track = track, .clip = clip }) catch return next.deinit(allocator);
+        for (linked.items) |ref| if (!next.tracks.items[ref.track].setClipSpeed(ref.clip, speed)) {
             next.deinit(allocator);
             return self.say(true, "There's no room after this clip to play it at {d}×", .{speed});
-        }
+        };
         self.commit(&next);
         const p = self.currentProject() orelse return;
         const name = p.media[self.timeline().?.tracks.items[track].clips.items[clip].media].name;
@@ -2098,7 +2365,7 @@ pub fn systemTheme() ui.Theme {
     return if (s.SDL_GetSystemTheme() == s.SDL_SYSTEM_THEME_LIGHT) ui.Theme.light else ui.Theme.dark;
 }
 
-test "dragged media lands on the aimed track, another that fits, or a new one" {
+test "a file's picture and sound land on tracks with the same number" {
     const a = std.testing.allocator;
     var t = model.Timeline{};
     defer t.deinit(a);
@@ -2106,19 +2373,19 @@ test "dragged media lands on the aimed track, another that fits, or a new one" {
     try t.tracks.append(a, .{ .kind = .audio });
     try t.tracks.items[0].clips.append(a, .{ .media = 0, .at = 0, .from = 0, .to = 100 });
     const clip = model.Clip{ .media = 1, .at = 50, .from = 0, .to = 48 };
-    // V1 is taken there, so the picture goes on a new track; the sound fits A1.
+    // V1 is taken there, so picture and sound go on V2 and A2, though A1 is free.
     const over = App.plan(t, clip, true, true, .{ .at = 50, .track = 0 }).?;
-    try std.testing.expect(over.video == 2 and over.audio == 1);
-    // After V1's clip, both fit where they're aimed and beside it.
+    try std.testing.expect(over.video == 1 and over.audio == 1);
+    // After V1's clip, both fit V1 and A1, aimed at either.
     var later = clip;
     later.at = 100;
     const after = App.plan(t, later, true, true, .{ .at = 100, .track = 1 }).?;
-    try std.testing.expect(after.video == 0 and after.audio == 1);
-    // Over the row that adds an audio track, the sound gets a new one.
+    try std.testing.expect(after.video == 0 and after.audio == 0);
+    // Over the row that adds an audio track, both go on new tracks.
     const new = App.plan(t, later, true, true, .{ .at = 100, .new = .audio }).?;
-    try std.testing.expect(new.video == 0 and new.audio == 2);
-    // Two new tracks are numbered in the order they're added.
-    const both = App.plan(t, clip, true, true, .{ .at = 50, .new = .audio }).?;
-    try std.testing.expect(both.video == 2 and both.audio == 3);
+    try std.testing.expect(new.video == 1 and new.audio == 1);
+    // Sound alone takes the first audio track where it fits.
+    const sound = App.plan(t, clip, false, true, .{ .at = 50 }).?;
+    try std.testing.expect(sound.video == null and sound.audio == 0);
     try std.testing.expect(App.plan(t, clip, false, false, .{ .at = 0 }) == null);
 }

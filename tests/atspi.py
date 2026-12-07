@@ -157,9 +157,9 @@ keys("Escape", "s")
 wait(lambda: clips("V1") == ["interview_a"] * 2 and clips("A1") == ["interview_a"] * 2, "S cuts video and audio")
 wait(lambda: notice().startswith("Cut 2 clips at 00:00:01:12"), "the cut is announced")
 act(track("V1")[1])
-wait(lambda: state(track("V1")[1], spi.STATE_SELECTED) and track("V1")[1].description == "Starts 00:00:01:12, length 00:00:01:12", "AT-SPI selects the second half")
+wait(lambda: state(track("V1")[1], spi.STATE_SELECTED) and track("V1")[1].description == "Starts 00:00:01:12, length 00:00:01:12, linked", "AT-SPI selects the second half, linked to its sound")
 keys("Delete")
-wait(lambda: clips("V1") == ["interview_a"], "Delete removes the clip")
+wait(lambda: clips("V1") == ["interview_a"] and clips("A1") == ["interview_a"], "Delete removes the clip and its linked sound")
 keys("ctrl+z")
 wait(lambda: clips("V1") == ["interview_a"] * 2, "Ctrl+Z restores it")
 keys("ctrl+shift+z")
@@ -176,14 +176,26 @@ wait(lambda: "height = 96" in source(), "the new track height is saved")
 act(track("V1")[1])
 wait(lambda: state(track("V1")[1], spi.STATE_SELECTED), "the second half is selected")
 keys("shift+bracketright")
-wait(lambda: re.search(r'speed = 1\.25 }', source()), "Shift+] speeds the clip up, and the speed is saved")
+wait(lambda: len(re.findall(r'speed = 1\.25, link = 2 }', source())) == 2, "Shift+] speeds the clip and its linked sound up, and the speed is saved")
 double = wait(lambda: find(panel("Inspector"), "2× speed"), "the Inspector offers speeds")
 act(double)
 wait(lambda: state(find(panel("Inspector"), "2× speed"), spi.STATE_CHECKED), "the Inspector sets 2×")
-wait(lambda: track("V1")[1].description == "Starts 00:00:01:12, length 00:00:00:18", "the clip keeps its start and plays in half the time")
+wait(lambda: track("V1")[1].description == "Starts 00:00:01:12, length 00:00:00:18, linked", "the clip keeps its start and plays in half the time")
 # The first half can't slow down: it would run into the second.
 act(track("V1")[0])
 wait(lambda: not state(find(panel("Inspector"), "0.5× speed"), spi.STATE_ENABLED), "speeds without room are disabled")
+
+# Linking: a clip's menu unlinks it from its sound, for good.
+act(track("V1")[1])
+keys("shift+F10")
+clip_menu = wait(lambda: find(window, "Clip menu"), "Shift+F10 opens the selected clip's menu")
+assert [item.name for item in clip_menu] == ["Unlink", "Delete"]
+act(find(clip_menu, "Unlink"))
+wait(lambda: track("V1")[1].description == "Starts 00:00:01:12, length 00:00:00:18" and track("A1")[1].description == "Starts 00:00:01:12, length 00:00:00:18", "Unlink unlinks the picture and its sound")
+wait(lambda: "link = 2" not in source(), "and the file no longer links them")
+keys("shift+F10")
+wait(lambda: [item.name for item in find(window, "Clip menu") or []] == ["Delete"], "an unlinked clip's menu only deletes")
+keys("Escape")
 
 # Track menu: a new track's menu deletes it, and undo brings it back.
 act(find(panel("Timeline"), "Add video track"))
@@ -251,7 +263,8 @@ wait(lambda: find(find(export_panel(), "Exports"), "demo.mp4, done"), "the panel
 act(find(window, "Export"))
 wait(lambda: export_panel() is None, "the Export button closes the panel")
 duration = float(subprocess.check_output(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", os.path.join(work, "demo.mp4")], text=True))
-assert abs(duration - 3) < 0.2, duration
+# 1.5 s, then the second half's picture and sound together at 2×.
+assert abs(duration - 2.25) < 0.2, duration
 assert re.search(r"video = \"h264\"", source())
 
 # Settings: changes save to the settings file as they're made.
@@ -344,4 +357,4 @@ wait(lambda: find(app, "LUT creator") is None and panel("LUT creator") is not No
 act(find(panel("LUT creator"), "Hide LUT creator"))
 wait(lambda: panel("LUT creator") is None, "and Hide hides it")
 
-print("cutl1ne: imported files are read; Enter places video with linked audio and saves; arrows, Shift, ruler clicks and drags, and AT-SPI scrub; Space plays and pauses; S cuts; Delete, undo and redo; dragging resizes a track; Shift+] and the Inspector change a clip's speed; Edit as code opens the file and outside edits reload; Export writes a 3 s file; Settings saves the theme, a new shortcut that works at once, and a named layout; panels hide and show again, and move to windows of their own and back; new text is saved and recolored; a clip's input and wheels are saved")
+print("cutl1ne: imported files are read; Enter places video with linked audio and saves; arrows, Shift, ruler clicks and drags, and AT-SPI scrub; Space plays and pauses; S cuts; Delete takes linked sound too, undo and redo; Unlink unlinks; dragging resizes a track; Shift+] and the Inspector change a clip's speed; Edit as code opens the file and outside edits reload; Export writes a 2.25 s file; Settings saves the theme, a new shortcut that works at once, and a named layout; panels hide and show again, and move to windows of their own and back; new text is saved and recolored; a clip's input and wheels are saved")

@@ -193,6 +193,7 @@ pub const Action = enum {
     redo,
     cut,
     delete,
+    unlink,
     play_pause,
     play_backward,
     pause,
@@ -224,6 +225,7 @@ pub const Action = enum {
             .redo => "Redo",
             .cut => "Cut at playhead",
             .delete => "Delete selection",
+            .unlink => "Unlink picture and sound",
             .play_pause => "Play or pause",
             .play_backward => "Play backward",
             .pause => "Pause",
@@ -247,7 +249,7 @@ pub const Action = enum {
     pub fn group(self: Action) Group {
         return switch (self) {
             .new_project, .open_project, .import, .new_text, .export_panel, .edit_as_code, .settings => .project,
-            .undo, .redo, .cut, .delete => .editing,
+            .undo, .redo, .cut, .delete, .unlink => .editing,
             .play_pause, .play_backward, .pause, .play_forward, .jump_back, .jump_forward => .playback,
             .clip_slower, .clip_faster, .zoom_in, .zoom_out => .timeline,
             .dock_left, .dock_right, .dock_top, .dock_bottom, .hide_panel, .panel_window, .panels_menu => .panels,
@@ -276,6 +278,7 @@ pub const Action = enum {
             .redo => .{ .{ .key = s.SDLK_Z, .primary = true, .shift = true }, k.primary(s.SDLK_Y) },
             .cut => .{ k.plain(s.SDLK_S), null },
             .delete => .{ k.plain(s.SDLK_DELETE), k.plain(s.SDLK_BACKSPACE) },
+            .unlink => .{ k.primary(s.SDLK_L), null },
             .play_pause => .{ k.plain(s.SDLK_SPACE), null },
             .play_backward => .{ k.plain(s.SDLK_J), null },
             .pause => .{ k.plain(s.SDLK_K), null },

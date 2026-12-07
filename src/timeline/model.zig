@@ -82,6 +82,9 @@ pub const Clip = struct {
     lift: Wheel = .{},
     gamma: Wheel = .{},
     gain: Wheel = .{},
+    /// Clips with the same link move, trim, and go together, such as a video
+    /// file's picture and sound placed at once.
+    link: ?u32 = null,
 
     pub fn deinit(self: *Clip, allocator: std.mem.Allocator) void {
         for (&self.curves.values) |*curve| curve.deinit(allocator);
@@ -514,16 +517,42 @@ pub const Timeline = struct {
         return null;
     }
 
-    /// Splits every clip under `t`, on all tracks or only `only`. Returns how many were split.
+    /// Splits every clip under `t`, on all tracks or only `only` and the clips
+    /// linked to the one there. Returns how many were split. Linked halves stay
+    /// linked: the first halves as they were, the second halves anew.
     pub fn split(self: *Timeline, allocator: std.mem.Allocator, t: i64, only: ?usize) !usize {
+        const link: ?u32 = if (only) |ti| (if (ti < self.tracks.items.len) (if (self.tracks.items[ti].clipAt(t)) |i| self.tracks.items[ti].clips.items[i].link else null) else null) else null;
+        // Each link that's cut gets a new one for its second halves.
+        var renamed: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+        defer renamed.deinit(allocator);
+        var next = self.nextLink();
         var splits: usize = 0;
         for (self.tracks.items, 0..) |*track, ti| {
-            if (only != null and only != ti) continue;
-            if (track.clipAt(t)) |i| if (try track.split(allocator, i, t)) {
-                splits += 1;
-            };
+            const i = track.clipAt(t) orelse continue;
+            const partner = link != null and track.clips.items[i].link == link;
+            if (only != null and only != ti and !partner) continue;
+            if (!try track.split(allocator, i, t)) continue;
+            splits += 1;
+            const second = &track.clips.items[i + 1];
+            if (second.link) |old| {
+                const entry = try renamed.getOrPut(allocator, old);
+                if (!entry.found_existing) {
+                    entry.value_ptr.* = next;
+                    next += 1;
+                }
+                second.link = entry.value_ptr.*;
+            }
         }
         return splits;
+    }
+
+    /// A link no clip has yet.
+    pub fn nextLink(self: Timeline) u32 {
+        var next: u32 = 1;
+        for (self.tracks.items) |track| for (track.clips.items) |clip| {
+            if (clip.link) |l| next = @max(next, l + 1);
+        };
+        return next;
     }
 
     /// Indexes of tracks of one kind, in timeline order.
@@ -558,6 +587,7 @@ pub fn write(writer: anytype, timeline: Timeline, media_names: []const []const u
                 try tabs(writer, indent + 3);
                 try writer.print("{{ media = \"{s}\", at = \"{s}\", from = \"{s}\", to = \"{s}\"", .{ media_names[clip.media], formatTime(&a, clip.at, rate), formatTime(&b, clip.from, rate), formatTime(&c, clip.to, rate) });
                 if (clip.speed != 1) try writer.print(", speed = {d}", .{clip.speed});
+                if (clip.link) |l| try writer.print(", link = {d}", .{l});
                 try writeColor(writer, clip, lut_names);
                 try writeCurves(writer, clip, rate);
                 try writer.writeAll(" },\n");

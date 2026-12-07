@@ -20,6 +20,7 @@ const keymap = @import("keymap.zig");
 const settings_window = @import("ui/settings_window.zig");
 const app_mod = @import("app.zig");
 const windows = @import("windows.zig");
+const group = @import("timeline/group.zig");
 const App = app_mod.App;
 const Control = app_mod.Control;
 const Rect = ui.Rect;
@@ -864,6 +865,18 @@ fn drawTimeline(a: *const App, c: Canvas) void {
     const area = tv.View.trackArea(r);
     const tracks_clip = c.clipTo(area);
     defer tracks_clip.unclip(c);
+    // Clips linked to a selected one show as selected too, as they move with it.
+    var picked_buffer: [app_mod.Selection.max_more + 1]app_mod.Ref = undefined;
+    const picked = a.selection.clips(&picked_buffer);
+    var links_buffer: [app_mod.Selection.max_more + 1]u32 = undefined;
+    var links_len: usize = 0;
+    for (picked) |ref| if (ref.track < timeline.tracks.items.len and ref.clip < timeline.tracks.items[ref.track].clips.items.len) {
+        if (timeline.tracks.items[ref.track].clips.items[ref.clip].link) |l| {
+            links_buffer[links_len] = l;
+            links_len += 1;
+        }
+    };
+    const links = links_buffer[0..links_len];
     var tracks = tv.View.order(timeline.*);
     while (tracks.next()) |ti| {
         const track = timeline.tracks.items[ti];
@@ -891,7 +904,8 @@ fn drawTimeline(a: *const App, c: Canvas) void {
             const cr = view.clipRect(r, timeline.*, ti, ci);
             if (cr.x > lanes.x + lanes.w or cr.x + cr.w < lanes.x) continue;
             const fill = if (track.kind == .video) ui.blend(t.panel, 0x5b7fb8, 0.42) else ui.blend(t.panel, 0x4f9a6c, 0.42);
-            const chosen = a.selection.track == ti and a.selection.clip == ci;
+            const chosen = a.selection.has(.{ .track = ti, .clip = ci }) or
+                (if (clip.link) |l| std.mem.indexOfScalar(u32, links, l) != null else false);
             lane_clip.rounded(cr, 5, fill);
             const inner = lane_clip.clipTo(.{ .x = cr.x + 1, .y = cr.y, .w = @max(0, cr.w - 2), .h = cr.h });
             // A clip at another speed says so after its name.
@@ -905,15 +919,19 @@ fn drawTimeline(a: *const App, c: Canvas) void {
             if (strip) {
                 drawFilmstrip(a, inner, .{ .x = cr.x + 2, .y = cr.y + 2, .w = cr.w - 4, .h = cr.h - 4 }, lanes, ti, ci, file.?, p.rate);
                 // A dark label keeps the name readable over the pictures.
-                const label_w = @divTrunc(c.measure(name) * 12, 14) + 12;
+                const name_w = @divTrunc(c.measure(name) * 12, 14);
+                const label_w = name_w + 12 + if (clip.link != null) @as(i32, 18) else 0;
                 var shade = inner;
                 shade.opacity *= 0.6;
                 shade.rounded(.{ .x = cr.x + 5, .y = cr.y + 5, .w = label_w, .h = 18 }, 4, 0x000000);
                 inner.typeAt(cr.x + 11, cr.y + 6, name, 0xffffff, 12, false);
+                if (clip.link != null) inner.icon(ui.Icon.lucide.link_2, .{ .x = cr.x + 15 + name_w, .y = cr.y + 8, .w = 12, .h = 12 }, 0xffffff);
             } else {
                 const sound = track.kind == .audio and file != null and file.?.info.has_audio != 0;
                 if (sound) drawWaveform(a, inner, .{ .x = cr.x + 2, .y = cr.y + 2, .w = cr.w - 4, .h = cr.h - 4 }, lanes, ti, ci, file.?, p.rate, ui.blend(fill, 0xffffff, 0.45));
                 inner.typeAt(cr.x + 8, cr.y + 4, name, t.ink, 12, false);
+                // Linked clips say so after their name.
+                if (clip.link != null) inner.icon(ui.Icon.lucide.link_2, .{ .x = cr.x + 12 + @divTrunc(c.measure(name) * 12, 14), .y = cr.y + 6, .w = 12, .h = 12 }, t.ink);
             }
             inner.unclip(lane_clip);
             // Inside the clip's edge, so a clip at the lane's start isn't cut off.
@@ -934,13 +952,21 @@ fn drawTimeline(a: *const App, c: Canvas) void {
         const label = tv.nextTrackLabel(&buffer, timeline.*, kind);
         const pressed = a.press == (if (kind == .video) Control.add_video else Control.add_audio);
         // Dragged media that would make a new track lights up the row it'd take.
-        const adding = if (mediaLanding(a)) |spot| (spot.track(kind) orelse 0) >= timeline.tracks.items.len else false;
+        const adding = if (mediaLanding(a)) |spot| (if (spot.track(kind)) |n| n >= timeline.count(kind) else false) else false;
         const hover: f32 = if (pressed) 1 else if (a.hover_add == kind or adding) 0.7 else 0;
         const box = view.addRect(r, timeline.*, kind);
         (ui.Button{ .label = label, .icon = ui.Icon.lucide.plus, .label_hidden = true, .subdued = true }).drawQuiet(tracks_clip, box, t, hover);
         tracks_clip.text(box.x + 10, box.y + 8, label, ui.blend(t.muted, t.ink, hover));
     }
     if (mediaLanding(a)) |spot| drawLanding(a, tracks_clip, r, timeline, spot);
+    if (a.drag == .marquee and a.drag.marquee.active) {
+        const m = a.drag.marquee;
+        const box = Rect{ .x = @min(m.x, m.to_x), .y = @min(m.y, m.to_y), .w = @intCast(@abs(m.to_x - m.x)), .h = @intCast(@abs(m.to_y - m.y)) };
+        var faint = tracks_clip;
+        faint.opacity *= 0.12;
+        faint.fill(box, t.ring);
+        tracks_clip.outline(box, 0, 1, t.ring);
+    }
     // Shows when the tracks don't all fit, so a row cut off at the edge reads as scrollable.
     scrollbars.drawBar(a, tracks_clip, .timeline);
 
@@ -1169,8 +1195,8 @@ fn drawLanding(a: *const App, c: Canvas, r: Rect, timeline: *const model.Timelin
     faint.opacity *= 0.7;
     faint.fill(.{ .x = x0, .y = area.y, .w = 1, .h = area.h }, t.ink);
     for ([_]model.Kind{ .video, .audio }) |kind| {
-        const ti = spot.track(kind) orelse continue;
-        const row = if (ti < timeline.tracks.items.len) a.view.row(r, timeline.*, ti) else a.view.addRect(r, timeline.*, kind);
+        const ordinal = spot.track(kind) orelse continue;
+        const row = if (group.trackOf(timeline.*, kind, ordinal)) |ti| a.view.row(r, timeline.*, ti) else a.view.addRect(r, timeline.*, kind);
         const ghost = Rect{ .x = x0, .y = row.y + 2, .w = @max(2, x1 - x0), .h = row.h - 4 };
         var shade = clipped;
         shade.opacity *= 0.6;
