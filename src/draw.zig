@@ -34,6 +34,7 @@ pub fn controlRect(a: *const App, control: Control) Rect {
         // Without a project, Settings sits alone at the top right of the start screen.
         .settings => if (a.doc == null) .{ .x = a.width - 8 - 40, .y = 8, .w = 40, .h = 32 } else .{ .x = l.header.w - 8 - 48 - 8 - 40 - 6 - 40, .y = 8, .w = 40, .h = 32 },
         .panels => .{ .x = l.header.w - 8 - 48 - 8 - 40 - 6 - 40 - 6 - 40, .y = 8, .w = 40, .h = 32 },
+        .add_media => addMediaRect(a),
         .play, .play_backward, .jump_back, .jump_forward, .speed => transportRect(l.viewer, control),
         .add_video, .add_audio => addTrackRect(a, if (control == .add_video) .video else .audio),
         .new_project => welcomeButton(a, 0),
@@ -85,16 +86,11 @@ pub fn binRect(a: *const App) Rect {
     const r = a.view_layout().media;
     return .{ .x = r.x + 4, .y = r.y + 40, .w = r.w - 8, .h = r.h - 44 };
 }
-/// The button making a text clip, before Import.
-pub fn newTextRect(a: *const App) Rect {
-    const import = importRect(a);
-    return .{ .x = import.x - 8 - 76, .y = import.y, .w = 76, .h = import.h };
-}
-
-pub fn importRect(a: *const App) Rect {
-    const r = a.view_layout().media;
-    // Clear of the Hide button at the right of the title row.
-    return .{ .x = r.x + r.w - 92 - 30, .y = r.y + 6, .w = 84, .h = 28 };
+/// The + button in Media's title row, before its Hide button, that imports
+/// files or adds text.
+fn addMediaRect(a: *const App) Rect {
+    const hide = ui.Dock.closeRect(a.view_layout().media);
+    return .{ .x = hide.x - 4 - hide.w, .y = hide.y, .w = hide.w, .h = hide.h };
 }
 
 /// The part of the Inspector that scrolls: everything below its title row.
@@ -399,8 +395,8 @@ fn drawHeader(a: *const App, c: Canvas) void {
 fn drawMedia(a: *const App, c: Canvas) void {
     const t = a.theme;
     const p = a.currentProject() orelse return;
-    (ui.Button{ .label = "Text", .icon = ui.Icon.lucide.type, .secondary = true }).draw(c, newTextRect(a), t, false);
-    (ui.Button{ .label = "Import", .down = false }).draw(c, importRect(a), t, false);
+    const hover: f32 = if (a.press == .add_media) 1 else if (a.hover_add_media) 0.7 else 0;
+    (ui.Button{ .label = "Add to Media", .icon = ui.Icon.lucide.plus, .label_hidden = true, .subdued = true }).drawQuiet(c, addMediaRect(a), t, hover);
     const body = binRect(a);
     if (p.media.len == 0) {
         (ui.Empty{ .title = "No media", .description = "Drop files here, or press " ++ shortcut.name(false, "I") ++ "." }).draw(c, body, t);

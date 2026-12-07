@@ -134,18 +134,19 @@ act(find(panel("Viewer"), "Jump back 5 seconds"))
 wait(lambda: playhead().currentValue == 0, "Jump back stops at the start")
 act(find(panel("Viewer"), "Jump forward 5 seconds"))
 wait(lambda: playhead().currentValue == 72, "Jump forward stops at the end")
-act(find(panel("Viewer"), "Play backwards"))
-wait(lambda: state(find(panel("Viewer"), "Play backwards"), spi.STATE_CHECKED), "Play backwards reports that it's playing")
-# Pressed again as soon as it moves, well before it reaches the start and stops.
-wait(lambda: playhead().currentValue < 72, "Play backwards plays toward the start")
-act(find(panel("Viewer"), "Play backwards"))
-wait(lambda: not state(find(panel("Viewer"), "Play backwards"), spi.STATE_CHECKED), "and pauses when pressed again")
+# The speed menu sets the speed. A quarter speed gives backward playback twelve
+# seconds, so it's still playing however slowly the checks below run.
 act(find(panel("Viewer"), "Playback speed, 1×"))
 speeds = wait(lambda: find(window, "Playback speed"), "the speed button opens the speeds")
 assert [item.name for item in speeds] == ["0.25×", "0.5×", "1×", "1.5×", "2×", "4×"]
-act(find(speeds, "2×"))
-wait(lambda: find(panel("Viewer"), "Playback speed, 2×") is not None, "choosing 2× sets the speed")
-act(find(panel("Viewer"), "Playback speed, 2×"))
+act(find(speeds, "0.25×"))
+wait(lambda: find(panel("Viewer"), "Playback speed, 0.25×") is not None, "choosing 0.25× sets the speed")
+act(find(panel("Viewer"), "Play backwards"))
+wait(lambda: state(find(panel("Viewer"), "Play backwards"), spi.STATE_CHECKED), "Play backwards reports that it's playing")
+wait(lambda: playhead().currentValue < 72, "Play backwards plays toward the start")
+act(find(panel("Viewer"), "Play backwards"))
+wait(lambda: not state(find(panel("Viewer"), "Play backwards"), spi.STATE_CHECKED), "and pauses when pressed again")
+act(find(panel("Viewer"), "Playback speed, 0.25×"))
 act(wait(lambda: find(find(window, "Playback speed") or [], "1×"), "the speeds open again"))
 wait(lambda: find(panel("Viewer"), "Playback speed, 1×") is not None, "and 1× sets it back")
 
@@ -294,8 +295,11 @@ wait(lambda: find(find(find(settings(), "Layouts"), "Layouts"), "Mine"), "the sa
 keys("Escape")
 wait(lambda: settings() is None, "Escape closes Settings again")
 
-# Text: New text adds a text clip, whose words and color the Inspector edits.
-act(find(panel("Media"), "New text"))
+# Text: Media's + menu adds a text clip, whose words and color the Inspector edits.
+act(find(panel("Media"), "Add to Media"))
+add_menu = wait(lambda: find(window, "Add to Media"), "the + button opens its menu")
+assert [item.name for item in add_menu] == ["Import video…", "Import audio…", "Import images…", "Text"]
+act(find(add_menu, "Text"))
 words = wait(lambda: find(panel("Inspector"), "Text"), "a new text clip shows its words in the Inspector")
 assert words.getRole() == spi.ROLE_ENTRY and words.queryText().getText(0, -1) == "Title"
 wait(lambda: 'text = { text = "Title", size = 96, color = "#ffffff" }' in source(), "the text is saved in the media table")

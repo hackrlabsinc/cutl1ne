@@ -58,7 +58,13 @@ pub fn formatValue(buffer: []u8, property: model.Property, v: f32, size: [2]u32)
 const track_actions = [_][:0]const u8{"Delete track"};
 
 /// What the open menu acts on.
-pub const MenuFor = union(enum) { track: usize, speed, jump, panels };
+pub const MenuFor = union(enum) { track: usize, speed, jump, panels, add };
+
+/// What the Media panel's + button adds, in order; see `chooseMenu`.
+const add_labels = [_][:0]const u8{ "Import video…", "Import audio…", "Import images…", "Text" };
+
+/// What an import offers to pick: files of one kind, or any media.
+pub const ImportKind = enum { any, video, audio, images };
 
 /// The Panels menu's items, one per panel in `Region` order.
 const panel_labels = blk: {
@@ -187,7 +193,7 @@ pub const text_colors = [_]struct { name: [:0]const u8, rgb: u24 }{
     .{ .name = "Purple", .rgb = 0xbf5af2 },
 };
 
-pub const Control = enum { settings, code, export_project, panels, play, play_backward, jump_back, jump_forward, speed, add_video, add_audio, new_project, open_project };
+pub const Control = enum { settings, code, export_project, panels, add_media, play, play_backward, jump_back, jump_forward, speed, add_video, add_audio, new_project, open_project };
 
 pub const Events = struct {
     /// File dialog results carry a list of paths and what to do with them.
@@ -248,6 +254,10 @@ pub const App = struct {
     hover_expand: ?usize = null,
     /// The button adding a track under the pointer.
     hover_add: ?model.Kind = null,
+    /// Whether the pointer is on the Media panel's + button.
+    hover_add_media: bool = false,
+    /// What the open import dialog offers to pick.
+    import_kind: ImportKind = .any,
     /// The selected text clip's words and size as the Inspector edits them,
     /// which text media they're from, and which of them has the keyboard.
     text_field: ui.Textarea(4096) = .{},
@@ -694,6 +704,17 @@ pub const App = struct {
         self.menu.checked = &self.panel_checks;
     }
 
+    /// What can be added to Media, opened from its + button.
+    pub fn openAddMenu(self: *App, x: i32, y: i32) void {
+        self.openMenu(.add, &add_labels, 0, x, y);
+    }
+
+    /// Asks for files of `kind` to import.
+    pub fn chooseImport(self: *App, kind: ImportKind) void {
+        self.import_kind = kind;
+        self.showDialog(.import);
+    }
+
     /// How far the jump buttons move, opened by right-clicking them.
     pub fn openJumpMenu(self: *App, x: i32, y: i32) void {
         self.openMenu(.jump, &jump_labels, self.jump, x, y);
@@ -715,6 +736,13 @@ pub const App = struct {
                 self.jump = i;
                 self.savePlayback();
             },
+            .add => switch (i) {
+                0 => self.chooseImport(.video),
+                1 => self.chooseImport(.audio),
+                2 => self.chooseImport(.images),
+                3 => self.newText(),
+                else => {},
+            },
             .panels => if (i < panel_labels.len) {
                 const region: Region = @fromBackingInt(@intCast(i));
                 if (self.shown(region)) self.hidePanel(region) else self.showPanel(region);
@@ -730,6 +758,7 @@ pub const App = struct {
             .speed => "Playback speed",
             .jump => "Jump by",
             .panels => "Panels",
+            .add => "Add to Media",
         };
     }
 
@@ -1362,10 +1391,17 @@ pub const App = struct {
         const userdata: ?*anyopaque = @ptrFromInt(@as(usize, self.events.dialog) << 8 | @backingInt(purpose));
         switch (purpose) {
             .import => {
-                const filters = [_]s.SDL_DialogFileFilter{
-                    .{ .name = "Video, audio, and images", .pattern = "mp4;mov;mkv;webm;avi;m4v;mxf;mts;mp3;wav;aac;flac;m4a;ogg;opus;png;jpg;jpeg;webp;gif;bmp;tif;tiff;svg" },
-                    .{ .name = "All files", .pattern = "*" },
+                const video = "mp4;mov;mkv;webm;avi;m4v;mxf;mts";
+                const audio = "mp3;wav;aac;flac;m4a;ogg;opus";
+                const images = "png;jpg;jpeg;webp;gif;bmp;tif;tiff;svg";
+                const all = s.SDL_DialogFileFilter{ .name = "All files", .pattern = "*" };
+                const filters: [2]s.SDL_DialogFileFilter = switch (self.import_kind) {
+                    .any => .{ .{ .name = "Video, audio, and images", .pattern = video ++ ";" ++ audio ++ ";" ++ images }, all },
+                    .video => .{ .{ .name = "Video", .pattern = video }, all },
+                    .audio => .{ .{ .name = "Audio", .pattern = audio }, all },
+                    .images => .{ .{ .name = "Images", .pattern = images }, all },
                 };
+                self.import_kind = .any;
                 const dir = if (self.doc) |*d| d.dir else null;
                 var dir_z: [1024]u8 = undefined;
                 const location: ?[*:0]const u8 = if (dir) |d| (std.fmt.bufPrintSentinel(&dir_z, "{s}", .{d}, 0) catch null) else null;

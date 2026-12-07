@@ -437,8 +437,7 @@ fn actOn(app: *App, id: c_uint) void {
         ids.add_audio => app.addTrack(.audio),
         ids.new_project => app.showDialog(.create),
         ids.open_project => app.showDialog(.open),
-        ids.import => app.showDialog(.import),
-        ids.new_text => app.newText(),
+        ids.add_media => activateControl(app, .add_media),
         ids.text_field => {
             app.focus = .inspector;
             app.text_focus = .field;
@@ -486,7 +485,7 @@ fn controlAt(app: *const App, x: i32, y: i32) ?Control {
         for ([_]Control{ .new_project, .open_project, .settings }) |c| if (draw.controlRect(app, c).contains(x, y)) return c;
         return null;
     }
-    const candidates = [_]Control{ .panels, .settings, .code, .export_project, .play, .play_backward, .jump_back, .jump_forward, .speed, .add_video, .add_audio };
+    const candidates = [_]Control{ .add_media, .panels, .settings, .code, .export_project, .play, .play_backward, .jump_back, .jump_forward, .speed, .add_video, .add_audio };
     for (candidates) |c| if (draw.controlRect(app, c).contains(x, y)) return c;
     return null;
 }
@@ -499,6 +498,10 @@ fn activateControl(app: *App, control: Control) void {
         .panels => {
             const r = draw.controlRect(app, .panels);
             app.openPanelsMenu(r.x, r.y + r.h);
+        },
+        .add_media => {
+            const r = draw.controlRect(app, .add_media);
+            app.openAddMenu(r.x, r.y + r.h);
         },
         .play => app.playForward(),
         .play_backward => app.playBackward(),
@@ -843,11 +846,6 @@ fn press(app: *App, x: i32, y: i32, clicks: u8) void {
             return;
         }
     };
-    if (draw.newTextRect(app).contains(x, y)) return app.newText();
-    if (draw.importRect(app).contains(x, y)) {
-        app.showDialog(.import);
-        return;
-    }
     // The gaps between panels resize them; titles pick panels up to move them.
     if (app.dock.dividerAt(app.dockArea(), x, y)) |divider| {
         app.drag = .{ .divider = divider };
@@ -1025,7 +1023,7 @@ fn pointerShape(app: *const App) @import("ui/cursors.zig").Shape {
     if (app.menuOpen()) return .default;
     if (controlAt(app, x, y) != null) return .pointer;
     if (app.doc == null) return .default;
-    if (draw.importRect(app).contains(x, y) or draw.newTextRect(app).contains(x, y) or app.hover_expand != null) return .pointer;
+    if (app.hover_expand != null) return .pointer;
     if (app.selectedClipKind() != null) {
         var info = draw.Inspector{};
         info.fill(app);
@@ -1086,8 +1084,10 @@ fn motion(app: *App, x: i32, y: i32) bool {
                 .add_audio => .audio,
                 else => null,
             } else null;
-            const add_changed = add != app.hover_add;
+            const add_media = controlAt(app, x, y) == .add_media;
+            const add_changed = add != app.hover_add or add_media != app.hover_add_media;
             app.hover_add = add;
+            app.hover_add_media = add_media;
             const picture = viewer_edit.pictureAt(app, x, y);
             const picture_changed = !std.meta.eql(picture, app.hover_picture);
             app.hover_picture = picture;

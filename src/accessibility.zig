@@ -28,14 +28,13 @@ pub const ids = struct {
     pub const add_audio = 25;
     pub const new_project = 26;
     pub const open_project = 27;
-    pub const import = 29;
     pub const settings = 34;
     pub const play_backward = 30;
     pub const jump_back = 31;
     pub const jump_forward = 32;
     pub const speed_menu = 33;
     pub const panels = 35;
-    pub const new_text = 36;
+    pub const add_media = 36;
     pub const text_field = 37;
     pub const text_size = 38;
 
@@ -266,8 +265,7 @@ pub const Accessibility = struct {
     }
 
     fn mediaNodes(b: *Builder, panel: *access.Node, app: *const App, p: *const project.Project, kb: bool) void {
-        _ = b.node(panel, .{ .name = "New text", .role = .button, .disabled = false, .focused = false }, ids.new_text);
-        _ = b.node(panel, .{ .name = "Import", .role = .button, .disabled = false, .focused = false }, ids.import);
+        _ = b.node(panel, .{ .name = "Add to Media", .role = .button, .disabled = false, .focused = false }, ids.add_media);
         const bin = b.node(panel, app.bin.node(), 0);
         for (p.media, 0..) |m, i| {
             const n = b.node(bin, app.bin.child(i, sentinel(m.label()), kb and app.focus == .media), ids.of(.media_item, i));
