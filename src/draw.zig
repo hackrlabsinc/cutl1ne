@@ -13,6 +13,7 @@ const tv = @import("ui/timeline_view.zig");
 const shortcut = @import("shortcut.zig");
 const export_panel = @import("ui/export_panel.zig");
 const scrollbars = @import("ui/scrollbars.zig");
+const viewer_edit = @import("ui/viewer_edit.zig");
 const keymap = @import("keymap.zig");
 const settings_window = @import("ui/settings_window.zig");
 const app_mod = @import("app.zig");
@@ -106,15 +107,21 @@ pub fn inspectorOffset(a: *const App) i32 {
     return std.math.clamp(a.inspector_scroll, 0, @max(0, room));
 }
 
-/// How tall the Inspector's content is, from the top of its view.
+/// How tall the Inspector's content is, from the top of its view. Every
+/// control's place depends on it, so for a clip, whose details are always the
+/// same rows, it's worked out without filling them in.
 pub fn inspectorContent(a: *const App) i32 {
-    var info = Inspector{};
-    info.fill(a);
-    const details = 4 + 32 + @as(i32, @intCast(info.count)) * 30 + 8;
-    const kind = a.selectedClipKind() orelse return details;
-    if (info.mode != .clip) return details;
+    const kind = a.selectedClipKind() orelse {
+        var info = Inspector{};
+        info.fill(a);
+        return detailsHeight(info.count);
+    };
     const properties: i32 = @intCast(model.Property.of(kind).len);
-    return details + 32 + speed_rows_height + 70 + properties * 56 - 20;
+    return detailsHeight(Inspector.clip_details) + 32 + speed_rows_height + 70 + properties * 56 - 20;
+}
+
+fn detailsHeight(count: usize) i32 {
+    return 4 + 32 + @as(i32, @intCast(count)) * 30 + 8;
 }
 
 /// Scrolls the Inspector so the focused property's slider shows.
@@ -407,6 +414,7 @@ fn drawViewer(a: *const App, c: Canvas) void {
         c.image(texture, layout.fitInside(frame, @intCast(p.width), @intCast(p.height)));
     }
     if (a.duration() == 0) c.center(frame, "Drag media onto the timeline", 0x8c8c8c);
+    viewer_edit.draw(a, c);
     // Each play button shows pause while it's the one playing.
     const forward = a.engine.playing and a.engine.direction > 0;
     const backward = a.engine.playing and a.engine.direction < 0;
@@ -453,6 +461,9 @@ pub const Inspector = struct {
     text: [9][96]u8 = undefined,
     speed: f64 = 1,
 
+    /// How many details a clip has: its track, start, length, and source in and out.
+    pub const clip_details = 5;
+
     fn add(self: *Inspector, label: [:0]const u8, comptime format: []const u8, args: anytype) void {
         self.entries[self.count] = .{ .label = label, .value = std.fmt.bufPrintSentinel(&self.text[self.count], format, args, 0) catch "…" };
         self.count += 1;
@@ -478,6 +489,7 @@ pub const Inspector = struct {
                 self.add("Length", "{s}", .{model.formatTime(&b, clip.length(), p.rate)});
                 self.add("Source in", "{s}", .{model.formatTime(&b, clip.from, p.rate)});
                 self.add("Source out", "{s}", .{model.formatTime(&b, clip.to, p.rate)});
+                std.debug.assert(self.count == clip_details);
                 return;
             }
             self.mode = .track;
@@ -545,8 +557,10 @@ fn drawInspectorContent(a: *const App, c: Canvas, info: Inspector) void {
 fn drawClipSpeeds(a: *const App, c: Canvas, info: Inspector) void {
     const t = a.theme;
     c.text(speedRect(a, info.count, 0).x, speedRect(a, info.count, 0).y - 28, "Speed", t.muted);
+    const view = inspectorView(a);
     for (app_mod.speeds, 0..) |speed, i| {
         const sr = speedRect(a, info.count, i);
+        if (sr.y + sr.h + 4 < view.y or sr.y - 4 > view.y + view.h) continue;
         const active = @abs(info.speed - speed) < 1e-6;
         const room = active or a.speedFits(speed);
         if (active and a.keyboard_focus and a.focus == .inspector) c.rounded(.{ .x = sr.x - 3, .y = sr.y - 3, .w = sr.w + 6, .h = sr.h + 6 }, 10, t.ring);
@@ -563,8 +577,11 @@ fn drawClipProperties(a: *const App, c: Canvas, entries: usize) void {
     const kind = a.selectedClipKind() orelse return;
     const first = propertySliderRect(a, entries, 0);
     c.text(first.x + 10, first.y - 46, "Properties", t.muted);
+    const view = inspectorView(a);
     for (model.Property.of(kind), 0..) |property, i| {
         const r = propertySliderRect(a, entries, i);
+        // Rows scrolled out of view aren't drawn.
+        if (r.y + r.h + 4 < view.y or r.y - 26 > view.y + view.h) continue;
         const value = a.inspectedValue(property) orelse continue;
         var buffer: [16]u8 = undefined;
         const text = app_mod.formatValue(&buffer, property, value, a.frameSize());

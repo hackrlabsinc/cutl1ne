@@ -10,6 +10,7 @@ const document = @import("project/document.zig");
 const compose = @import("render/compose.zig");
 const Engine = @import("engine/playback.zig").Engine;
 const tv = @import("ui/timeline_view.zig");
+const viewer_edit = @import("ui/viewer_edit.zig");
 const draw = @import("draw.zig");
 const app_mod = @import("app.zig");
 const accessibility = @import("accessibility.zig");
@@ -724,6 +725,7 @@ fn press(app: *App, x: i32, y: i32, clicks: u8) void {
         app.drag = .{ .divider = divider };
         return;
     }
+    if (viewer_edit.begin(app, x, y)) return;
     if (app.titleAt(x, y)) |region| {
         app.drag = .{ .panel = .{ .panel = layout.panel(region), .x = x, .y = y, .moving = false } };
         return;
@@ -958,7 +960,10 @@ fn motion(app: *App, x: i32, y: i32) bool {
             } else null;
             const add_changed = add != app.hover_add;
             app.hover_add = add;
-            const changed = expand_changed or point_changed or add_changed or hide_changed or titled or !std.meta.eql(over, app.hover_clip) or !std.meta.eql(edge, app.hover_edge) or !std.meta.eql(divider, app.hover_divider);
+            const picture = viewer_edit.pictureAt(app, x, y);
+            const picture_changed = !std.meta.eql(picture, app.hover_picture);
+            app.hover_picture = picture;
+            const changed = expand_changed or point_changed or add_changed or hide_changed or picture_changed or titled or !std.meta.eql(over, app.hover_clip) or !std.meta.eql(edge, app.hover_edge) or !std.meta.eql(divider, app.hover_divider);
             app.hover_clip = over;
             app.hover_edge = edge;
             app.hover_divider = divider;
@@ -967,6 +972,7 @@ fn motion(app: *App, x: i32, y: i32) bool {
         .scrub => app.seek(app.view.frameAt(r, x)),
         .point => app.dragPoint(x, y),
         .slider => |property| app.dragSlider(draw.sliderValue(inspectorSlider(app, property), property, x)),
+        .picture => |*grab| viewer_edit.drag(app, grab, x, y, s.SDL_GetModState() & s.SDL_KMOD_SHIFT != 0),
         .panel => |*held| {
             if (!held.moving and @abs(x - held.x) + @abs(y - held.y) > 4) held.moving = true;
             if (!held.moving) return false;
@@ -1088,6 +1094,8 @@ fn release(app: *App, x: i32, y: i32) void {
             app.endDraft(!unchanged);
         },
         .trim, .resize, .point, .slider => app.endDraft(true),
+        // A press that only selects a picture leaves the file as it is.
+        .picture => |grab| app.endDraft(grab.moved),
         .panel => |held| {
             if (held.moving) if (app.dock_drop) |drop| app.dock.move(app.dockArea(), held.panel, drop);
             app.dock_drop = null;

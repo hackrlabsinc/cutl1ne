@@ -7,7 +7,7 @@ const backend = @import("chezui-sdl");
 const s = backend.c;
 
 /// What the pointer is over or dragging.
-pub const Shape = enum { default, trim_start, trim_end, rows, columns, move, pointer, text };
+pub const Shape = enum { default, trim_start, trim_end, rows, columns, diagonal_down, diagonal_up, move, pointer, text };
 
 /// "]" with arrows both ways: trims a clip's end. Flipped, it trims a start.
 const trim_end = ui.CursorShape{
@@ -37,6 +37,8 @@ pub const Cursors = struct {
         result.cursors[@backingInt(Shape.trim_end)] = backend.cursor(trim_end) catch null;
         result.cursors[@backingInt(Shape.rows)] = s.SDL_CreateSystemCursor(s.SDL_SYSTEM_CURSOR_NS_RESIZE);
         result.cursors[@backingInt(Shape.columns)] = s.SDL_CreateSystemCursor(s.SDL_SYSTEM_CURSOR_EW_RESIZE);
+        result.cursors[@backingInt(Shape.diagonal_down)] = s.SDL_CreateSystemCursor(s.SDL_SYSTEM_CURSOR_NWSE_RESIZE);
+        result.cursors[@backingInt(Shape.diagonal_up)] = s.SDL_CreateSystemCursor(s.SDL_SYSTEM_CURSOR_NESW_RESIZE);
         result.cursors[@backingInt(Shape.move)] = s.SDL_CreateSystemCursor(s.SDL_SYSTEM_CURSOR_MOVE);
         result.cursors[@backingInt(Shape.pointer)] = s.SDL_CreateSystemCursor(s.SDL_SYSTEM_CURSOR_POINTER);
         result.cursors[@backingInt(Shape.text)] = s.SDL_CreateSystemCursor(s.SDL_SYSTEM_CURSOR_TEXT);

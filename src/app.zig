@@ -5,6 +5,7 @@ const ui = @import("chezui");
 const backend = @import("chezui-sdl");
 const s = backend.c;
 const layout = @import("layout.zig");
+const viewer_edit = @import("ui/viewer_edit.zig");
 const media = @import("media/library.zig");
 const model = @import("timeline/model.zig");
 const project = @import("project/project.zig");
@@ -121,6 +122,8 @@ pub const Drag = union(enum) {
     point: PointRef,
     /// A property slider in the Inspector.
     slider: model.Property,
+    /// A clip's picture in the viewer, moving, scaling, or turning.
+    picture: viewer_edit.Grab,
     resize: struct { track: usize, y: i32, height: i32 },
     /// A panel picked up by its title, which moves once the pointer travels.
     panel: struct { panel: ui.Dock.Panel, x: i32, y: i32, moving: bool },
@@ -225,6 +228,8 @@ pub const App = struct {
     hover_expand: ?usize = null,
     /// The button adding a track under the pointer.
     hover_add: ?model.Kind = null,
+    /// The clip whose picture in the viewer is under the pointer.
+    hover_picture: ?viewer_edit.ClipRef = null,
     /// The panel whose Hide button is under the pointer.
     hover_hide: ?Region = null,
     /// Which panels the Panels menu checks as shown, as they stood when it opened.
@@ -951,7 +956,7 @@ pub const App = struct {
 
     /// Sets the selected clip's `property` in `timeline`: the whole clip's value
     /// when its curve has at most one point, or a point at the inspected frame.
-    fn applyProperty(self: *App, target: *model.Timeline, property: model.Property, v: f32) bool {
+    pub fn applyProperty(self: *App, target: *model.Timeline, property: model.Property, v: f32) bool {
         const ti = self.selection.track orelse return false;
         const ci = self.selection.clip orelse return false;
         const track = target.tracks.items[ti];
@@ -999,6 +1004,18 @@ pub const App = struct {
         const d = &(self.draft orelse return);
         if (self.applyProperty(d, property, v)) self.draft_changed = true;
         self.sayValue(property, std.math.clamp(v, property.range()[0], property.range()[1]));
+    }
+
+    pub const Change = struct { model.Property, f32 };
+
+    /// Sets the selected clip's properties in the draft, as a drag in the viewer does.
+    pub fn dragProperties(self: *App, changes: []const Change) void {
+        const d = &(self.draft orelse return);
+        for (changes) |change| {
+            if (self.applyProperty(d, change[0], change[1])) self.draft_changed = true;
+        }
+        const last = changes[changes.len - 1];
+        self.sayValue(last[0], std.math.clamp(last[1], last[0].range()[0], last[0].range()[1]));
     }
 
     /// Shows a property's value in the header, as it's dragged.
@@ -1425,6 +1442,7 @@ pub const App = struct {
             else => null,
         };
         if (divider) |d| return if (self.dock.axis(d) == .row) .columns else .rows;
+        if (self.drag == .none or self.drag == .picture) if (viewer_edit.pointerShape(self, self.pointer[0], self.pointer[1])) |shape| return shape;
         if (self.drag == .panel or (self.drag == .none and self.dock.hovered != null)) return .move;
         const edge = self.activeEdge() orelse return .default;
         // With Ctrl held, a clip's edge stretches it instead of trimming it.
