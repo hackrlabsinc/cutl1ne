@@ -169,17 +169,19 @@ wait(lambda: clips("V1") == ["interview_a"] * 2, "and Ctrl+Z restores it again")
 pointer("mousemove", "--window", wid, "60", "704", "mousedown", "1", "mousemove", "--window", wid, "60", "724", "mousemove", "--window", wid, "60", "744", "mouseup", "1")
 wait(lambda: "height = 96" in source(), "the new track height is saved")
 
-# Speed: Shift+] speeds up the selected track; the Inspector's choices set it directly.
-keys("End", "Up")
-wait(lambda: state(track("V1"), spi.STATE_FOCUSED) and track("V1").description == "Video track, 1× speed, 2 clips", "Up selects V1 past its clips")
+# Speed: Shift+] speeds up the selected clip; the Inspector's choices set it
+# directly. A clip keeps its start and plays shorter or longer.
+act(track("V1")[1])
+wait(lambda: state(track("V1")[1], spi.STATE_SELECTED), "the second half is selected")
 keys("shift+bracketright")
-wait(lambda: track("V1").description == "Video track, 1.25× speed, 2 clips", "Shift+] speeds the track up")
-wait(lambda: "speed = 1.25" in source(), "the speed is saved")
+wait(lambda: re.search(r'speed = 1\.25 }', source()), "Shift+] speeds the clip up, and the speed is saved")
 double = wait(lambda: find(panel("Inspector"), "2× speed"), "the Inspector offers speeds")
 act(double)
-wait(lambda: track("V1").description == "Video track, 2× speed, 2 clips" and state(find(panel("Inspector"), "2× speed"), spi.STATE_CHECKED), "the Inspector sets 2×")
-wait(lambda: "speed = 2," in source() and "to = \"00:00:01:12\"" in source(), "clip positions scale with the speed")
-assert track("V1")[1].description == "Starts 00:00:00:18, length 00:00:00:18"
+wait(lambda: state(find(panel("Inspector"), "2× speed"), spi.STATE_CHECKED), "the Inspector sets 2×")
+wait(lambda: track("V1")[1].description == "Starts 00:00:01:12, length 00:00:00:18", "the clip keeps its start and plays in half the time")
+# The first half can't slow down: it would run into the second.
+act(track("V1")[0])
+wait(lambda: not state(find(panel("Inspector"), "0.5× speed"), spi.STATE_ENABLED), "speeds without room are disabled")
 
 # Track menu: a new track's menu deletes it, and undo brings it back.
 act(find(panel("Timeline"), "Add video track"))
@@ -213,7 +215,7 @@ with open(os.path.join(work, "opened")) as file:
     assert file.read().strip() == project
 good = source()
 with open(project, "w") as file:
-    file.write(good.replace("speed = 2,", "speed = 2,,"))
+    file.write(good.replace("speed = 2 }", "speed = 2,, }"))
 wait(lambda: notice().startswith("demo.c1:"), "a mistake in the file is reported")
 with open(project, "w") as file:
     file.write(good.replace("height = 96", "height = 120"))
@@ -291,4 +293,4 @@ wait(lambda: find(find(find(settings(), "Layouts"), "Layouts"), "Mine"), "the sa
 keys("Escape")
 wait(lambda: settings() is None, "Escape closes Settings again")
 
-print("cutl1ne: imported files are read; Enter places video with linked audio and saves; arrows, Shift, ruler clicks and drags, and AT-SPI scrub; Space plays and pauses; S cuts; Delete, undo and redo; dragging resizes a track; Shift+] and the Inspector change track speed; Edit as code opens the file and outside edits reload; Export writes a 3 s file; Settings saves the theme, a new shortcut that works at once, and a named layout")
+print("cutl1ne: imported files are read; Enter places video with linked audio and saves; arrows, Shift, ruler clicks and drags, and AT-SPI scrub; Space plays and pauses; S cuts; Delete, undo and redo; dragging resizes a track; Shift+] and the Inspector change a clip's speed; Edit as code opens the file and outside edits reload; Export writes a 3 s file; Settings saves the theme, a new shortcut that works at once, and a named layout")

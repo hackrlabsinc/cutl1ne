@@ -77,7 +77,7 @@ A project returns `cutl1ne.project { ... }` with:
 
 - `name`, `width`, `height`, and `fps`, which is a number or a string such as `"30000/1001"`.
 - `media`: names for files, relative to the project folder. Importing moves each file into an `assets` folder beside the project file, so the project keeps its media with it; a file whose name is taken there gets a number, such as `Interview 2.mov`.
-- `timeline`: `video` and `audio` lists of tracks. Each track has `clips`, and optionally `speed`, `height`, and `expanded`. A clip has `media`, `at`, `from`, and `to`. Times are timecodes (`"00:01:02:12"`), durations such as `"1m30s"`, `"2.5s"`, or `"48f"`, or numbers of seconds.
+- `timeline`: `video` and `audio` lists of tracks. Each track has `clips`, and optionally `height` and `expanded`. A clip has `media`, `at`, `from`, and `to`, and optionally `speed`, from 0.1 to 16: 2 plays twice as fast and half as long. Times are timecodes (`"00:01:02:12"`), durations such as `"1m30s"`, `"2.5s"`, or `"48f"`, or numbers of seconds.
 - Clip properties, optionally: `volume` for audio clips, from 0 to 2; `opacity`, from 0 to 1, and `brightness`, from -1 to 1, for video clips. Each is a number, or a list of any number of `{ time, value }` points, such as `volume = { { "00:00:01:00", 1 }, { "00:00:03:00", 0 } }`, which glides from one to the next. Point times are in the clip's media, so a curve stays on the same pictures and sounds when the clip is trimmed, cut, or sped up.
 - `export`: `path`, `video` (`"h264"`, `"hevc"`, `"av1"`, `"vp9"`, or `"prores"`), `audio` (`"aac"`, `"opus"`, `"flac"`, or `"mp3"`), and `quality`, from 0 (best) to 51.
 
@@ -98,10 +98,10 @@ On macOS, use Command (⌘) in place of Ctrl for the shortcuts below, except Ctr
 | Scrub | Click or drag on the ruler; ← and → step a frame, Shift steps a second; Home and End |
 | Play | The buttons under the Viewer play backward or forward, jump back or forward, and set the playback speed. Right-click a jump button, or press Shift+F10 in the Viewer, to choose how far it jumps; Alt+← and Alt+→ jump too. Space plays and pauses; J, K, and L play backward, pause, and play forward, and pressing J or L again plays faster |
 | Cut | S cuts the clips under the playhead, on the selected track or on every track |
-| Move and trim | Drag a clip, or drag its edges; clips snap to the playhead and to other clips |
+| Move and trim | Drag a clip, or drag its edges; clips snap to the playhead and to other clips. Hold Ctrl while dragging an edge to stretch the clip instead: it keeps its footage and plays slower or faster to fill the new length, up to the clips beside it |
 | Delete | Delete removes the selected clip |
 | Tracks | **+ V2** above the top video track and **+ A2** below the bottom audio track add the next track of each kind; drag the grip under a track's name to resize it; ↑ and ↓ select tracks. Right-click a track's name, or press Shift+F10, for **Delete track**; Delete also removes a selected track and its clips |
-| Speed | Shift+[ and Shift+] slow down or speed up the selected track, or choose a speed in the Inspector. Audio keeps its pitch |
+| Speed | Shift+[ and Shift+] slow down or speed up the selected clip, or choose a speed in the Inspector. A clip keeps its start, and can't grow into the next clip. Audio keeps its pitch |
 | Clip properties | The arrow beside a track's name shows a lane for each property of its clips: volume, or opacity and brightness. Click a lane to add a point, drag points to change them, and double-click or right-click a point to remove it. The Inspector's sliders set the selected clip's properties at the playhead; with the Inspector focused, ↑ and ↓ choose a property and ← and → change it |
 | Zoom | Ctrl+scroll, or + and − |
 | Export | The Export button, or Ctrl+E, opens the Export panel; see below |

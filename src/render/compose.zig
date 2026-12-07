@@ -178,18 +178,18 @@ pub const Sources = struct {
             if (track.kind != .audio) continue;
             for (track.clips.items) |clip| {
                 const start = snapshot.rate.seconds(clip.at);
-                const end = snapshot.rate.seconds(track.end(clip));
+                const end = snapshot.rate.seconds(clip.end());
                 if (end <= seconds or start >= span_end) continue;
                 const from = @max(start, seconds);
                 const to = @min(end, span_end);
                 const first: usize = @intFromFloat(@round((from - seconds) * stream.sample_rate));
                 const last: usize = @min(frames, @as(usize, @intFromFloat(@round((to - seconds) * stream.sample_rate))));
                 if (last <= first) continue;
-                const reader = self.audio(snapshot, clip.media, track.speed, ti) orelse continue;
-                const source = snapshot.rate.seconds(clip.from) + (from - start) * track.speed;
+                const reader = self.audio(snapshot, clip.media, clip.speed, ti) orelse continue;
+                const source = snapshot.rate.seconds(clip.from) + (from - start) * clip.speed;
                 const part = self.scratch[0 .. (last - first) * 2];
                 reader.read(source, part);
-                applyVolume(part, &clip, snapshot.rate, source, track.speed);
+                applyVolume(part, &clip, snapshot.rate, source, clip.speed);
                 for (part, out[first * 2 .. last * 2]) |s, *o| o.* += s;
             }
         }
@@ -398,8 +398,8 @@ test "exports compose the top video track and mix sped-up audio" {
     try v1.clips.append(a, .{ .media = 0, .at = 0, .from = 0, .to = 48 });
     var v2 = model.Track{ .kind = .video };
     try v2.clips.append(a, .{ .media = 1, .at = 24, .from = 0, .to = 24 });
-    var a1 = model.Track{ .kind = .audio, .speed = 2 };
-    try a1.clips.append(a, .{ .media = 0, .at = 0, .from = 0, .to = 96 });
+    var a1 = model.Track{ .kind = .audio };
+    try a1.clips.append(a, .{ .media = 0, .at = 0, .from = 0, .to = 96, .speed = 2 });
     try timeline.tracks.appendSlice(a, &.{ v1, v2, a1 });
     var snapshot = try Snapshot.init(a, &paths, timeline, .{ .num = 24, .den = 1 }, 32, 18);
     defer snapshot.deinit();

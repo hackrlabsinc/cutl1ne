@@ -69,6 +69,8 @@ pub const Clip = struct {
     /// The source range used, in source frames at the project rate.
     from: i64,
     to: i64,
+    /// How fast the clip plays its source: 2 plays twice as fast, 0.5 at half speed.
+    speed: f64 = 1,
     /// How each property changes over the clip; see `Property`. The clip owns
     /// them: copy a clip with `clone`, and free it with `deinit`.
     curves: std.EnumArray(Property, Curve) = .initFill(.{}),
@@ -87,7 +89,27 @@ pub const Clip = struct {
 
     /// Whether two clips cover the same media at the same place, whatever their curves.
     pub fn samePlace(self: Clip, other: Clip) bool {
-        return self.media == other.media and self.at == other.at and self.from == other.from and self.to == other.to;
+        return self.media == other.media and self.at == other.at and self.from == other.from and self.to == other.to and self.speed == other.speed;
+    }
+
+    /// Timeline frames the clip occupies at its speed.
+    pub fn length(self: Clip) i64 {
+        return @max(1, @as(i64, @intFromFloat(@round(@as(f64, @floatFromInt(self.sourceLength())) / self.speed))));
+    }
+
+    pub fn end(self: Clip) i64 {
+        return self.at + self.length();
+    }
+
+    /// The source frame shown at timeline frame `t`.
+    pub fn sourceAt(self: Clip, t: i64) i64 {
+        const offset: i64 = @intFromFloat(@floor(@as(f64, @floatFromInt(t - self.at)) * self.speed));
+        return self.from + @min(offset, self.sourceLength() - 1);
+    }
+
+    /// The speed that plays the clip's footage in `frames` timeline frames.
+    pub fn speedFor(self: Clip, frames: i64) f64 {
+        return @as(f64, @floatFromInt(self.sourceLength())) / @as(f64, @floatFromInt(@max(1, frames)));
     }
 
     pub fn sourceLength(self: Clip) i64 {
@@ -231,13 +253,15 @@ pub const Curve = struct {
 
 pub const Kind = enum { video, audio };
 
+/// The slowest and fastest a clip can play.
+pub const min_speed = 0.1;
+pub const max_speed = 16;
+
 pub const default_track_height = 56;
 pub const min_track_height = 32;
 
 pub const Track = struct {
     kind: Kind,
-    /// Playback speed of every clip on the track: 2 plays twice as fast, 0.5 at half speed.
-    speed: f64 = 1,
     /// Display height in the timeline, in logical pixels.
     height: i32 = default_track_height,
     /// Whether the timeline shows a lane for each of the clips' properties under the track.
@@ -256,25 +280,25 @@ pub const Track = struct {
         clip.deinit(allocator);
     }
 
-    /// Timeline frames a clip occupies at this track's speed.
-    pub fn length(self: Track, clip: Clip) i64 {
-        return @max(1, @as(i64, @intFromFloat(@round(@as(f64, @floatFromInt(clip.sourceLength())) / self.speed))));
-    }
-    pub fn end(self: Track, clip: Clip) i64 {
-        return clip.at + self.length(clip);
-    }
-
     /// The clip under timeline frame `t`.
     pub fn clipAt(self: Track, t: i64) ?usize {
-        for (self.clips.items, 0..) |clip, i| if (t >= clip.at and t < self.end(clip)) return i;
+        for (self.clips.items, 0..) |clip, i| if (t >= clip.at and t < clip.end()) return i;
         return null;
     }
 
     /// The source frame shown at timeline frame `t` for clip `i`.
     pub fn sourceFrame(self: Track, i: usize, t: i64) i64 {
-        const clip = self.clips.items[i];
-        const offset: i64 = @intFromFloat(@floor(@as(f64, @floatFromInt(t - clip.at)) * self.speed));
-        return clip.from + @min(offset, clip.sourceLength() - 1);
+        return self.clips.items[i].sourceAt(t);
+    }
+
+    /// Where clip `i` may reach before the next clip, or null when nothing follows it.
+    pub fn roomAfter(self: Track, i: usize) ?i64 {
+        return if (i + 1 < self.clips.items.len) self.clips.items[i + 1].at else null;
+    }
+
+    /// Where the clip before clip `i` ends, or 0 when it's the first.
+    pub fn roomBefore(self: Track, i: usize) i64 {
+        return if (i > 0) self.clips.items[i - 1].end() else 0;
     }
 
     pub fn sort(self: *Track) void {
@@ -288,10 +312,10 @@ pub const Track = struct {
     /// Whether `clip` fits on the track without overlapping clips other than `skip`.
     pub fn fits(self: Track, clip: Clip, skip: ?usize) bool {
         if (clip.at < 0 or clip.to <= clip.from) return false;
-        const clip_end = self.end(clip);
+        const clip_end = clip.end();
         for (self.clips.items, 0..) |other, i| {
             if (skip == i) continue;
-            if (clip.at < self.end(other) and other.at < clip_end) return false;
+            if (clip.at < other.end() and other.at < clip_end) return false;
         }
         return true;
     }
@@ -299,8 +323,8 @@ pub const Track = struct {
     /// Splits clip `i` at timeline frame `t`. Returns false when `t` is not inside it.
     pub fn split(self: *Track, allocator: std.mem.Allocator, i: usize, t: i64) !bool {
         const clip = self.clips.items[i];
-        if (t <= clip.at or t >= self.end(clip)) return false;
-        const cut = clip.from + @as(i64, @intFromFloat(@round(@as(f64, @floatFromInt(t - clip.at)) * self.speed)));
+        if (t <= clip.at or t >= clip.end()) return false;
+        const cut = clip.from + @as(i64, @intFromFloat(@round(@as(f64, @floatFromInt(t - clip.at)) * clip.speed)));
         if (cut <= clip.from or cut >= clip.to) return false;
         // The second half keeps everything else, its curves included.
         var second = try clip.clone(allocator);
@@ -312,25 +336,14 @@ pub const Track = struct {
         return true;
     }
 
-    /// Changes the track's speed, so the track as a whole plays faster or slower.
-    /// Clips are laid out again from the first: each starts after the one before
-    /// it ends at the new speed, by their gap scaled to match. Clips that touched
-    /// still touch, and rounding can never make them overlap.
-    pub fn setSpeed(self: *Track, speed: f64) void {
-        const ratio = self.speed / speed;
-        const faster = Track{ .kind = self.kind, .speed = speed };
-        var old_end: ?i64 = null;
-        var new_end: i64 = 0;
-        for (self.clips.items) |*clip| {
-            const was_end = self.end(clip.*);
-            if (old_end) |previous| {
-                const gap = clip.at - previous;
-                clip.at = new_end + @as(i64, @intFromFloat(@round(@as(f64, @floatFromInt(gap)) * ratio)));
-            }
-            old_end = was_end;
-            new_end = faster.end(clip.*);
-        }
-        self.speed = speed;
+    /// Sets clip `i`'s speed, keeping its start and its footage, so it plays
+    /// shorter or longer. Returns false when it would then overlap the next clip.
+    pub fn setClipSpeed(self: *Track, i: usize, speed: f64) bool {
+        var clip = self.clips.items[i];
+        clip.speed = std.math.clamp(speed, min_speed, max_speed);
+        if (!self.fits(clip, i)) return false;
+        self.clips.items[i].speed = clip.speed;
+        return true;
     }
 };
 
@@ -360,7 +373,7 @@ pub const Timeline = struct {
     pub fn duration(self: Timeline) i64 {
         var last: i64 = 0;
         for (self.tracks.items) |track| for (track.clips.items) |clip| {
-            last = @max(last, track.end(clip));
+            last = @max(last, clip.end());
         };
         return last;
     }
@@ -404,7 +417,6 @@ pub fn write(writer: anytype, timeline: Timeline, media_names: []const []const u
             if (track.kind != kind) continue;
             try tabs(writer, indent + 2);
             try writer.writeAll("{");
-            if (track.speed != 1) try writer.print(" speed = {d},", .{track.speed});
             if (track.height != default_track_height) try writer.print(" height = {d},", .{track.height});
             if (track.expanded) try writer.writeAll(" expanded = true,");
             if (track.clips.items.len == 0) {
@@ -418,6 +430,7 @@ pub fn write(writer: anytype, timeline: Timeline, media_names: []const []const u
                 var c: [16]u8 = undefined;
                 try tabs(writer, indent + 3);
                 try writer.print("{{ media = \"{s}\", at = \"{s}\", from = \"{s}\", to = \"{s}\"", .{ media_names[clip.media], formatTime(&a, clip.at, rate), formatTime(&b, clip.from, rate), formatTime(&c, clip.to, rate) });
+                if (clip.speed != 1) try writer.print(", speed = {d}", .{clip.speed});
                 try writeCurves(writer, clip, rate);
                 try writer.writeAll(" },\n");
             }
@@ -489,37 +502,20 @@ test "splitting and speed keep clips exact" {
     try std.testing.expectEqual(@as(usize, 3), track.clips.items.len);
     try std.testing.expect(track.clips.items[0].to == 148 and track.clips.items[1].at == 100 and track.clips.items[1].from == 148);
     try std.testing.expectEqual(@as(i64, 200), track.sourceFrame(1, 152));
-    track.setSpeed(2);
-    try std.testing.expectEqual(@as(i64, 50), track.clips.items[0].at + track.length(track.clips.items[0]));
-    try std.testing.expect(track.clips.items[1].at == 50 and track.clips.items[2].at == 120);
-    try std.testing.expectEqual(@as(i64, 248), track.sourceFrame(1, 100));
+    // A faster clip keeps its start and footage and plays shorter.
+    try std.testing.expect(track.setClipSpeed(0, 2));
+    try std.testing.expectEqual(@as(i64, 50), track.clips.items[0].end());
+    try std.testing.expectEqual(@as(i64, 146), track.sourceFrame(0, 49));
     try std.testing.expect(!track.fits(.{ .media = 0, .at = 60, .from = 0, .to = 48 }, null));
-    try std.testing.expect(track.fits(.{ .media = 0, .at = 168, .from = 0, .to = 48 }, null));
-}
-
-test "changing speed keeps touching clips touching, never overlapping" {
-    const a = std.testing.allocator;
-    // Three touching clips, then one after a gap: the clips that made a
-    // project at 0.75× unreadable.
-    var track = Track{ .kind = .video };
-    defer track.deinit(a);
-    try track.clips.append(a, .{ .media = 0, .at = 0, .from = 0, .to = 350 });
-    try track.clips.append(a, .{ .media = 0, .at = 350, .from = 350, .to = 1483 });
-    try track.clips.append(a, .{ .media = 0, .at = 1483, .from = 1531, .to = 1854 });
-    try track.clips.append(a, .{ .media = 0, .at = 1900, .from = 1900, .to = 1950 });
-    for ([_]f64{ 0.75, 1.25, 0.3, 2, 1 }) |speed| {
-        track.setSpeed(speed);
-        // A timeline that borrows the track, to check it as the file would.
-        var timeline = Timeline{};
-        defer timeline.tracks.deinit(a);
-        try timeline.tracks.append(a, track);
-        try std.testing.expect(timeline.overlap() == null);
-        try std.testing.expectEqual(track.end(track.clips.items[0]), track.clips.items[1].at);
-        try std.testing.expectEqual(track.end(track.clips.items[1]), track.clips.items[2].at);
-        try std.testing.expect(track.clips.items[3].at > track.end(track.clips.items[2]));
-    }
-    // Back at 1×, everything is where it started.
-    try std.testing.expectEqual(@as(i64, 1900), track.clips.items[3].at);
+    // Slower would run into the next clip, so it's refused.
+    try std.testing.expect(!track.setClipSpeed(1, 0.5));
+    try std.testing.expectEqual(@as(f64, 1), track.clips.items[1].speed);
+    try std.testing.expectEqual(@as(?i64, 240), track.roomAfter(1));
+    try std.testing.expectEqual(@as(i64, 50), track.roomBefore(1));
+    // Cutting a fast clip gives both halves its speed.
+    try std.testing.expect(try track.split(a, 0, 25));
+    try std.testing.expect(track.clips.items[0].to == 98 and track.clips.items[1].from == 98 and track.clips.items[1].speed == 2);
+    try std.testing.expectEqual(@as(f64, 4), (Clip{ .media = 0, .at = 0, .from = 0, .to = 100 }).speedFor(25));
 }
 
 test "curves hold before and after their points and glide between them" {
@@ -586,7 +582,7 @@ test "copied timelines own their curves" {
     try std.testing.expectEqual(@as(f32, 1), timeline.tracks.items[0].clips.items[0].value(.volume, 60));
 }
 
-test "a clip's curve stays on its source when the clip is cut or its track sped up" {
+test "a clip's curve stays on its source when the clip is cut or sped up" {
     const a = std.testing.allocator;
     var track = Track{ .kind = .audio };
     defer track.deinit(a);
@@ -595,10 +591,10 @@ test "a clip's curve stays on its source when the clip is cut or its track sped 
     _ = try clip.curves.getPtr(.volume).set(a, 50, 1);
     try track.clips.append(a, clip);
     try std.testing.expect(try track.split(a, 0, 100));
-    track.setSpeed(2);
-    // The second half shows source frame 150 at timeline frame 50 + 25.
+    try std.testing.expect(track.setClipSpeed(1, 2));
+    // The second half shows source frame 150 at timeline frame 100 + 25.
     const second = track.clips.items[1];
-    try std.testing.expectEqual(@as(i64, 75), second.at + @divTrunc(150 - second.from, 2));
+    try std.testing.expectEqual(@as(i64, 150), second.sourceAt(125));
     try std.testing.expectEqual(@as(f32, 0), second.value(.volume, 150));
     try std.testing.expectEqual(@as(f32, 0.5), track.clips.items[0].value(.volume, 100));
 }
@@ -607,8 +603,8 @@ test "the timeline writes as a Luau table literal" {
     const a = std.testing.allocator;
     var timeline = Timeline{};
     defer timeline.deinit(a);
-    var video = Track{ .kind = .video, .speed = 1.5, .height = 80 };
-    try video.clips.append(a, .{ .media = 0, .at = 24, .from = 0, .to = 48 });
+    var video = Track{ .kind = .video, .height = 80 };
+    try video.clips.append(a, .{ .media = 0, .at = 24, .from = 0, .to = 48, .speed = 1.5 });
     try timeline.tracks.append(a, video);
     try timeline.tracks.append(a, .{ .kind = .audio });
     var out: std.Io.Writer.Allocating = .init(a);
@@ -617,8 +613,8 @@ test "the timeline writes as a Luau table literal" {
     try std.testing.expectEqualStrings(
         "{\n" ++
             "\t\tvideo = {\n" ++
-            "\t\t\t{ speed = 1.5, height = 80, clips = {\n" ++
-            "\t\t\t\t{ media = \"intro\", at = \"00:00:01:00\", from = \"00:00:00:00\", to = \"00:00:02:00\" },\n" ++
+            "\t\t\t{ height = 80, clips = {\n" ++
+            "\t\t\t\t{ media = \"intro\", at = \"00:00:01:00\", from = \"00:00:00:00\", to = \"00:00:02:00\", speed = 1.5 },\n" ++
             "\t\t\t} },\n" ++
             "\t\t},\n" ++
             "\t\taudio = {\n" ++

@@ -87,13 +87,17 @@ pub fn importRect(a: *const App) Rect {
     return .{ .x = r.x + r.w - 92, .y = r.y + 6, .w = 84, .h = 28 };
 }
 
-/// The Inspector's speed buttons, shown when a track is selected.
-pub fn speedRect(a: *const App, i: usize) Rect {
+/// The Inspector's speed buttons for the selected clip, below its `entries` details.
+pub fn speedRect(a: *const App, entries: usize, i: usize) Rect {
     const r = a.view_layout().inspector;
     const per_row = 5;
     const w = @divTrunc(r.w - 28 - (per_row - 1) * 6, per_row);
-    return .{ .x = r.x + 14 + @as(i32, @intCast(i % per_row)) * (w + 6), .y = r.y + 150 + @as(i32, @intCast(i / per_row)) * 38, .w = w, .h = 32 };
+    const top = r.y + 44 + 32 + @as(i32, @intCast(entries)) * 30 + 40;
+    return .{ .x = r.x + 14 + @as(i32, @intCast(i % per_row)) * (w + 6), .y = top + @as(i32, @intCast(i / per_row)) * 38, .w = w, .h = 32 };
 }
+
+/// The height of the speed buttons' rows.
+const speed_rows_height: i32 = ((app_mod.speeds.len + 4) / 5) * 38;
 
 // --- Drawing -----------------------------------------------------------------
 
@@ -415,18 +419,17 @@ pub const Inspector = struct {
             const track = timeline.tracks.items[ti];
             var label: [8]u8 = undefined;
             const name = tv.trackLabel(&label, timeline.*, ti);
-            self.speed = track.speed;
             if (a.selection.clip) |ci| {
                 const clip = track.clips.items[ci];
                 var b: [16]u8 = undefined;
                 self.mode = .clip;
+                self.speed = clip.speed;
                 self.title = p.media[clip.media].name;
                 self.add("Track", "{s}", .{name});
                 self.add("Starts", "{s}", .{model.formatTime(&b, clip.at, p.rate)});
-                self.add("Length", "{s}", .{model.formatTime(&b, track.length(clip), p.rate)});
+                self.add("Length", "{s}", .{model.formatTime(&b, clip.length(), p.rate)});
                 self.add("Source in", "{s}", .{model.formatTime(&b, clip.from, p.rate)});
                 self.add("Source out", "{s}", .{model.formatTime(&b, clip.to, p.rate)});
-                self.add("Speed", "{d}×", .{track.speed});
                 return;
             }
             self.mode = .track;
@@ -471,22 +474,26 @@ fn drawInspector(a: *const App, c: Canvas) void {
     }
     c.text(body.x, body.y, info.title, t.ink);
     if (info.subtitle.len > 0) c.text(body.x, body.y + 30, info.subtitle, if (std.mem.eql(u8, info.subtitle, "Can't read this file")) t.error_ink else t.muted);
-    if (info.mode == .track) {
-        c.text(body.x, body.y + 76, "Speed", t.muted);
-        for (app_mod.speeds, 0..) |speed, i| {
-            const sr = speedRect(a, i);
-            const active = @abs(info.speed - speed) < 1e-6;
-            const focused = a.keyboard_focus and a.focus == .inspector and active;
-            if (focused) c.rounded(.{ .x = sr.x - 3, .y = sr.y - 3, .w = sr.w + 6, .h = sr.h + 6 }, 10, t.ring);
-            if (active) ui.raisedFace(c, sr, 7, t.ink, t, 1.2) else c.rounded(sr, 7, ui.blend(t.panel, t.raised, 0.6));
-            var sl: [8]u8 = undefined;
-            c.centerSized(sr, std.fmt.bufPrintSentinel(&sl, "{d}×", .{speed}, 0) catch "", if (active) t.panel else t.ink, 13);
-        }
-        c.typeAt(body.x, speedRect(a, 5).y + 46, "Shift+[ and Shift+] change speed", t.muted, 12, false);
-        return;
-    }
     (ui.PropertyList{ .entries = info.entries[0..info.count] }).draw(c, .{ .x = body.x, .y = body.y + 32, .w = body.w, .h = body.h - 32 }, t);
-    if (info.mode == .clip) drawClipProperties(a, c, info.count);
+    if (info.mode != .clip) return;
+    drawClipSpeeds(a, c, info);
+    drawClipProperties(a, c, info.count);
+}
+
+/// The selected clip's speeds, as buttons. Speeds that would run into the next
+/// clip are disabled.
+fn drawClipSpeeds(a: *const App, c: Canvas, info: Inspector) void {
+    const t = a.theme;
+    c.text(speedRect(a, info.count, 0).x, speedRect(a, info.count, 0).y - 28, "Speed", t.muted);
+    for (app_mod.speeds, 0..) |speed, i| {
+        const sr = speedRect(a, info.count, i);
+        const active = @abs(info.speed - speed) < 1e-6;
+        const room = active or a.speedFits(speed);
+        if (active and a.keyboard_focus and a.focus == .inspector) c.rounded(.{ .x = sr.x - 3, .y = sr.y - 3, .w = sr.w + 6, .h = sr.h + 6 }, 10, t.ring);
+        if (active) ui.raisedFace(c, sr, 7, t.ink, t, 1.2) else c.rounded(sr, 7, ui.blend(t.panel, t.raised, if (room) 0.6 else 0.25));
+        var sl: [8]u8 = undefined;
+        c.centerSized(sr, std.fmt.bufPrintSentinel(&sl, "{d}×", .{speed}, 0) catch "", if (active) t.panel else if (room) t.ink else t.muted, 13);
+    }
 }
 
 /// The selected clip's properties in the Inspector, below its details: each
@@ -513,7 +520,7 @@ fn drawClipProperties(a: *const App, c: Canvas, entries: usize) void {
 /// `entries` details.
 pub fn propertySliderRect(a: *const App, entries: usize, i: usize) Rect {
     const r = a.view_layout().inspector;
-    const top = r.y + 44 + 32 + @as(i32, @intCast(entries)) * 30 + 70;
+    const top = r.y + 44 + 32 + @as(i32, @intCast(entries)) * 30 + 40 + speed_rows_height + 70;
     return .{ .x = r.x + 4, .y = top + @as(i32, @intCast(i)) * 56, .w = r.w - 8, .h = 28 };
 }
 
@@ -559,10 +566,6 @@ fn drawTimeline(a: *const App, c: Canvas) void {
         tracks_clip.rounded(head, 6, if (selected_track) t.raised else ui.blend(t.panel, t.background, 0.4));
         var label: [8]u8 = undefined;
         tracks_clip.text(head.x + 10, head.y + 8, tv.trackLabel(&label, timeline.*, ti), if (selected_track) t.ink else t.muted);
-        if (track.speed != 1) {
-            var sp: [12]u8 = undefined;
-            tracks_clip.typeAt(head.x + 10, head.y + 28, std.fmt.bufPrintSentinel(&sp, "{d}×", .{track.speed}, 0) catch "", t.ink, 12, false);
-        }
         if (selected_track and a.keyboard_focus and a.focus == .timeline) tracks_clip.pill(.{ .x = head.x + 3, .y = head.y + 8, .w = 3, .h = head.h - 16 }, t.ring);
         // Shows or hides the lanes of the clips' properties.
         const expand = tv.View.expandRect(row);
@@ -583,7 +586,12 @@ fn drawTimeline(a: *const App, c: Canvas) void {
             const chosen = a.selection.track == ti and a.selection.clip == ci;
             lane_clip.rounded(cr, 5, fill);
             const inner = lane_clip.clipTo(.{ .x = cr.x + 1, .y = cr.y, .w = @max(0, cr.w - 2), .h = cr.h });
-            const name = p.media[clip.media].name;
+            // A clip at another speed says so after its name.
+            var name_buffer: [300]u8 = undefined;
+            const name = if (clip.speed != 1)
+                std.fmt.bufPrint(&name_buffer, "{s} · {d}×", .{ p.media[clip.media].name, @round(clip.speed * 100) / 100 }) catch p.media[clip.media].name
+            else
+                p.media[clip.media].name;
             const file = a.library.byPath(p.media[clip.media].path);
             const strip = track.kind == .video and cr.h >= 24 and file != null and file.?.info.has_video != 0;
             if (strip) {
@@ -689,16 +697,16 @@ fn drawCurve(a: *const App, c: Canvas, r: Rect, lane: Rect, visible: Rect, track
     const points = curve.slice();
     // Only the points in view: from the first after the visible start to the
     // first past the visible end.
-    const first = curve.after(a.view.sourceFrameAt(r, track, clip, x0));
-    const last = curve.after(a.view.sourceFrameAt(r, track, clip, x1));
+    const first = curve.after(a.view.sourceFrameAt(r, clip, x0));
+    const last = curve.after(a.view.sourceFrameAt(r, clip, x1));
     curve_line.clearRetainingCapacity();
     curve_line.ensureTotalCapacity(std.heap.c_allocator, last - first + 2) catch return;
-    curve_line.appendAssumeCapacity(.{ x0, tv.View.curveHeight(lane, property, curve.at(a.view.sourceFrameAt(r, track, clip, x0), default)) });
+    curve_line.appendAssumeCapacity(.{ x0, tv.View.curveHeight(lane, property, curve.at(a.view.sourceFrameAt(r, clip, x0), default)) });
     for (points[first..last]) |point| {
-        const x = a.view.sourceX(r, track, clip, @floatFromInt(point.frame));
+        const x = a.view.sourceX(r, clip, @floatFromInt(point.frame));
         curve_line.appendAssumeCapacity(.{ std.math.clamp(x, x0, x1), tv.View.curveHeight(lane, property, point.value) });
     }
-    curve_line.appendAssumeCapacity(.{ x1, tv.View.curveHeight(lane, property, curve.at(a.view.sourceFrameAt(r, track, clip, x1), default)) });
+    curve_line.appendAssumeCapacity(.{ x1, tv.View.curveHeight(lane, property, curve.at(a.view.sourceFrameAt(r, clip, x1), default)) });
     var area = c;
     area.opacity *= 0.3;
     area.fillUnder(curve_line.items, @floatFromInt(lane.y + lane.h - 3), color);
@@ -712,24 +720,24 @@ fn drawCurve(a: *const App, c: Canvas, r: Rect, lane: Rect, visible: Rect, track
     const dragged = ours.index(if (a.drag == .point) a.drag.point else null, ti, ci, property);
     const hovered = ours.index(a.hover_point, ti, ci, property);
     // Markers reach a little past the edges, so a point just out of view still shows half.
-    const from = curve.after(a.view.sourceFrameAt(r, track, clip, x0 - 6)) -| 1;
-    const to = curve.after(a.view.sourceFrameAt(r, track, clip, x1 + 6));
+    const from = curve.after(a.view.sourceFrameAt(r, clip, x0 - 6)) -| 1;
+    const to = curve.after(a.view.sourceFrameAt(r, clip, x1 + 6));
     curve_dots.clearRetainingCapacity();
     curve_dots.ensureTotalCapacity(std.heap.c_allocator, to - from) catch return;
     for (points[from..to], from..) |point, i| {
         if (i == dragged) continue;
         // Where points crowd closer than a marker's reach, only the line shows;
         // the one under the pointer still gets its marker.
-        const px = a.view.sourceX(r, track, clip, @floatFromInt(point.frame));
-        const roomy = (i == 0 or px - a.view.sourceX(r, track, clip, @floatFromInt(points[i - 1].frame)) >= marker_spacing) and
-            (i + 1 == points.len or a.view.sourceX(r, track, clip, @floatFromInt(points[i + 1].frame)) - px >= marker_spacing);
+        const px = a.view.sourceX(r, clip, @floatFromInt(point.frame));
+        const roomy = (i == 0 or px - a.view.sourceX(r, clip, @floatFromInt(points[i - 1].frame)) >= marker_spacing) and
+            (i + 1 == points.len or a.view.sourceX(r, clip, @floatFromInt(points[i + 1].frame)) - px >= marker_spacing);
         if (!roomy and i != hovered) continue;
         curve_dots.appendAssumeCapacity(.{ px, tv.View.curveHeight(lane, property, point.value) });
     }
     c.dots(curve_dots.items, 4, 1, 0xffffff, ui.blend(color, 0x000000, 0.4));
     if (dragged) |i| {
         const point = points[i];
-        c.dots(&.{.{ a.view.sourceX(r, track, clip, @floatFromInt(point.frame)), tv.View.curveHeight(lane, property, point.value) }}, 5, 2, 0xffffff, t.ring);
+        c.dots(&.{.{ a.view.sourceX(r, clip, @floatFromInt(point.frame)), tv.View.curveHeight(lane, property, point.value) }}, 5, 2, 0xffffff, t.ring);
     }
 }
 
@@ -751,7 +759,7 @@ fn drawFilmstrip(a: *const App, c: Canvas, area: Rect, visible: Rect, track_inde
     const tile_w: i32 = @max(16, @as(i32, @intFromFloat(@round(@as(f32, @floatFromInt(area.h)) * aspect))));
     const thumb_w: u32 = @intFromFloat(std.math.clamp(@round(@as(f32, filmstrip.height) * aspect), 16, 320));
     const r = a.view_layout().timeline;
-    const frames_per_tile = @as(f64, @floatFromInt(tile_w)) / a.view.zoom * track.speed;
+    const frames_per_tile = @as(f64, @floatFromInt(tile_w)) / a.view.zoom * clip.speed;
     const first: i32 = @max(0, @divFloor(visible.x - area.x, tile_w));
     const last: i32 = @divFloor(@min(visible.x + visible.w, area.x + area.w) - area.x, tile_w);
     var j = first;
@@ -759,7 +767,7 @@ fn drawFilmstrip(a: *const App, c: Canvas, area: Rect, visible: Rect, track_inde
         const tile = Rect{ .x = area.x + j * tile_w, .y = area.y, .w = tile_w, .h = area.h };
         // The frame under the tile's middle, or under what's left of it at the clip's end.
         const middle = @min(tile.x + @divTrunc(tile_w, 2), area.x + area.w - 1);
-        const at = std.math.clamp(a.view.frameAt(r, middle), clip.at, track.end(clip) - 1);
+        const at = std.math.clamp(a.view.frameAt(r, middle), clip.at, clip.end() - 1);
         const frame = filmstrip.snap(track.sourceFrame(clip_index, at), frames_per_tile);
         const texture = if (a.filmstrip) |strip| strip.get(.{ .media = file.id, .frame = frame }, file.path, rate.seconds(frame), thumb_w) else null;
         if (texture orelse file.poster) |picture| c.image(picture, tile);
@@ -779,7 +787,7 @@ fn drawWaveform(a: *const App, c: Canvas, area: Rect, visible: Rect, track_index
     // Source seconds at a column's left edge: the clip's start, plus the timeline
     // time from its start scaled by the track's speed.
     const clip_x = a.view.xAt(r, clip.at);
-    const seconds_per_pixel = rate.seconds(1) / a.view.zoom * track.speed;
+    const seconds_per_pixel = rate.seconds(1) / a.view.zoom * clip.speed;
     const source_start = rate.seconds(clip.from);
     const fps = @as(f64, @floatFromInt(rate.num)) / @as(f64, @floatFromInt(rate.den));
     const step = 2;

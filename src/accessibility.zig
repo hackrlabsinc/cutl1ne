@@ -274,10 +274,10 @@ pub const Accessibility = struct {
             const slider = ui.AccessibleNode{ .name = property.label(), .role = .slider, .disabled = false, .focused = kb and app.focus == .inspector and app.inspector_property == i, .range = .{ .min = range[0] * 100, .max = range[1] * 100, .value = @round(value * 100) }, .increment = 5 };
             _ = b.node(panels[2], slider, ids.of(.property, i));
         };
-        if (info.mode == .track) for (app_mod.speeds, 0..) |speed, i| {
+        if (info.mode == .clip) for (app_mod.speeds, 0..) |speed, i| {
             var label: [16]u8 = undefined;
             const active = @abs(info.speed - speed) < 1e-6;
-            _ = b.node(panels[2], .{ .name = std.fmt.bufPrintSentinel(&label, "{d}× speed", .{speed}, 0) catch "speed", .role = .radio, .disabled = false, .pressed = active, .focused = kb and app.focus == .inspector and active }, ids.of(.speed, i));
+            _ = b.node(panels[2], .{ .name = std.fmt.bufPrintSentinel(&label, "{d}× speed", .{speed}, 0) catch "speed", .role = .radio, .disabled = !active and !app.speedFits(speed), .pressed = active, .focused = kb and app.focus == .inspector and active }, ids.of(.speed, i));
         };
 
         _ = b.node(panels[3], .{ .name = "Add video track", .role = .button, .disabled = false, .focused = false }, ids.add_video);
@@ -289,14 +289,14 @@ pub const Accessibility = struct {
             const selected_track = app.selection.track == ti and app.selection.clip == null;
             const group = b.node(panels[3], .{ .name = tv.trackLabel(&label, timeline.*, ti), .role = .list_box, .disabled = false, .focused = kb and app.focus == .timeline and selected_track }, 0);
             var d: [64]u8 = undefined;
-            access.chez_description(group, std.fmt.bufPrintSentinel(&d, "{s} track, {d}× speed, {d} clips", .{ if (track.kind == .video) "Video" else "Audio", track.speed, track.clips.items.len }, 0) catch "");
+            access.chez_description(group, std.fmt.bufPrintSentinel(&d, "{s} track, {d} clips", .{ if (track.kind == .video) "Video" else "Audio", track.clips.items.len }, 0) catch "");
             for (track.clips.items, 0..) |clip, ci| {
                 const chosen = app.selection.track == ti and app.selection.clip == ci;
                 const n = b.node(group, .{ .name = sentinel(p.media[clip.media].name), .role = .option, .disabled = false, .selected = chosen, .focused = kb and app.focus == .timeline and chosen }, ids.clip(timeline.*, ti, ci));
                 var at: [16]u8 = undefined;
                 var len: [16]u8 = undefined;
                 var cd: [80]u8 = undefined;
-                access.chez_description(n, std.fmt.bufPrintSentinel(&cd, "Starts {s}, length {s}", .{ model.formatTime(&at, clip.at, p.rate), model.formatTime(&len, track.length(clip), p.rate) }, 0) catch "");
+                access.chez_description(n, std.fmt.bufPrintSentinel(&cd, "Starts {s}, length {s}", .{ model.formatTime(&at, clip.at, p.rate), model.formatTime(&len, clip.length(), p.rate) }, 0) catch "");
             }
         }
         if (app.menuOpen()) {

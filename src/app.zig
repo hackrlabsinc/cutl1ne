@@ -702,11 +702,12 @@ pub const App = struct {
         self.selection = .{ .track = last };
     }
 
-    /// Steps the selected track's speed through `speeds`.
+    /// Steps the selected clip's speed through `speeds`.
     pub fn stepSpeed(self: *App, faster: bool) void {
-        const track = self.selection.track orelse return self.say(false, "Select a track to change its speed", .{});
+        const track = self.selection.track orelse return self.say(false, "Select a clip to change its speed", .{});
+        const clip = self.selection.clip orelse return self.say(false, "Select a clip to change its speed", .{});
         const t = self.timeline() orelse return;
-        const current = t.tracks.items[track].speed;
+        const current = t.tracks.items[track].clips.items[clip].speed;
         var target = current;
         if (faster) {
             for (speeds) |v| if (v > current + 1e-6) {
@@ -723,15 +724,31 @@ pub const App = struct {
                 }
             }
         }
-        self.setSpeed(track, target);
+        self.setClipSpeed(track, clip, target);
     }
 
-    pub fn setSpeed(self: *App, track: usize, speed: f64) void {
+    /// Whether the selected clip has room to play at `speed`.
+    pub fn speedFits(self: *const App, speed: f64) bool {
+        const t = self.timeline() orelse return false;
+        const ti = self.selection.track orelse return false;
+        const ci = self.selection.clip orelse return false;
+        const track = t.tracks.items[ti];
+        var clip = track.clips.items[ci];
+        clip.speed = speed;
+        return track.fits(clip, ci);
+    }
+
+    /// Plays a clip at `speed`, keeping its start; it can't grow into the next clip.
+    pub fn setClipSpeed(self: *App, track: usize, clip: usize, speed: f64) void {
         var next = self.editable() orelse return;
-        next.tracks.items[track].setSpeed(speed);
+        if (!next.tracks.items[track].setClipSpeed(clip, speed)) {
+            next.deinit(allocator);
+            return self.say(true, "There's no room after this clip to play it at {d}×", .{speed});
+        }
         self.commit(&next);
-        var label: [8]u8 = undefined;
-        self.say(false, "{s} plays at {d}×", .{ @import("ui/timeline_view.zig").trackLabel(&label, self.timeline().?.*, track), speed });
+        const p = self.currentProject() orelse return;
+        const name = p.media[self.timeline().?.tracks.items[track].clips.items[clip].media].name;
+        self.say(false, "{s} plays at {d}×", .{ name, speed });
     }
 
     // --- Drags ---------------------------------------------------------------
@@ -757,12 +774,12 @@ pub const App = struct {
         const curve = c.curves.getPtrConst(property);
         // Only points within reach across, found by halving, so long curves cost no more.
         const xf: f32 = @floatFromInt(x);
-        const from = curve.after(self.view.sourceFrameAt(r, t, c, xf - reach)) -| 1;
-        const to = curve.after(self.view.sourceFrameAt(r, t, c, xf + reach));
+        const from = curve.after(self.view.sourceFrameAt(r, c, xf - reach)) -| 1;
+        const to = curve.after(self.view.sourceFrameAt(r, c, xf + reach));
         var nearest: ?usize = null;
         var best: i32 = std.math.maxInt(i32);
         for (curve.slice()[from..to], from..) |point, i| {
-            const dx = self.view.pointX(r, t, c, @floatFromInt(point.frame)) - x;
+            const dx = self.view.pointX(r, c, @floatFromInt(point.frame)) - x;
             const dy = View.curveY(lane, property, point.value) - y;
             if (@abs(dx) > reach or @abs(dy) > reach) continue;
             const distance = dx * dx + dy * dy;
@@ -785,7 +802,7 @@ pub const App = struct {
             const r = self.view_layout().timeline;
             const lane = self.view.propertyRow(r, self.draft.?, track, propertyIndex(t.kind, property));
             // The first point of a curve sets the clip's whole value; keep where it was.
-            break :blk curve.set(allocator, self.view.sourceAt(r, t, c.*, x), View.valueAt(lane, property, y)) catch {
+            break :blk curve.set(allocator, self.view.sourceAt(r, c.*, x), View.valueAt(lane, property, y)) catch {
                 self.endDraft(false);
                 return self.say(true, "Not enough memory to add a point", .{});
             };
@@ -805,7 +822,7 @@ pub const App = struct {
         const r = self.view_layout().timeline;
         const lane = self.view.propertyRow(r, d.*, p.track, propertyIndex(t.kind, p.property));
         const v = View.valueAt(lane, p.property, y);
-        c.curves.getPtr(p.property).move(p.index, self.view.sourceAt(r, t, c.*, x), v);
+        c.curves.getPtr(p.property).move(p.index, self.view.sourceAt(r, c.*, x), v);
         self.draft_changed = true;
         self.sayValue(p.property, v);
     }
@@ -829,7 +846,7 @@ pub const App = struct {
     /// playhead when it's over the clip, or else the clip's first.
     fn inspectedFrame(track: model.Track, ci: usize, playhead: i64) i64 {
         const clip = track.clips.items[ci];
-        if (playhead >= clip.at and playhead < track.end(clip)) return track.sourceFrame(ci, playhead);
+        if (playhead >= clip.at and playhead < clip.end()) return track.sourceFrame(ci, playhead);
         return clip.from;
     }
 
@@ -937,7 +954,7 @@ pub const App = struct {
         for (t.tracks.items, 0..) |track, ti| for (track.clips.items, 0..) |clip, ci| {
             if (skip_track == ti and skip_clip == ci) continue;
             consider(clip.at, frame, &best, &best_distance);
-            consider(track.end(clip), frame, &best, &best_distance);
+            consider(clip.end(), frame, &best, &best_distance);
         };
         return best;
     }
@@ -1276,8 +1293,10 @@ pub const App = struct {
         if (divider) |d| return if (self.dock.axis(d) == .row) .columns else .rows;
         if (self.drag == .panel or (self.drag == .none and self.dock.hovered != null)) return .move;
         const edge = self.activeEdge() orelse return .default;
+        // With Ctrl held, a clip's edge stretches it instead of trimming it.
+        const stretching = s.SDL_GetModState() & shortcut.modifier != 0;
         return switch (edge) {
-            .trim => |trim| if (trim.start) .trim_start else .trim_end,
+            .trim => |trim| if (stretching) .columns else if (trim.start) .trim_start else .trim_end,
             .resize => .rows,
         };
     }

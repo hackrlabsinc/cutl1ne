@@ -145,27 +145,27 @@ pub const View = struct {
     }
 
     /// Where a clip's source frame `frame` sits on the timeline, in pixels.
-    pub fn pointX(self: View, r: Rect, track: model.Track, clip: model.Clip, frame: f64) i32 {
-        const at = @as(f64, @floatFromInt(clip.at)) + (frame - @as(f64, @floatFromInt(clip.from))) / track.speed;
+    pub fn pointX(self: View, r: Rect, clip: model.Clip, frame: f64) i32 {
+        const at = @as(f64, @floatFromInt(clip.at)) + (frame - @as(f64, @floatFromInt(clip.from))) / clip.speed;
         return lanes(r).x + @as(i32, @intFromFloat(@round((at - self.scroll) * self.zoom)));
     }
 
     /// `pointX` between pixels, for drawing smooth lines.
-    pub fn sourceX(self: View, r: Rect, track: model.Track, clip: model.Clip, frame: f64) f32 {
-        const at = @as(f64, @floatFromInt(clip.at)) + (frame - @as(f64, @floatFromInt(clip.from))) / track.speed;
+    pub fn sourceX(self: View, r: Rect, clip: model.Clip, frame: f64) f32 {
+        const at = @as(f64, @floatFromInt(clip.at)) + (frame - @as(f64, @floatFromInt(clip.from))) / clip.speed;
         return @floatCast(@as(f64, @floatFromInt(lanes(r).x)) + (at - self.scroll) * self.zoom);
     }
 
     /// The clip source frame at `x`, between frames, for drawing smooth lines.
-    pub fn sourceFrameAt(self: View, r: Rect, track: model.Track, clip: model.Clip, x: f32) f64 {
+    pub fn sourceFrameAt(self: View, r: Rect, clip: model.Clip, x: f32) f64 {
         const at = @as(f64, x - @as(f32, @floatFromInt(lanes(r).x))) / self.zoom + self.scroll;
-        return @as(f64, @floatFromInt(clip.from)) + (at - @as(f64, @floatFromInt(clip.at))) * track.speed;
+        return @as(f64, @floatFromInt(clip.from)) + (at - @as(f64, @floatFromInt(clip.at))) * clip.speed;
     }
 
     /// The clip source frame under `x` on a track, for placing curve points.
-    pub fn sourceAt(self: View, r: Rect, track: model.Track, clip: model.Clip, x: i32) i64 {
+    pub fn sourceAt(self: View, r: Rect, clip: model.Clip, x: i32) i64 {
         const at = @as(f64, @floatFromInt(x - lanes(r).x)) / self.zoom + self.scroll;
-        const source = @as(f64, @floatFromInt(clip.from)) + (at - @as(f64, @floatFromInt(clip.at))) * track.speed;
+        const source = @as(f64, @floatFromInt(clip.from)) + (at - @as(f64, @floatFromInt(clip.at))) * clip.speed;
         return std.math.clamp(@as(i64, @intFromFloat(@round(source))), clip.from, clip.to - 1);
     }
 
@@ -196,7 +196,7 @@ pub const View = struct {
         const c = t.clips.items[clip];
         const lane = self.row(r, timeline, track);
         const x0 = self.xAt(r, c.at);
-        const x1 = self.xAt(r, t.end(c));
+        const x1 = self.xAt(r, c.end());
         return .{ .x = x0, .y = lane.y + 2, .w = @max(2, x1 - x0), .h = lane.h - 4 };
     }
 

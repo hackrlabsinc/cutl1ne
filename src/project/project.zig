@@ -330,6 +330,18 @@ fn readCurve(allocator: std.mem.Allocator, L: *c.lua_State, property: model.Prop
     return curve;
 }
 
+/// Reads the `speed` field of the table at the top, if it has one.
+fn readSpeed(L: *c.lua_State, problem: *Problem, comptime where: []const u8, args: anytype) error{Invalid}!?f64 {
+    _ = c.lua_getfield(L, -1, "speed");
+    defer c.lua_settop(L, -2);
+    if (c.lua_type(L, -1) == c.LUA_TNIL) return null;
+    const speed = c.lua_tonumberx(L, -1, null);
+    if (c.lua_type(L, -1) != c.LUA_TNUMBER or !(speed >= model.min_speed and speed <= model.max_speed)) {
+        return complain(problem, where ++ " must be a number from {d} to {d}", args ++ .{ model.min_speed, model.max_speed });
+    }
+    return speed;
+}
+
 /// Reads `timeline = { video = { track, ... }, audio = { track, ... } }` from the project table at the top.
 fn readTimeline(allocator: std.mem.Allocator, L: *c.lua_State, project: *const Project, problem: *Problem) !model.Timeline {
     var timeline = model.Timeline{};
@@ -356,13 +368,8 @@ fn readTimeline(allocator: std.mem.Allocator, L: *c.lua_State, project: *const P
                 if (c.lua_type(L, -1) != c.LUA_TTABLE) return complain(problem, "timeline.{s}[{d}] must be a track table", .{ kind_name, ti });
                 var track = model.Track{ .kind = kind };
                 errdefer track.deinit(allocator);
-                _ = c.lua_getfield(L, -1, "speed");
-                if (c.lua_type(L, -1) != c.LUA_TNIL) {
-                    const speed = c.lua_tonumberx(L, -1, null);
-                    if (c.lua_type(L, -1) != c.LUA_TNUMBER or !(speed >= 0.1 and speed <= 16)) return complain(problem, "timeline.{s}[{d}].speed must be a number from 0.1 to 16", .{ kind_name, ti });
-                    track.speed = speed;
-                }
-                c.lua_settop(L, -2);
+                // Older projects set speed per track; it becomes each clip's speed.
+                const track_speed = try readSpeed(L, problem, "timeline.{s}[{d}].speed", .{ kind_name, ti }) orelse 1;
                 _ = c.lua_getfield(L, -1, "height");
                 if (c.lua_type(L, -1) == c.LUA_TNUMBER) track.height = @max(model.min_track_height, @as(i32, @intFromFloat(std.math.clamp(c.lua_tonumberx(L, -1, null), 0, 1e6))));
                 c.lua_settop(L, -2);
@@ -387,7 +394,8 @@ fn readTimeline(allocator: std.mem.Allocator, L: *c.lua_State, project: *const P
                             times[fi] = timeAt(L, -1, project.rate) orelse return complain(problem, "timeline.{s}[{d}].clips[{d}].{s} must be a time such as \"00:00:02:00\" or \"2.5s\"", .{ kind_name, ti, ci, field });
                             c.lua_settop(L, -2);
                         }
-                        var clip = model.Clip{ .media = media, .at = times[0], .from = times[1], .to = times[2] };
+                        const clip_speed = try readSpeed(L, problem, "timeline.{s}[{d}].clips[{d}].speed", .{ kind_name, ti, ci }) orelse track_speed;
+                        var clip = model.Clip{ .media = media, .at = times[0], .from = times[1], .to = times[2], .speed = clip_speed };
                         var kept = false;
                         defer if (!kept) clip.deinit(allocator);
                         for (std.enums.values(model.Property)) |property| {
@@ -588,8 +596,9 @@ test "timelines and export settings are read with precise error paths" {
     const p = result.ok;
     const tracks = p.timeline.tracks.items;
     try std.testing.expectEqual(@as(usize, 3), tracks.len);
-    try std.testing.expect(tracks[0].kind == .video and tracks[0].speed == 2 and tracks[0].height == 90);
-    try std.testing.expectEqual(model.Clip{ .media = 0, .at = 24, .from = 12, .to = 72 }, tracks[0].clips.items[0]);
+    // The track's speed, from an older project, becomes its clip's.
+    try std.testing.expect(tracks[0].kind == .video and tracks[0].clips.items[0].speed == 2 and tracks[0].height == 90);
+    try std.testing.expectEqual(model.Clip{ .media = 0, .at = 24, .from = 12, .to = 72, .speed = 2 }, tracks[0].clips.items[0]);
     try std.testing.expect(tracks[1].kind == .audio and tracks[1].clips.items[0].to == 240 and tracks[2].clips.items.len == 0);
     try std.testing.expect(p.output.video == .av1 and p.output.audio == .opus and p.output.quality == 30);
 

@@ -437,7 +437,7 @@ fn actOn(app: *App, id: c_uint) void {
                 .settings => settings_window.act(app, i),
                 .menu_item => if (i < app.menu.labels.len) app.chooseMenu(i),
                 .recent => if (i < app.recent.paths.items.len) app.openRecent(i),
-                .speed => if (i < app_mod.speeds.len) if (app.selection.track) |t| app.setSpeed(t, app_mod.speeds[i]),
+                .speed => if (i < app_mod.speeds.len) if (app.selection.track) |t| if (app.selection.clip) |c| app.setClipSpeed(t, c, app_mod.speeds[i]),
                 .media_item => {
                     app.bin.select(draw.binRect(app), i);
                     app.selection = .{};
@@ -608,7 +608,7 @@ fn runAction(app: *App, action: keymap.Action) bool {
         .pause => app.engine.pause(),
         .play_forward => app.shuttle(true),
         .jump_back, .jump_forward => app.jumpBy(action == .jump_forward),
-        .track_slower, .track_faster => app.stepSpeed(action == .track_faster),
+        .clip_slower, .clip_faster => app.stepSpeed(action == .clip_faster),
         .zoom_in, .zoom_out => {
             if (app.focus != .timeline and app.focus != .viewer) return false;
             app.zoomTimeline(app.view.xAt(app.view_layout().timeline, app.playhead), if (action == .zoom_in) 1.5 else 1.0 / 1.5);
@@ -641,16 +641,13 @@ fn keyInProject(app: *App, code: s.SDL_Keycode, shift: bool) bool {
                 else => return false,
             },
             // With a clip selected, Up and Down choose one of its properties and Left
-            // and Right change it; with a track, Left and Right change its speed.
+            // and Right change it.
             .inspector => if (app.selectedClipKind()) |kind| switch (code) {
                 s.SDLK_UP => app.inspector_property -|= 1,
                 s.SDLK_DOWN => app.inspector_property = @min(app.inspector_property + 1, model.Property.of(kind).len - 1),
                 s.SDLK_LEFT, s.SDLK_RIGHT => app.stepProperty(code == s.SDLK_RIGHT, shift),
                 else => return false,
-            } else switch (code) {
-                s.SDLK_LEFT, s.SDLK_RIGHT => app.stepSpeed(code == s.SDLK_RIGHT),
-                else => return false,
-            },
+            } else return false,
             .viewer, .timeline => switch (code) {
                 s.SDLK_LEFT, s.SDLK_RIGHT => {
                     app.engine.pause();
@@ -724,12 +721,14 @@ fn press(app: *App, x: i32, y: i32, clicks: u8) void {
         app.beginSlider(property, draw.sliderValue(r, property, x));
         return;
     };
-    if (app.focus == .inspector) for (app_mod.speeds, 0..) |speed, i| {
-        if (app.selection.track != null and app.selection.clip == null and draw.speedRect(app, i).contains(x, y)) {
-            app.setSpeed(app.selection.track.?, speed);
+    if (app.selectedClipKind() != null) {
+        var info = draw.Inspector{};
+        info.fill(app);
+        for (app_mod.speeds, 0..) |speed, i| if (draw.speedRect(app, info.count, i).contains(x, y)) {
+            app.setClipSpeed(app.selection.track.?, app.selection.clip.?, speed);
             return;
-        }
-    };
+        };
+    }
     if (app.bin.hit(draw.binRect(app), x, y)) |i| {
         app.bin.select(draw.binRect(app), i);
         app.selection = .{};
@@ -827,6 +826,21 @@ fn curvePointAt(app: *const App, x: i32, y: i32) ?app_mod.PointRef {
     return .{ .track = h.curve.track, .clip = ci, .property = h.curve.property, .index = index };
 }
 
+/// Stretches `clip`, clip `i` of `track`, so its start or end edge meets
+/// `frame`, keeping its footage and the opposite edge, and stopping at its
+/// neighbors. Speeds keep three decimals, nudged faster if rounding would
+/// reach a neighbor.
+fn stretch(clip: *model.Clip, track: model.Track, i: usize, start: bool, frame: i64) void {
+    const end = clip.end();
+    const length = if (start)
+        end - std.math.clamp(frame, track.roomBefore(i), end - 1)
+    else
+        @max(1, if (track.roomAfter(i)) |next| @min(frame, next) else frame) - clip.at;
+    clip.speed = std.math.clamp(@round(clip.speedFor(length) * 1000) / 1000, model.min_speed, model.max_speed);
+    while (clip.length() > length and clip.speed < model.max_speed) clip.speed += 0.001;
+    if (start) clip.at = end - clip.length();
+}
+
 /// The pointer's shape: what a drag or an edge under it calls for, then a hand
 /// over buttons and an I-beam over text fields.
 fn pointerShape(app: *const App) @import("ui/cursors.zig").Shape {
@@ -840,9 +854,13 @@ fn pointerShape(app: *const App) @import("ui/cursors.zig").Shape {
     if (controlAt(app, x, y) != null) return .pointer;
     if (app.doc == null) return .default;
     if (draw.importRect(app).contains(x, y) or app.hover_expand != null) return .pointer;
-    if (app.selection.track != null and app.selection.clip == null) for (0..app_mod.speeds.len) |i| {
-        if (draw.speedRect(app, i).contains(x, y)) return .pointer;
-    };
+    if (app.selectedClipKind() != null) {
+        var info = draw.Inspector{};
+        info.fill(app);
+        for (app_mod.speeds, 0..) |speed, i| if (draw.speedRect(app, info.count, i).contains(x, y)) {
+            return if (app.speedFits(speed)) .pointer else .default;
+        };
+    }
     return .default;
 }
 
@@ -937,8 +955,7 @@ fn motion(app: *App, x: i32, y: i32) bool {
                 else => {},
             };
             var at = app.view.frameAt(r, x) - mv.grab;
-            const track = d.tracks.items[mv.current_track];
-            const length = track.length(original);
+            const length = original.length();
             const start_snap = app.snap(r, at, mv.current_track, mv.clip);
             const end_snap = app.snap(r, at + length, mv.current_track, mv.clip) - length;
             at = if (@abs(start_snap - at) <= @abs(end_snap - at)) start_snap else end_snap;
@@ -967,13 +984,17 @@ fn motion(app: *App, x: i32, y: i32) bool {
             const track = &d.tracks.items[tr.track];
             var clip = tr.original;
             const frame = app.snap(r, app.view.frameAt(r, x), tr.track, tr.clip);
-            if (tr.start) {
+            // With Ctrl held, the edge stretches the clip: its footage stays,
+            // and its speed changes to fill the new length.
+            if (s.SDL_GetModState() & shortcut.modifier != 0) {
+                stretch(&clip, track.*, tr.clip, tr.start, frame);
+            } else if (tr.start) {
                 const delta = frame - tr.original.at;
                 clip.at = tr.original.at + delta;
-                clip.from = tr.original.from + @as(i64, @intFromFloat(@round(@as(f64, @floatFromInt(delta)) * track.speed)));
+                clip.from = tr.original.from + @as(i64, @intFromFloat(@round(@as(f64, @floatFromInt(delta)) * clip.speed)));
                 if (clip.from < 0 or clip.at < 0 or clip.from >= clip.to) return false;
             } else {
-                clip.to = tr.original.from + @as(i64, @intFromFloat(@round(@as(f64, @floatFromInt(frame - tr.original.at)) * track.speed)));
+                clip.to = tr.original.from + @as(i64, @intFromFloat(@round(@as(f64, @floatFromInt(frame - tr.original.at)) * clip.speed)));
                 if (clip.to <= clip.from) return false;
                 // Trimming out can't extend past the end of the source file.
                 if (app.currentProject()) |p| if (app.library.byPath(p.media[clip.media].path)) |info| {
@@ -981,12 +1002,13 @@ fn motion(app: *App, x: i32, y: i32) bool {
                     if (limit > 0) clip.to = @min(clip.to, limit);
                 };
             }
-            // Only the times change; the draft's clip keeps its own curves.
+            // Only the times and speed change; the draft's clip keeps its own curves.
             if (track.fits(clip, tr.clip)) {
                 const target = &track.clips.items[tr.clip];
                 target.at = clip.at;
                 target.from = clip.from;
                 target.to = clip.to;
+                target.speed = clip.speed;
             }
         },
     }
@@ -1151,6 +1173,27 @@ fn syncTextInput(app: *App) void {
     if (typing != s.SDL_TextInputActive(app.window.?)) {
         if (typing) _ = s.SDL_StartTextInput(app.window.?) else _ = s.SDL_StopTextInput(app.window.?);
     }
+}
+
+test "Ctrl-dragging an edge stretches a clip between its neighbors" {
+    const a = std.testing.allocator;
+    var track = model.Track{ .kind = .video };
+    defer track.deinit(a);
+    try track.clips.append(a, .{ .media = 0, .at = 0, .from = 0, .to = 100 });
+    try track.clips.append(a, .{ .media = 0, .at = 200, .from = 0, .to = 100 });
+    // Dragging the end out to 150 slows the clip to two thirds, keeping its start.
+    var clip = track.clips.items[0];
+    stretch(&clip, track, 0, false, 150);
+    try std.testing.expect(clip.at == 0 and clip.end() <= 150 and clip.end() >= 149 and clip.speed == 0.667);
+    // Past the next clip, it stops there.
+    stretch(&clip, track, 0, false, 500);
+    try std.testing.expect(clip.end() <= 200 and clip.speed == 0.5);
+    // Dragging the second clip's start in to 250 speeds it up, keeping its end.
+    var second = track.clips.items[1];
+    stretch(&second, track, 1, true, 250);
+    try std.testing.expect(second.end() == 300 and second.at == 250 and second.speed == 2);
+    // The footage never changes.
+    try std.testing.expect(clip.from == 0 and clip.to == 100 and second.from == 0 and second.to == 100);
 }
 
 test {
