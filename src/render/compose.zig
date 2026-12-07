@@ -6,12 +6,15 @@ const model = @import("../timeline/model.zig");
 const stream = @import("../media/stream.zig");
 const project = @import("../project/project.zig");
 const Placement = @import("place.zig").Placement;
+const text = @import("text.zig");
 
 /// What a render needs from a project, copied so a thread can keep rendering
 /// while the editor changes the original.
 pub const Snapshot = struct {
     allocator: std.mem.Allocator,
     paths: [][:0]u8,
+    /// Each media's text, for text media; parallel to `paths`.
+    texts: []?project.Text,
     timeline: model.Timeline,
     rate: model.Rate,
     width: u32,
@@ -28,7 +31,10 @@ pub const Snapshot = struct {
             owned[i] = try allocator.dupeSentinel(u8, p, 0);
             done += 1;
         }
-        return .{ .allocator = allocator, .paths = owned, .timeline = try timeline.clone(allocator), .rate = rate, .width = width, .height = height };
+        const texts = try allocator.alloc(?project.Text, paths.len);
+        errdefer allocator.free(texts);
+        @memset(texts, null);
+        return .{ .allocator = allocator, .paths = owned, .texts = texts, .timeline = try timeline.clone(allocator), .rate = rate, .width = width, .height = height };
     }
 
     /// A snapshot of `p` showing `timeline`, which may be a draft of its own.
@@ -36,7 +42,14 @@ pub const Snapshot = struct {
         const paths = try allocator.alloc([]const u8, p.media.len);
         defer allocator.free(paths);
         for (p.media, paths) |m, *path| path.* = m.path;
-        return init(allocator, paths, timeline, p.rate, p.width, p.height);
+        var snapshot = try init(allocator, paths, timeline, p.rate, p.width, p.height);
+        errdefer snapshot.deinit();
+        for (p.media, snapshot.texts) |m, *copy| if (m.text) |t| {
+            var owned = t;
+            owned.content = try allocator.dupe(u8, t.content);
+            copy.* = owned;
+        };
+        return snapshot;
     }
 
     /// Whether both snapshots read the same files, so decoders opened for one serve the other.
@@ -49,6 +62,8 @@ pub const Snapshot = struct {
     pub fn deinit(self: *Snapshot) void {
         for (self.paths) |p| self.allocator.free(p);
         self.allocator.free(self.paths);
+        for (self.texts) |t| if (t) |owned| self.allocator.free(owned.content);
+        self.allocator.free(self.texts);
         self.timeline.deinit(self.allocator);
     }
 };
@@ -61,6 +76,12 @@ pub const Sources = struct {
     scratch: []f32 = &.{},
     /// A layer's pixels before they're blended into the frame.
     layer: []u8 = &.{},
+    typesetter: text.Typesetter = .{},
+    /// Each text media's picture as last set, by media index.
+    texts: std.AutoHashMapUnmanaged(u32, SetText) = .empty,
+
+    /// A text's picture, and what it was set from.
+    const SetText = struct { key: u64, pixels: []u8 = &.{}, size: [2]u32 = .{ 0, 0 } };
 
     const VideoKey = struct { media: u32, track: usize };
     const AudioKey = struct { media: u32, speed: u64, track: usize };
@@ -78,6 +99,29 @@ pub const Sources = struct {
         self.audios.deinit(self.allocator);
         self.allocator.free(self.scratch);
         self.allocator.free(self.layer);
+        var set = self.texts.valueIterator();
+        while (set.next()) |entry| self.allocator.free(entry.pixels);
+        self.texts.deinit(self.allocator);
+        self.typesetter.deinit();
+    }
+
+    /// Text media `media`'s picture at its size times `scale`, set again only
+    /// when its words, size, or color change.
+    fn setText(self: *Sources, media: u32, words: project.Text, scale: f32) ?SetText {
+        var hash = std.hash.Wyhash.init(0);
+        hash.update(words.content);
+        hash.update(std.mem.asBytes(&words.size));
+        hash.update(std.mem.asBytes(&words.color));
+        hash.update(std.mem.asBytes(&scale));
+        const key = hash.final();
+        const entry = self.texts.getOrPut(self.allocator, media) catch return null;
+        if (!entry.found_existing) entry.value_ptr.* = .{ .key = key +% 1 };
+        const cached = entry.value_ptr;
+        if (cached.key != key) {
+            cached.size = self.typesetter.render(self.allocator, words, scale, &cached.pixels) orelse return null;
+            cached.key = key;
+        }
+        return cached.*;
     }
 
     /// Each track keeps its own video readers too, so layers showing the same
@@ -144,32 +188,50 @@ pub const Sources = struct {
         const at: f64 = @floatFromInt(source);
         const opacity = clip.value(.opacity, at);
         if (opacity <= 0) return null;
+        const color = Color{ .brightness = clip.value(.brightness, at), .contrast = clip.value(.contrast, at), .saturation = clip.value(.saturation, at) };
+        // Text is as big in the frame as its size says, in the project's pixels.
+        if (snapshot.texts[clip.media]) |words| {
+            const k = size[0] / @as(f32, @floatFromInt(@max(1, snapshot.width)));
+            const measured = self.typesetter.measure(words, k) orelse return null;
+            const placement = Placement.ofClip(size, .{ @floatFromInt(measured[0]), @floatFromInt(measured[1]) }, clip, at);
+            if (placement.size[0] < 0.5 or placement.size[1] < 0.5) return null;
+            return .{ .source = .{ .text = .{ .media = clip.media, .words = words, .scale = k * clip.value(.scale, at) } }, .picture = measured, .placement = placement, .opacity = opacity, .color = color };
+        }
         const reader = self.video(snapshot, clip.media, ti) orelse return null;
         const picture = reader.size();
-        const placement = Placement.ofClip(size, .{ @floatFromInt(picture[0]), @floatFromInt(picture[1]) }, clip, at);
+        const frame_size = Placement.fitted(size, .{ @floatFromInt(picture[0]), @floatFromInt(picture[1]) });
+        const placement = Placement.ofClip(size, frame_size, clip, at);
         if (placement.size[0] < 0.5 or placement.size[1] < 0.5) return null;
-        return .{
-            .reader = reader,
-            .seconds = snapshot.rate.seconds(source),
-            .picture = picture,
-            .placement = placement,
-            .opacity = opacity,
-            .color = .{ .brightness = clip.value(.brightness, at), .contrast = clip.value(.contrast, at), .saturation = clip.value(.saturation, at) },
-        };
+        return .{ .source = .{ .video = .{ .reader = reader, .seconds = snapshot.rate.seconds(source) } }, .picture = picture, .placement = placement, .opacity = opacity, .color = color };
     }
 
     const Layer = struct {
-        reader: *stream.Video,
-        seconds: f64,
+        source: union(enum) {
+            video: struct { reader: *stream.Video, seconds: f64 },
+            /// Text media `media`, set at its size times `scale`.
+            text: struct { media: u32, words: project.Text, scale: f32 },
+        },
         /// The source picture's size in pixels.
         picture: [2]u32,
         placement: Placement,
         opacity: f32,
         color: Color,
 
-        /// Whether nothing under the layer shows through it in a frame `size` pixels big.
+        /// Whether the picture can have see-through parts.
+        fn seeThrough(self: Layer) bool {
+            return switch (self.source) {
+                .video => |v| v.reader.hasAlpha(),
+                .text => true,
+            };
+        }
+
+        /// Whether nothing under the layer shows through it in a frame `size`
+        /// pixels big. Only a picture copied straight across, upright and no
+        /// bigger than its source, writes every pixel it covers, so only then
+        /// can the frame go uncleared under it.
         fn covers(self: Layer, size: [2]f32) bool {
-            if (self.opacity < 1 or self.placement.turned() or self.reader.hasAlpha()) return false;
+            if (self.opacity < 1 or self.placement.turned() or self.seeThrough()) return false;
+            if (self.placement.size[0] > @as(f32, @floatFromInt(self.picture[0])) + 0.5) return false;
             const box = self.placement.bounds();
             return box[0] <= 0.5 and box[1] <= 0.5 and box[2] >= size[0] - 0.5 and box[3] >= size[1] - 0.5;
         }
@@ -181,32 +243,51 @@ pub const Sources = struct {
     fn draw(self: *Sources, snapshot: *const Snapshot, layer: Layer, width: u32, height: u32, pixels: []u8) bool {
         _ = snapshot;
         const p = layer.placement;
-        const shrink = @min(1, p.size[0] / @as(f32, @floatFromInt(@max(1, layer.picture[0]))));
-        const w: u32 = @max(1, @as(u32, @intFromFloat(@round(@as(f32, @floatFromInt(layer.picture[0])) * shrink))));
-        const h: u32 = @max(1, @as(u32, @intFromFloat(@round(@as(f32, @floatFromInt(layer.picture[1])) * shrink))));
-        const needed = w * h * 4;
-        if (self.layer.len < needed) {
-            self.allocator.free(self.layer);
-            self.layer = self.allocator.alloc(u8, needed) catch {
-                self.layer = &.{};
-                return false;
-            };
+        var w: u32 = undefined;
+        var h: u32 = undefined;
+        switch (layer.source) {
+            // Text is set at the size it shows, so it's always sharp.
+            .text => |t| {
+                const set = self.setText(t.media, t.words, t.scale) orelse return false;
+                w = set.size[0];
+                h = set.size[1];
+                const picture = self.layerPixels(w * h * 4) orelse return false;
+                @memcpy(picture, set.pixels[0 .. w * h * 4]);
+            },
+            .video => |v| {
+                const shrink = @min(1, p.size[0] / @as(f32, @floatFromInt(@max(1, layer.picture[0]))));
+                w = @max(1, @as(u32, @intFromFloat(@round(@as(f32, @floatFromInt(layer.picture[0])) * shrink))));
+                h = @max(1, @as(u32, @intFromFloat(@round(@as(f32, @floatFromInt(layer.picture[1])) * shrink))));
+                const picture = self.layerPixels(w * h * 4) orelse return false;
+                if (!v.reader.picture(v.seconds, w, h, picture)) return false;
+            },
         }
-        const picture = self.layer[0..needed];
-        if (!layer.reader.picture(layer.seconds, w, h, picture)) return false;
+        const picture = self.layer[0 .. w * h * 4];
         adjust(picture, layer.color);
         const target = Image{ .pixels = pixels, .width = width, .height = height };
         const source = Image{ .pixels = picture, .width = w, .height = h };
         // Upright at its decoded size, the picture copies straight across.
-        const exact = @abs(p.size[0] - @as(f32, @floatFromInt(w))) < 0.5 and @abs(p.size[1] - @as(f32, @floatFromInt(h))) < 0.5;
+        const exact = layer.source == .text or (@abs(p.size[0] - @as(f32, @floatFromInt(w))) < 0.5 and @abs(p.size[1] - @as(f32, @floatFromInt(h))) < 0.5);
         if (!p.turned() and exact) {
-            const x: i32 = @intFromFloat(@round(p.center[0] - p.size[0] / 2));
-            const y: i32 = @intFromFloat(@round(p.center[1] - p.size[1] / 2));
-            place(target, source, x, y, layer.opacity, !layer.reader.hasAlpha());
+            const x: i32 = @intFromFloat(@round(p.center[0] - @as(f32, @floatFromInt(w)) / 2));
+            const y: i32 = @intFromFloat(@round(p.center[1] - @as(f32, @floatFromInt(h)) / 2));
+            place(target, source, x, y, layer.opacity, !layer.seeThrough());
         } else {
             transform(target, source, p, layer.opacity);
         }
         return true;
+    }
+
+    /// The layer buffer, at least `len` bytes long.
+    fn layerPixels(self: *Sources, len: usize) ?[]u8 {
+        if (self.layer.len < len) {
+            self.allocator.free(self.layer);
+            self.layer = self.allocator.alloc(u8, len) catch {
+                self.layer = &.{};
+                return null;
+            };
+        }
+        return self.layer[0..len];
     }
 
     /// Mixes every audio track over `out.len / 2` stereo frames starting at
@@ -390,11 +471,13 @@ const Image = struct {
 };
 
 /// Lays one pixel over another: `over`'s color at its alpha times `opacity`,
-/// in 0 to 256.
+/// in 0 to 256. The frame is opaque, so the result is too, whatever was in
+/// it before a covering layer.
 inline fn lay(under: *[4]u8, over: [4]u8, opacity: u32) void {
     // Alpha 255 counts as 256, so opaque pixels replace exactly.
     const alpha: u32 = over[3];
     const a = ((alpha + (alpha >> 7)) * opacity) >> 8;
+    under[3] = 255;
     if (a == 0) return;
     for (0..3) |k| {
         const u: u32 = under[k];
@@ -427,8 +510,9 @@ fn place(target: Image, source: Image, x: i32, y: i32, opacity: f32, solid: bool
 
 /// Lays `source` over `target` where `placement` puts it, turned or scaled,
 /// at `opacity`. Each pixel blends the four source pixels around its center,
-/// in fixed point. Where any of them is see-through, they're weighted by
-/// alpha, so edges fade out smoothly instead of darkening.
+/// in fixed point, weighted by alpha where any is see-through. Near the
+/// picture's edges, each pixel also takes the share of it the picture covers,
+/// so turned edges are smooth and edges along the frame's stay solid.
 fn transform(target: Image, source: Image, placement: Placement, opacity: f32) void {
     const o: u32 = @intFromFloat(@round(std.math.clamp(opacity, 0, 1) * 256));
     const box = placement.bounds();
@@ -467,18 +551,24 @@ fn transform(target: Image, source: Image, placement: Placement, opacity: f32) v
             if (iu < -1 or iv < -1 or iu >= w or iv >= h) continue;
             const wu: u32 = @intCast((u >> 8) & 255);
             const wv: u32 = @intCast((v >> 8) & 255);
+            // How much of this pixel the picture covers, out of 256.
             const inside = iu >= 0 and iv >= 0 and iu + 1 < w and iv + 1 < h;
+            const cover: u32 = if (inside) 256 else edgeCover(u, v, kx, ky, sw, sh);
+            if (cover == 0) continue;
+            const amount = (o * cover) >> 8;
             const texel = struct {
-                inline fn at(img: Image, x: i32, y: i32, all_in: bool, img_w: i32, img_h: i32) Px {
-                    if (!all_in and (x < 0 or y < 0 or x >= img_w or y >= img_h)) return @splat(0);
-                    const p = img.row(@intCast(y))[@as(usize, @intCast(x)) * 4 ..][0..4].*;
+                /// The source pixel at (x, y), or the nearest edge pixel past the edge.
+                inline fn at(img: Image, x: i32, y: i32, img_w: i32, img_h: i32) Px {
+                    const cx = std.math.clamp(x, 0, img_w - 1);
+                    const cy = std.math.clamp(y, 0, img_h - 1);
+                    const p = img.row(@intCast(cy))[@as(usize, @intCast(cx)) * 4 ..][0..4].*;
                     return @as(@Vector(4, u8), p);
                 }
             };
-            const p00 = texel.at(source, iu, iv, inside, w, h);
-            const p10 = texel.at(source, iu + 1, iv, inside, w, h);
-            const p01 = texel.at(source, iu, iv + 1, inside, w, h);
-            const p11 = texel.at(source, iu + 1, iv + 1, inside, w, h);
+            const p00 = texel.at(source, iu, iv, w, h);
+            const p10 = texel.at(source, iu + 1, iv, w, h);
+            const p01 = texel.at(source, iu, iv + 1, w, h);
+            const p11 = texel.at(source, iu + 1, iv + 1, w, h);
             // Weights out of 65536.
             const w00: u32 = (256 - wu) * (256 - wv);
             const w10: u32 = wu * (256 - wv);
@@ -489,10 +579,10 @@ fn transform(target: Image, source: Image, placement: Placement, opacity: f32) v
             if (solid_texels) {
                 const mixed = (p00 * @as(Px, @splat(w00)) + p10 * @as(Px, @splat(w10)) + p01 * @as(Px, @splat(w01)) + p11 * @as(Px, @splat(w11))) >> @splat(16);
                 const c: @Vector(4, u8) = @intCast(@min(mixed, @as(Px, @splat(255))));
-                if (o == 256) {
-                    under[0..3].* = .{ c[0], c[1], c[2] };
+                if (amount == 256) {
+                    under.* = .{ c[0], c[1], c[2], 255 };
                 } else {
-                    lay(under, .{ c[0], c[1], c[2], 255 }, o);
+                    lay(under, .{ c[0], c[1], c[2], 255 }, amount);
                 }
                 continue;
             }
@@ -507,9 +597,22 @@ fn transform(target: Image, source: Image, placement: Placement, opacity: f32) v
             }
             if (alpha == 0) continue;
             const c = acc / @as(Wide4, @splat(alpha));
-            lay(under, .{ @intCast(c[0]), @intCast(c[1]), @intCast(c[2]), @intCast(alpha >> 16) }, o);
+            lay(under, .{ @intCast(c[0]), @intCast(c[1]), @intCast(c[2]), @intCast(alpha >> 16) }, amount);
         }
     }
+}
+
+/// How much of a frame pixel, whose center is at source position (u, v) in
+/// 16.16 fixed point, the picture covers, out of 256: by how far inside each
+/// edge the center is, in frame pixels.
+fn edgeCover(u: i32, v: i32, kx: f32, ky: f32, sw: f32, sh: f32) u32 {
+    const su = @as(f32, @floatFromInt(u)) / 65536 + 0.5;
+    const sv = @as(f32, @floatFromInt(v)) / 65536 + 0.5;
+    const inside_x = @min(su, sw - su) / kx;
+    const inside_y = @min(sv, sh - sv) / ky;
+    const cx = std.math.clamp(inside_x + 0.5, 0, 1);
+    const cy = std.math.clamp(inside_y + 0.5, 0, 1);
+    return @intFromFloat(@round(cx * cy * 256));
 }
 
 test "color changes keep alpha, and pictures lay over the frame by their alpha" {
@@ -672,6 +775,11 @@ test "exports compose the top video track and mix sped-up audio" {
     try std.testing.expect(sources.frame(&snapshot, 12, 32, 18, &rgba) and rgba[center] > 150);
     try std.testing.expect(sources.frame(&snapshot, 36, 32, 18, &rgba) and rgba[center + 2] > 150);
     try std.testing.expect(!sources.frame(&snapshot, 60, 32, 18, &rgba) and rgba[center] == 0);
+    // Scaled up to fill a bigger frame, a picture leaves nothing of what the
+    // frame held before, alpha included.
+    var big: [64 * 36 * 4]u8 = @splat(7);
+    try std.testing.expect(sources.frame(&snapshot, 12, 64, 36, &big));
+    for (0..64 * 36) |i| try std.testing.expect(big[i * 4 + 3] == 255 and big[i * 4] > 150);
     var mix: [4800 * 2]f32 = undefined;
     sources.mix(&snapshot, 1.0, &mix);
     var peak: f32 = 0;

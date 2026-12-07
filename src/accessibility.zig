@@ -35,6 +35,9 @@ pub const ids = struct {
     pub const jump_forward = 32;
     pub const speed_menu = 33;
     pub const panels = 35;
+    pub const new_text = 36;
+    pub const text_field = 37;
+    pub const text_size = 38;
 
     pub const Group = enum(u8) {
         control = 0,
@@ -55,6 +58,8 @@ pub const ids = struct {
         settings,
         /// Each panel's Hide button, numbered as `Region` orders panels.
         hide_panel,
+        /// A text clip's colors; see `app.text_colors`.
+        text_color,
     };
 
     /// Export panel controls. Each export has two IDs from `job`, and each
@@ -165,6 +170,7 @@ pub const Accessibility = struct {
         var info = draw.Inspector{};
         info.fill(app);
         h.update(std.mem.asBytes(&info.mode));
+        h.update(std.mem.asBytes(&@as(u8, @intFromBool(app.selectedText() != null))));
         h.update(std.mem.asBytes(&info.count));
         // A selected clip has a slider per property, which depends on its kind.
         const kind: u8 = if (app.selectedClipKind()) |k| @as(u8, @backingInt(k)) + 1 else 0;
@@ -260,10 +266,11 @@ pub const Accessibility = struct {
     }
 
     fn mediaNodes(b: *Builder, panel: *access.Node, app: *const App, p: *const project.Project, kb: bool) void {
+        _ = b.node(panel, .{ .name = "New text", .role = .button, .disabled = false, .focused = false }, ids.new_text);
         _ = b.node(panel, .{ .name = "Import", .role = .button, .disabled = false, .focused = false }, ids.import);
         const bin = b.node(panel, app.bin.node(), 0);
         for (p.media, 0..) |m, i| {
-            const n = b.node(bin, app.bin.child(i, sentinel(m.name), kb and app.focus == .media), ids.of(.media_item, i));
+            const n = b.node(bin, app.bin.child(i, sentinel(m.label()), kb and app.focus == .media), ids.of(.media_item, i));
             var d: [96]u8 = undefined;
             access.chez_description(n, describeMedia(app, m.path, &d));
         }
@@ -296,6 +303,16 @@ pub const Accessibility = struct {
             var name: [160]u8 = undefined;
             _ = b.node(panel, .{ .name = ui.PropertyList.entryName(entry, &name), .role = .label, .disabled = false, .focused = false }, 0);
         }
+        // A text clip's words, size, and colors.
+        if (info.mode == .clip) if (app.selectedText()) |selected| {
+            const editing = kb and app.focus == .inspector;
+            const words = b.node(panel, .{ .name = "Text", .role = .entry, .disabled = false, .focused = editing and app.text_focus == .field }, ids.text_field);
+            access.editor(words, &app.text_field, true);
+            _ = b.node(panel, app.text_size.node(editing and app.text_focus == .size), ids.text_size);
+            for (app_mod.text_colors, 0..) |color, i| {
+                _ = b.node(panel, .{ .name = color.name, .role = .radio, .disabled = false, .pressed = color.rgb == selected.text.color, .focused = false }, ids.of(.text_color, i));
+            }
+        };
         // The selected clip's properties, as people read them: Volume 0 to 200%, Position X in pixels, Rotation in degrees.
         if (info.mode == .clip) if (app.selectedClipKind()) |kind| for (model.Property.of(kind), 0..) |property, i| {
             const range = property.range();
@@ -331,7 +348,7 @@ pub const Accessibility = struct {
             access.chez_description(group, std.fmt.bufPrintSentinel(&d, "{s} track, {d} clips", .{ if (track.kind == .video) "Video" else "Audio", track.clips.items.len }, 0) catch "");
             for (track.clips.items, 0..) |clip, ci| {
                 const chosen = app.selection.track == ti and app.selection.clip == ci;
-                const n = b.node(group, .{ .name = sentinel(p.media[clip.media].name), .role = .option, .disabled = false, .selected = chosen, .focused = kb and app.focus == .timeline and chosen }, ids.clip(timeline.*, ti, ci));
+                const n = b.node(group, .{ .name = sentinel(p.media[clip.media].label()), .role = .option, .disabled = false, .selected = chosen, .focused = kb and app.focus == .timeline and chosen }, ids.clip(timeline.*, ti, ci));
                 var at: [16]u8 = undefined;
                 var len: [16]u8 = undefined;
                 var cd: [80]u8 = undefined;
@@ -546,6 +563,7 @@ fn sentinel(text: []const u8) [:0]const u8 {
 }
 
 fn describeMedia(app: *const App, path: []const u8, buffer: []u8) [:0]const u8 {
+    if (path.len == 0) return "Text";
     const clip = app.library.byPath(path) orelse return "Reading";
     return switch (clip.state) {
         .reading => "Reading",

@@ -11,6 +11,7 @@ const compose = @import("render/compose.zig");
 const Engine = @import("engine/playback.zig").Engine;
 const tv = @import("ui/timeline_view.zig");
 const viewer_edit = @import("ui/viewer_edit.zig");
+const form = @import("ui/form.zig");
 const draw = @import("draw.zig");
 const app_mod = @import("app.zig");
 const accessibility = @import("accessibility.zig");
@@ -310,6 +311,7 @@ fn runEditor(args: []const [:0]const u8, capture: bool, smoke: bool) !u8 {
             }
             _ = s.SDL_SetRenderScale(surface.renderer, canvas.density, canvas.density);
             const draw_start = s.SDL_GetTicksNS();
+            app.syncTextField();
             draw.draw(&app, canvas);
             const present_start = s.SDL_GetTicksNS();
             _ = s.SDL_RenderPresent(surface.renderer);
@@ -369,7 +371,11 @@ fn renderOnce(app: *App, surface: backend.Surface, canvas: *backend.Canvas, dens
     app.width = @intFromFloat(@as(f32, @floatFromInt(pw)) / density);
     app.height = @intFromFloat(@as(f32, @floatFromInt(ph)) / density);
     if (app.currentProject()) |p| {
-        var pending = p.media.len;
+        // Text isn't read from a file, so only files are waited for.
+        var pending: usize = 0;
+        for (p.media) |m| {
+            if (m.text == null) pending += 1;
+        }
         while (pending > 0) {
             var event: s.SDL_Event = undefined;
             if (!s.SDL_WaitEventTimeout(&event, 10_000)) return error.MediaTimeout;
@@ -392,6 +398,7 @@ fn renderOnce(app: *App, surface: backend.Surface, canvas: *backend.Canvas, dens
     _ = s.SDL_SetRenderScale(surface.renderer, density, density);
     _ = app.bin.advance(draw.binRect(app), 0, true);
     _ = app.recent_list.advance(draw.recentRect(app), 0, true);
+    app.syncTextField();
     // Filmstrip thumbnails decode in the background: draw once to ask for them,
     // and wait for them before the frame that's kept.
     draw.draw(app, canvas.*);
@@ -431,11 +438,21 @@ fn actOn(app: *App, id: c_uint) void {
         ids.new_project => app.showDialog(.create),
         ids.open_project => app.showDialog(.open),
         ids.import => app.showDialog(.import),
+        ids.new_text => app.newText(),
+        ids.text_field => {
+            app.focus = .inspector;
+            app.text_focus = .field;
+        },
+        ids.text_size => {
+            app.focus = .inspector;
+            app.text_focus = .size;
+        },
         else => {
             const i = ids.index(id);
             switch (ids.group(id) orelse return) {
                 .control, .panel, .property => {},
                 .hide_panel => if (i < std.enums.values(Region).len) app.hidePanel(@fromBackingInt(@intCast(i))),
+                .text_color => if (i < app_mod.text_colors.len) app.setTextColor(app_mod.text_colors[i].rgb),
                 .export_panel => export_panel.act(app, i),
                 .settings => settings_window.act(app, i),
                 .menu_item => if (i < app.menu.labels.len) app.chooseMenu(i),
@@ -529,6 +546,12 @@ fn key(app: *App, code: s.SDL_Keycode, mods: u16) bool {
         app.keyboard_focus = true;
         return true;
     }
+    // A text clip's words or size have the keyboard while they're edited;
+    // keys they don't use go on to the shortcuts.
+    if (app.text_focus != null and textKey(app, code, mods)) {
+        app.keyboard_focus = true;
+        return true;
+    }
     // Shortcuts people can change come first; see keymap.zig.
     if (app.settings.keymap.action(keymap.Binding.of(code, mods))) |action| {
         if (runAction(app, action)) {
@@ -601,10 +624,12 @@ fn runAction(app: *App, action: keymap.Action) bool {
         .undo, .redo => {
             const doc = &app.doc.?;
             const redo = action == .redo;
+            app.endTextEditing();
             const changed = (if (redo) doc.redo() else doc.undo()) catch false;
             if (changed) app.projectChanged() else app.say(false, "Nothing to {s}", .{if (redo) "redo" else "undo"});
         },
         .cut => app.split(),
+        .new_text => app.newText(),
         // Delete acts on the timeline's selection, where the selection shows.
         .delete => {
             if (app.focus != .timeline and app.focus != .viewer) return false;
@@ -628,6 +653,90 @@ fn runAction(app: *App, action: keymap.Action) bool {
         .panels_menu => activateControl(app, .panels),
     }
     return true;
+}
+
+/// Keys for a text clip's words, or its size. Enter starts a new line in the
+/// words, Tab moves between them, and Escape stops editing. Keys typed as
+/// text stay here; only keys with Ctrl, Alt, or Command go on to shortcuts.
+fn textKey(app: *App, code: s.SDL_Keycode, mods: u16) bool {
+    const shift = mods & s.SDL_KMOD_SHIFT != 0;
+    const plain = mods & (s.SDL_KMOD_CTRL | s.SDL_KMOD_ALT | s.SDL_KMOD_GUI) == 0;
+    switch (code) {
+        s.SDLK_ESCAPE => {
+            app.endTextEditing();
+            return true;
+        },
+        s.SDLK_TAB => {
+            if (app.text_focus == .size) app.text_size.commit();
+            app.text_focus = if (app.text_focus == .field) .size else .field;
+            app.applyText();
+            return true;
+        },
+        else => {},
+    }
+    if (app.text_focus == .size) {
+        switch (form.numberKey(&app.text_size, code, mods)) {
+            .changed => app.applyText(),
+            .ignored => return plain,
+            else => {},
+        }
+        return true;
+    }
+    const field = &app.text_field;
+    switch (code) {
+        s.SDLK_RETURN, s.SDLK_KP_ENTER => {
+            field.insert("\n") catch {};
+            app.applyText();
+            return true;
+        },
+        s.SDLK_UP, s.SDLK_DOWN => {
+            const surface = app.surface orelse return true;
+            field.vertical(surface.canvas(), draw.textFieldRect(app, draw.Inspector.clip_details).w, code == s.SDLK_DOWN, shift);
+            return true;
+        },
+        else => {},
+    }
+    switch (form.inputKey(field, code, mods)) {
+        .changed => app.applyText(),
+        .ignored => return plain,
+        else => {},
+    }
+    return true;
+}
+
+/// A press on a text clip's controls in the Inspector. Returns whether it was on one.
+fn pressText(app: *App, x: i32, y: i32, clicks: u8) bool {
+    if (app.selectedText() == null or !draw.inspectorView(app).contains(x, y)) return false;
+    const entries = draw.Inspector.clip_details;
+    const field = draw.textFieldRect(app, entries);
+    if (field.contains(x, y)) {
+        if (app.text_focus == .size) app.text_size.commit();
+        app.text_focus = .field;
+        app.focus = .inspector;
+        const surface = app.surface orelse return true;
+        if (clicks >= 2) {
+            app.text_field.placeMultiline(surface.canvas(), field, x, y, false);
+            app.text_field.selectWord();
+        } else {
+            app.text_field.placeMultiline(surface.canvas(), field, x, y, s.SDL_GetModState() & s.SDL_KMOD_SHIFT != 0);
+        }
+        return true;
+    }
+    const size = draw.textSizeRect(app, entries);
+    if (size.contains(x, y)) {
+        app.text_focus = .size;
+        app.focus = .inspector;
+        for ([_]bool{ true, false }) |up| if (ui.NumberField.stepRect(size, up).contains(x, y)) {
+            app.text_size.adjust(up);
+            app.applyText();
+        };
+        return true;
+    }
+    for (app_mod.text_colors, 0..) |color, i| if (draw.swatchRect(app, entries, i).contains(x, y)) {
+        app.setTextColor(color.rgb);
+        return true;
+    };
+    return false;
 }
 
 fn keyInProject(app: *App, code: s.SDL_Keycode, shift: bool) bool {
@@ -716,6 +825,25 @@ fn press(app: *App, x: i32, y: i32, clicks: u8) void {
         app.keyboard_focus = false;
     }
     if (app.hideButtonAt(x, y)) |region| return app.hidePanel(region);
+    if (pressText(app, x, y, clicks)) return;
+    // Pressing anywhere else stops editing text.
+    app.endTextEditing();
+    // Double-clicking text in the viewer edits its words.
+    if (clicks >= 2) if (viewer_edit.pictureAt(app, x, y)) |ref| {
+        const t = app.timeline().?;
+        const media = t.tracks.items[ref.track].clips.items[ref.clip].media;
+        if (app.currentProject().?.media[media].text != null) {
+            app.selection = .{ .track = ref.track, .clip = ref.clip };
+            if (!app.shown(.inspector)) app.showPanel(.inspector);
+            app.focus = .inspector;
+            app.loadTextField();
+            app.text_focus = .field;
+            app.text_field.selectAll();
+            app.inspector_scroll = 0;
+            return;
+        }
+    };
+    if (draw.newTextRect(app).contains(x, y)) return app.newText();
     if (draw.importRect(app).contains(x, y)) {
         app.showDialog(.import);
         return;
@@ -897,7 +1025,7 @@ fn pointerShape(app: *const App) @import("ui/cursors.zig").Shape {
     if (app.menuOpen()) return .default;
     if (controlAt(app, x, y) != null) return .pointer;
     if (app.doc == null) return .default;
-    if (draw.importRect(app).contains(x, y) or app.hover_expand != null) return .pointer;
+    if (draw.importRect(app).contains(x, y) or draw.newTextRect(app).contains(x, y) or app.hover_expand != null) return .pointer;
     if (app.selectedClipKind() != null) {
         var info = draw.Inspector{};
         info.fill(app);
@@ -1130,7 +1258,15 @@ fn handle(app: *App, event: *s.SDL_Event) bool {
             const typed = std.mem.span(event.text.text);
             if (app.settings_window.wantsText()) {
                 settings_window.text(app, typed);
-            } else if (app.export_panel.wantsText()) export_panel.text(app, typed) else return false;
+            } else if (app.export_panel.wantsText()) {
+                export_panel.text(app, typed);
+            } else if (app.text_focus) |control| {
+                switch (control) {
+                    .field => app.text_field.insert(typed) catch {},
+                    .size => app.text_size.insert(typed),
+                }
+                if (control == .field) app.applyText();
+            } else return false;
             return true;
         },
         s.SDL_EVENT_MOUSE_BUTTON_DOWN => if (s.SDL_ConvertEventToRenderCoordinates(renderer, event)) {
@@ -1223,7 +1359,7 @@ fn handle(app: *App, event: *s.SDL_Event) bool {
 /// Turns the system's text input on while a text field has the keyboard, so
 /// typing arrives as text, and off otherwise, so keys stay shortcuts.
 fn syncTextInput(app: *App) void {
-    const typing = app.settings_window.wantsText() or app.export_panel.wantsText();
+    const typing = app.settings_window.wantsText() or app.export_panel.wantsText() or app.text_focus != null;
     if (typing != s.SDL_TextInputActive(app.window.?)) {
         if (typing) _ = s.SDL_StartTextInput(app.window.?) else _ = s.SDL_StopTextInput(app.window.?);
     }
@@ -1259,6 +1395,7 @@ test {
     _ = @import("media/stream.zig");
     _ = @import("render/compose.zig");
     _ = @import("render/place.zig");
+    _ = @import("render/text.zig");
     _ = @import("project/document.zig");
     _ = @import("project/recent.zig");
     _ = @import("media/filmstrip.zig");

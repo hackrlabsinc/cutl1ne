@@ -18,9 +18,31 @@ pub const definitions = @embedFile("cutl1ne.d.luau");
 pub const Media = struct {
     /// The name the project uses for this file, such as `intro`.
     name: []u8,
-    /// Absolute path, resolved against the project folder.
+    /// Absolute path, resolved against the project folder; empty for text.
     path: []u8,
+    /// Words the project sets itself, in place of a file.
+    text: ?Text = null,
+
+    /// What people call it: text media by its first line, files by name.
+    pub fn label(self: Media) []const u8 {
+        const text = self.text orelse return self.name;
+        const line = text.content[0 .. std.mem.indexOfScalar(u8, text.content, '\n') orelse text.content.len];
+        return if (std.mem.trim(u8, line, " ").len == 0) self.name else line;
+    }
 };
+
+/// Words shown as a picture: in Inter, centered line by line, `size` pixels
+/// tall in the project's frame, in `color`.
+pub const Text = struct {
+    content: []u8,
+    size: f32 = default_text_size,
+    color: u24 = 0xffffff,
+
+    pub const min_size = 4;
+    pub const max_size = 2000;
+};
+
+pub const default_text_size = 96;
 
 pub const VideoCodec = enum { h264, hevc, av1, vp9, prores };
 pub const AudioCodec = enum { aac, opus, flac, mp3 };
@@ -49,6 +71,7 @@ pub const Project = struct {
         for (self.media) |m| {
             self.allocator.free(m.name);
             self.allocator.free(m.path);
+            if (m.text) |text| self.allocator.free(text.content);
         }
         self.allocator.free(self.media);
         self.allocator.free(self.name);
@@ -136,12 +159,57 @@ fn projectFunction(L: ?*c.lua_State) callconv(.c) c_int {
         c.lua_pushnil(L);
         while (c.lua_next(L, -2) != 0) {
             if (c.lua_type(L, -2) != c.LUA_TSTRING) return fail(L, "media names must be strings", .{});
-            if (c.lua_type(L, -1) != c.LUA_TSTRING) return fail(L, "media.%s must be a file path string", .{c.lua_tolstring(L, -2, null)});
+            const key = c.lua_tolstring(L, -2, null);
+            if (c.lua_type(L, -1) == c.LUA_TTABLE) {
+                if (checkText(L, key) != 0) return 0;
+            } else if (c.lua_type(L, -1) != c.LUA_TSTRING) return fail(L, "media.%s must be a file path string, or text such as { text = \"Title\" }", .{key});
             c.lua_settop(L, -2);
         }
     }
     c.lua_settop(L, 1);
     return 1;
+}
+
+/// Checks text media at the top of the stack: `text`, and optionally `size`
+/// and `color`. Returns nonzero after raising an error.
+fn checkText(L: ?*c.lua_State, key: [*c]const u8) c_int {
+    _ = c.lua_getfield(L, -1, "text");
+    if (c.lua_type(L, -1) != c.LUA_TSTRING) return fail(L, "media.%s.text must be a string", .{key});
+    c.lua_settop(L, -2);
+    _ = c.lua_getfield(L, -1, "size");
+    if (c.lua_type(L, -1) != c.LUA_TNIL) {
+        const n = c.lua_tonumberx(L, -1, null);
+        if (c.lua_type(L, -1) != c.LUA_TNUMBER or !(n >= Text.min_size and n <= Text.max_size)) return fail(L, "media.%s.size must be a number of pixels from 4 to 2000", .{key});
+    }
+    c.lua_settop(L, -2);
+    _ = c.lua_getfield(L, -1, "color");
+    if (c.lua_type(L, -1) != c.LUA_TNIL) {
+        const text = if (c.lua_type(L, -1) == c.LUA_TSTRING) std.mem.span(c.lua_tolstring(L, -1, null)) else "";
+        if (parseColor(text) == null) return fail(L, "media.%s.color must be a color such as \"#ffcc00\"", .{key});
+    }
+    c.lua_settop(L, -2);
+    return 0;
+}
+
+/// Reads a color written as "#rrggbb".
+pub fn parseColor(text: []const u8) ?u24 {
+    if (text.len != 7 or text[0] != '#') return null;
+    return std.fmt.parseInt(u24, text[1..], 16) catch null;
+}
+
+/// Reads text media at the top of the stack, already checked. The caller frees `content`.
+fn readText(allocator: std.mem.Allocator, L: *c.lua_State) !Text {
+    _ = c.lua_getfield(L, -1, "text");
+    const content = try allocator.dupe(u8, std.mem.span(c.lua_tolstring(L, -1, null)));
+    c.lua_settop(L, -2);
+    var text = Text{ .content = content };
+    _ = c.lua_getfield(L, -1, "size");
+    if (c.lua_type(L, -1) == c.LUA_TNUMBER) text.size = @floatCast(c.lua_tonumberx(L, -1, null));
+    c.lua_settop(L, -2);
+    _ = c.lua_getfield(L, -1, "color");
+    if (c.lua_type(L, -1) == c.LUA_TSTRING) text.color = parseColor(std.mem.span(c.lua_tolstring(L, -1, null))) orelse text.color;
+    c.lua_settop(L, -2);
+    return text;
 }
 
 /// Raises an error located at the script line that called the builtin.
@@ -242,6 +310,15 @@ fn read(allocator: std.mem.Allocator, L: *c.lua_State, chunk: []const u8, dir: [
         c.lua_pushnil(L);
         while (c.lua_next(L, -2) != 0) {
             const key = std.mem.span(c.lua_tolstring(L, -2, null));
+            if (c.lua_type(L, -1) == c.LUA_TTABLE) {
+                const text = try readText(allocator, L);
+                errdefer allocator.free(text.content);
+                const path = try allocator.dupe(u8, "");
+                errdefer allocator.free(path);
+                try media.append(allocator, .{ .name = try allocator.dupe(u8, key), .path = path, .text = text });
+                c.lua_settop(L, -2);
+                continue;
+            }
             const value = std.mem.span(c.lua_tolstring(L, -1, null));
             const path = if (std.fs.path.isAbsolute(value)) try allocator.dupe(u8, value) else try std.fs.path.join(allocator, &.{ dir, value });
             errdefer allocator.free(path);
@@ -564,7 +641,9 @@ test "a project evaluates with functions and resolves media against its folder" 
 }
 
 test "mistakes report the file and line" {
-    try expectFailure("return cutl1ne.project({ width = 1920, height = 1080, fps = 24,\n media = { intro = 3 } })", "interview.c1:1: media.intro must be a file path string");
+    try expectFailure("return cutl1ne.project({ width = 1920, height = 1080, fps = 24,\n media = { intro = 3 } })", "interview.c1:1: media.intro must be a file path string, or text such as { text = \"Title\" }");
+    try expectFailure("return cutl1ne.project({ width = 1, height = 1, fps = 24, media = { t = { text = \"Hi\", size = 1 } } })", "interview.c1:1: media.t.size must be a number of pixels from 4 to 2000");
+    try expectFailure("return cutl1ne.project({ width = 1, height = 1, fps = 24, media = { t = { text = \"Hi\", color = \"red\" } } })", "interview.c1:1: media.t.color must be a color such as \"#ffcc00\"");
     try expectFailure("local x = \nreturn 1", "interview.c1:2:");
     try expectFailure("return 5", "must end with `return cutl1ne.project");
     try expectFailure("error('no footage yet')", "interview.c1:1: no footage yet");
@@ -580,7 +659,7 @@ test "the sandbox blocks file access and stops runaway scripts" {
 test "timelines and export settings are read with precise error paths" {
     const source =
         \\return cutl1ne.project({ width = 1920, height = 1080, fps = 24,
-        \\  media = { intro = "intro.mp4", tone = "tone.wav" },
+        \\  media = { intro = "intro.mp4", tone = "tone.wav", title = { text = "Hello\nthere", size = 64, color = "#ffcc00" } },
         \\  timeline = {
         \\    video = { { speed = 2, height = 90, clips = { { media = "intro", at = "1s", from = "00:00:00:12", to = 3 } } } },
         \\    audio = { { clips = { { media = "tone", at = 0, from = "0s", to = "10s" } } }, { clips = {} } },
@@ -601,6 +680,10 @@ test "timelines and export settings are read with precise error paths" {
     try std.testing.expectEqual(model.Clip{ .media = 0, .at = 24, .from = 12, .to = 72, .speed = 2 }, tracks[0].clips.items[0]);
     try std.testing.expect(tracks[1].kind == .audio and tracks[1].clips.items[0].to == 240 and tracks[2].clips.items.len == 0);
     try std.testing.expect(p.output.video == .av1 and p.output.audio == .opus and p.output.quality == 30);
+    // Text media has no file, and keeps its words, size, and color.
+    const title = p.media[p.mediaIndex("title").?];
+    try std.testing.expect(title.path.len == 0 and title.text.?.size == 64 and title.text.?.color == 0xffcc00);
+    try std.testing.expectEqualStrings("Hello\nthere", title.text.?.content);
 
     try expectFailure("return cutl1ne.project({ width = 1, height = 1, fps = 24, timeline = { video = { { clips = { { media = \"missing\", at = 0, from = 0, to = 1 } } } } } })", "timeline.video[1].clips[1].media names \"missing\"");
     try expectFailure("return cutl1ne.project({ width = 1, height = 1, fps = 24, media = { a = \"a\" }, timeline = { audio = { { clips = { { media = \"a\", at = 0, from = \"soon\", to = 1 } } } } } })", "timeline.audio[1].clips[1].from must be a time");

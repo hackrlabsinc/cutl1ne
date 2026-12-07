@@ -76,12 +76,14 @@ pub fn placementOf(a: *const App, ref: ClipRef) ?Placement {
     if (track.kind != .video or ref.clip >= track.clips.items.len) return null;
     const clip = &track.clips.items[ref.clip];
     if (a.playhead < clip.at or a.playhead >= clip.end()) return null;
-    const file = a.library.byPath(p.media[clip.media].path) orelse return null;
-    if (file.state != .ready or file.info.has_video == 0) return null;
     const at: f64 = @floatFromInt(track.sourceFrame(ref.clip, a.playhead));
     const frame = [2]f32{ @floatFromInt(p.width), @floatFromInt(p.height) };
+    // Text is as big as its size says; pictures fit the frame.
+    if (p.media[clip.media].text) |words| return Placement.ofClip(frame, App.textSize(words) orelse return null, clip, at);
+    const file = a.library.byPath(p.media[clip.media].path) orelse return null;
+    if (file.state != .ready or file.info.has_video == 0) return null;
     const source = [2]f32{ @floatFromInt(file.info.width), @floatFromInt(file.info.height) };
-    return Placement.ofClip(frame, source, clip, at);
+    return Placement.ofClip(frame, Placement.fitted(frame, source), clip, at);
 }
 
 /// The selected clip, when it's a video clip showing at the playhead.

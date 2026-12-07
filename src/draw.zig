@@ -13,6 +13,7 @@ const tv = @import("ui/timeline_view.zig");
 const shortcut = @import("shortcut.zig");
 const export_panel = @import("ui/export_panel.zig");
 const scrollbars = @import("ui/scrollbars.zig");
+const form = @import("ui/form.zig");
 const viewer_edit = @import("ui/viewer_edit.zig");
 const keymap = @import("keymap.zig");
 const settings_window = @import("ui/settings_window.zig");
@@ -84,6 +85,12 @@ pub fn binRect(a: *const App) Rect {
     const r = a.view_layout().media;
     return .{ .x = r.x + 4, .y = r.y + 40, .w = r.w - 8, .h = r.h - 44 };
 }
+/// The button making a text clip, before Import.
+pub fn newTextRect(a: *const App) Rect {
+    const import = importRect(a);
+    return .{ .x = import.x - 8 - 76, .y = import.y, .w = 76, .h = import.h };
+}
+
 pub fn importRect(a: *const App) Rect {
     const r = a.view_layout().media;
     // Clear of the Hide button at the right of the title row.
@@ -117,7 +124,7 @@ pub fn inspectorContent(a: *const App) i32 {
         return detailsHeight(info.count);
     };
     const properties: i32 = @intCast(model.Property.of(kind).len);
-    return detailsHeight(Inspector.clip_details) + 32 + speed_rows_height + 70 + properties * 56 - 20;
+    return detailsHeight(Inspector.clip_details) + 32 + textSectionHeight(a) + speed_rows_height + 70 + properties * 56 - 20;
 }
 
 fn detailsHeight(count: usize) i32 {
@@ -138,12 +145,56 @@ pub fn revealProperty(a: *App) void {
     a.inspector_bar.show();
 }
 
+/// Where the Inspector's sections start below a clip's `entries` details.
+fn sectionsTop(a: *const App, entries: usize) i32 {
+    return inspectorTop(a) + 32 + @as(i32, @intCast(entries)) * 30 + 40;
+}
+
+/// A text clip's words, below its details.
+pub fn textFieldRect(a: *const App, entries: usize) Rect {
+    const r = a.view_layout().inspector;
+    return .{ .x = r.x + 14, .y = sectionsTop(a, entries), .w = r.w - 28, .h = 92 };
+}
+
+/// A text clip's size, below its words.
+pub fn textSizeRect(a: *const App, entries: usize) Rect {
+    const field = textFieldRect(a, entries);
+    return .{ .x = field.x + 72, .y = field.y + field.h + 14, .w = @min(160, field.w - 72), .h = 32 };
+}
+
+const swatch = 24;
+const swatch_gap = 6;
+
+fn swatchesPerRow(a: *const App) usize {
+    const w = a.view_layout().inspector.w - 28 - 72;
+    return @max(1, @as(usize, @intCast(@max(0, @divTrunc(w + swatch_gap, swatch + swatch_gap)))));
+}
+
+/// Text color `i`'s swatch, beside "Color".
+pub fn swatchRect(a: *const App, entries: usize, i: usize) Rect {
+    const size = textSizeRect(a, entries);
+    const per_row = swatchesPerRow(a);
+    return .{
+        .x = size.x + @as(i32, @intCast(i % per_row)) * (swatch + swatch_gap),
+        .y = size.y + size.h + 16 + @as(i32, @intCast(i / per_row)) * (swatch + swatch_gap),
+        .w = swatch,
+        .h = swatch,
+    };
+}
+
+/// How much room a text clip's section takes, or 0 for other clips.
+fn textSectionHeight(a: *const App) i32 {
+    if (a.selectedText() == null) return 0;
+    const rows: i32 = @intCast((app_mod.text_colors.len + swatchesPerRow(a) - 1) / swatchesPerRow(a));
+    return 92 + 14 + 32 + 16 + rows * (swatch + swatch_gap) + 56;
+}
+
 /// The Inspector's speed buttons for the selected clip, below its `entries` details.
 pub fn speedRect(a: *const App, entries: usize, i: usize) Rect {
     const r = a.view_layout().inspector;
     const per_row = 5;
     const w = @divTrunc(r.w - 28 - (per_row - 1) * 6, per_row);
-    const top = inspectorTop(a) + 32 + @as(i32, @intCast(entries)) * 30 + 40;
+    const top = sectionsTop(a, entries) + textSectionHeight(a);
     return .{ .x = r.x + 14 + @as(i32, @intCast(i % per_row)) * (w + 6), .y = top + @as(i32, @intCast(i / per_row)) * 38, .w = w, .h = 32 };
 }
 
@@ -348,6 +399,7 @@ fn drawHeader(a: *const App, c: Canvas) void {
 fn drawMedia(a: *const App, c: Canvas) void {
     const t = a.theme;
     const p = a.currentProject() orelse return;
+    (ui.Button{ .label = "Text", .icon = ui.Icon.lucide.type, .secondary = true }).draw(c, newTextRect(a), t, false);
     (ui.Button{ .label = "Import", .down = false }).draw(c, importRect(a), t, false);
     const body = binRect(a);
     if (p.media.len == 0) {
@@ -363,6 +415,16 @@ fn drawMedia(a: *const App, c: Canvas) void {
         a.bin.drawRow(list, row, t, a.bin.selected == i, a.keyboard_focus and a.focus == .media, a.hover_clip == i);
         const thumb = Rect{ .x = row.x + 12, .y = row.y + 8, .w = 72, .h = 40 };
         list.rounded(thumb, 4, 0x000000);
+        if (m.text) |words| {
+            // Text shows a letter in its color.
+            list.centerSized(thumb, "Aa", if (words.color == 0x000000) 0x8c8c8c else words.color, 15);
+            const text_x = thumb.x + thumb.w + 12;
+            const row_text = list.clipTo(.{ .x = text_x, .y = row.y, .w = row.x + row.w - text_x - 8, .h = row.h });
+            defer row_text.unclip(list);
+            row_text.text(text_x, row.y + 8, m.label(), t.ink);
+            row_text.typeAt(text_x, row.y + 29, "Text", t.muted, 12, false);
+            continue;
+        }
         const clip = a.library.byPath(m.path);
         if (clip) |info| {
             if (info.poster) |texture| list.image(texture, layout.fitInside(thumb, info.info.poster_width, info.info.poster_height)) else if (info.state == .ready and info.info.has_video == 0) list.centerSized(thumb, "Audio", 0x8c8c8c, 11);
@@ -484,7 +546,7 @@ pub const Inspector = struct {
                 var b: [16]u8 = undefined;
                 self.mode = .clip;
                 self.speed = clip.speed;
-                self.title = p.media[clip.media].name;
+                self.title = p.media[clip.media].label();
                 self.add("Track", "{s}", .{name});
                 self.add("Starts", "{s}", .{model.formatTime(&b, clip.at, p.rate)});
                 self.add("Length", "{s}", .{model.formatTime(&b, clip.length(), p.rate)});
@@ -502,7 +564,13 @@ pub const Inspector = struct {
         if (index >= p.media.len) return;
         const m = p.media[index];
         self.mode = .media;
-        self.title = m.name;
+        self.title = m.label();
+        if (m.text) |words| {
+            self.subtitle = "Text";
+            self.add("Size", "{d} px", .{words.size});
+            self.add("Color", "#{x:0>6}", .{words.color});
+            return;
+        }
         const clip = a.library.byPath(m.path) orelse return;
         if (clip.state != .ready) {
             self.subtitle = if (clip.state == .reading) "Reading…" else "Can't read this file";
@@ -555,8 +623,33 @@ fn drawInspectorContent(a: *const App, c: Canvas, info: Inspector) void {
     if (info.subtitle.len > 0) c.text(body.x, body.y + 30, info.subtitle, if (std.mem.eql(u8, info.subtitle, "Can't read this file")) t.error_ink else t.muted);
     (ui.PropertyList{ .entries = info.entries[0..info.count] }).draw(c, .{ .x = body.x, .y = body.y + 32, .w = body.w, .h = body.h - 32 }, t);
     if (info.mode != .clip) return;
+    drawTextSection(a, c, info);
     drawClipSpeeds(a, c, info);
     drawClipProperties(a, c, info.count);
+}
+
+/// A text clip's words, size, and color.
+fn drawTextSection(a: *const App, c: Canvas, info: Inspector) void {
+    const t = a.theme;
+    _ = a.selectedText() orelse return;
+    const field = textFieldRect(a, info.count);
+    c.text(field.x, field.y - 28, "Text", t.muted);
+    const keyboard = a.focus == .inspector;
+    if (keyboard and a.text_focus == .field) form.focusRing(c, field, 8, t);
+    a.text_field.draw(c, field, t, keyboard and a.text_focus == .field);
+    const size = textSizeRect(a, info.count);
+    c.text(field.x, size.y + 7, "Size", t.ink);
+    a.text_size.draw(c, size, t, keyboard and a.text_focus == .size);
+    const first = swatchRect(a, info.count, 0);
+    c.text(field.x, first.y + 2, "Color", t.ink);
+    const current = a.selectedText().?.text.color;
+    for (app_mod.text_colors, 0..) |color, i| {
+        const r = swatchRect(a, info.count, i);
+        // The chosen color has a ring around it.
+        if (color.rgb == current) c.rounded(.{ .x = r.x - 3, .y = r.y - 3, .w = r.w + 6, .h = r.h + 6 }, 8, t.ink);
+        c.rounded(.{ .x = r.x - 1, .y = r.y - 1, .w = r.w + 2, .h = r.h + 2 }, 7, t.panel);
+        c.rounded(r, 6, color.rgb);
+    }
 }
 
 /// The selected clip's speeds, as buttons. Speeds that would run into the next
@@ -604,7 +697,7 @@ fn drawClipProperties(a: *const App, c: Canvas, entries: usize) void {
 /// `entries` details.
 pub fn propertySliderRect(a: *const App, entries: usize, i: usize) Rect {
     const r = a.view_layout().inspector;
-    const top = inspectorTop(a) + 32 + @as(i32, @intCast(entries)) * 30 + 40 + speed_rows_height + 70;
+    const top = sectionsTop(a, entries) + textSectionHeight(a) + speed_rows_height + 70;
     return .{ .x = r.x + 4, .y = top + @as(i32, @intCast(i)) * 56, .w = r.w - 8, .h = 28 };
 }
 
@@ -673,9 +766,9 @@ fn drawTimeline(a: *const App, c: Canvas) void {
             // A clip at another speed says so after its name.
             var name_buffer: [300]u8 = undefined;
             const name = if (clip.speed != 1)
-                std.fmt.bufPrint(&name_buffer, "{s} · {d}×", .{ p.media[clip.media].name, @round(clip.speed * 100) / 100 }) catch p.media[clip.media].name
+                std.fmt.bufPrint(&name_buffer, "{s} · {d}×", .{ p.media[clip.media].label(), @round(clip.speed * 100) / 100 }) catch p.media[clip.media].label()
             else
-                p.media[clip.media].name;
+                p.media[clip.media].label();
             const file = a.library.byPath(p.media[clip.media].path);
             const strip = track.kind == .video and cr.h >= 24 and file != null and file.?.info.has_video != 0;
             if (strip) {

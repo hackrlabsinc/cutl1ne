@@ -185,6 +185,7 @@ pub const Action = enum {
     new_project,
     open_project,
     import,
+    new_text,
     export_panel,
     edit_as_code,
     settings,
@@ -214,6 +215,7 @@ pub const Action = enum {
             .new_project => "New project",
             .open_project => "Open project",
             .import => "Import files",
+            .new_text => "New text",
             .export_panel => "Export",
             .edit_as_code => "Edit as code",
             .settings => "Settings",
@@ -242,7 +244,7 @@ pub const Action = enum {
 
     pub fn group(self: Action) Group {
         return switch (self) {
-            .new_project, .open_project, .import, .export_panel, .edit_as_code, .settings => .project,
+            .new_project, .open_project, .import, .new_text, .export_panel, .edit_as_code, .settings => .project,
             .undo, .redo, .cut, .delete => .editing,
             .play_pause, .play_backward, .pause, .play_forward, .jump_back, .jump_forward => .playback,
             .clip_slower, .clip_faster, .zoom_in, .zoom_out => .timeline,
@@ -264,6 +266,7 @@ pub const Action = enum {
             .new_project => .{ k.primary(s.SDLK_N), null },
             .open_project => .{ k.primary(s.SDLK_O), null },
             .import => .{ k.primary(s.SDLK_I), null },
+            .new_text => .{ k.primary(s.SDLK_T), null },
             .export_panel => .{ k.primary(s.SDLK_E), null },
             .edit_as_code => .{ .{ .key = s.SDLK_E, .primary = true, .shift = true }, null },
             .settings => .{ k.primary(s.SDLK_COMMA), null },

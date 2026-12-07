@@ -76,7 +76,7 @@ Running `cutl1ne` with no arguments shows a window to create or open a project. 
 A project returns `cutl1ne.project { ... }` with:
 
 - `name`, `width`, `height`, and `fps`, which is a number or a string such as `"30000/1001"`.
-- `media`: names for files, relative to the project folder. Importing moves each file into an `assets` folder beside the project file, so the project keeps its media with it; a file whose name is taken there gets a number, such as `Interview 2.mov`.
+- `media`: names for files, relative to the project folder. Importing moves each file into an `assets` folder beside the project file, so the project keeps its media with it; a file whose name is taken there gets a number, such as `Interview 2.mov`. Text is media too, written as `{ text = "Title", size = 96, color = "#ffffff" }`: its words, with `\n` between lines, its size in pixels from 4 to 2000, and its color. Text is set in Inter, each line centered.
 - `timeline`: `video` and `audio` lists of tracks. Each track has `clips`, and optionally `height` and `expanded`. A clip has `media`, `at`, `from`, and `to`, and optionally `speed`, from 0.1 to 16: 2 plays twice as fast and half as long. Times are timecodes (`"00:01:02:12"`), durations such as `"1m30s"`, `"2.5s"`, or `"48f"`, or numbers of seconds.
 - Clip properties, optionally. Audio clips have `volume`, from 0 to 2. Video clips have:
   - `opacity`, from 0 to 1.
@@ -111,6 +111,7 @@ On macOS, use Command (⌘) in place of Ctrl for the shortcuts below, except Ctr
 | Speed | Shift+[ and Shift+] slow down or speed up the selected clip, or choose a speed in the Inspector. A clip keeps its start, and can't grow into the next clip. Audio keeps its pitch |
 | Clip properties | The arrow beside a track's name shows a lane for each property of its clips: volume, or opacity, position, scale, rotation, brightness, contrast, and saturation. Where a picture is see-through, smaller than the frame, or moved off its edge, the tracks under it show. Click a lane to add a point, drag points to change them, and double-click or right-click a point to remove it. The Inspector's sliders set the selected clip's properties at the playhead; with the Inspector focused, ↑ and ↓ choose a property and ← and → change it |
 | Edit in the viewer | Click a clip's picture in the Viewer to select it, and drag it to move it; its center snaps to the frame's. Drag a corner to scale it, or the handle above it to turn it. Hold Shift to move along one axis, or to turn in steps of 15°. Like the Inspector's sliders, this changes the whole clip, or sets a point at the playhead on a property that has points |
+| Text | Click **Text** in Media, or press Ctrl+T, to add a text clip at the playhead. The Inspector edits its words, size, and color, and the Viewer shows each change as you type; double-click text in the Viewer to start editing its words. Like other pictures, text can be moved, scaled, turned, and faded over time |
 | Zoom | Ctrl+scroll, or + and − |
 | Export | The Export button, or Ctrl+E, opens the Export panel; see below |
 | Edit as code | The code button, or Ctrl+Shift+E |

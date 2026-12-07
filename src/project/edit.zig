@@ -75,13 +75,11 @@ fn append(allocator: std.mem.Allocator, source: []const u8, table: c.CutTable, e
     return std.mem.concat(allocator, u8, &.{ source[0..last_end], comma, source[last_end..line_end], text, source[line_end..] });
 }
 
-/// Adds `name = "path"` to the project's `media` table, creating the table when missing.
-pub fn addMedia(allocator: std.mem.Allocator, source: []const u8, name: []const u8, path: []const u8) Error![]u8 {
+/// Adds `name = value` to the project's `media` table, creating the table
+/// when missing. `value` is written as given, such as a quoted path.
+pub fn addMedia(allocator: std.mem.Allocator, source: []const u8, name: []const u8, value: []const u8) Error![]u8 {
     const field = try locate(source, "media");
-    var quoted: std.Io.Writer.Allocating = .init(allocator);
-    defer quoted.deinit();
-    quote(&quoted.writer, path) catch return error.OutOfMemory;
-    const entry = std.fmt.allocPrint(allocator, "{s} = {s}", .{ name, quoted.written() }) catch return error.OutOfMemory;
+    const entry = std.fmt.allocPrint(allocator, "{s} = {s}", .{ name, value }) catch return error.OutOfMemory;
     defer allocator.free(entry);
     if (field.present == 0) {
         const media = std.fmt.allocPrint(allocator, "media = {{\n{s}\t{s},\n{s}}}", .{ indentation(source, field.project.first), entry, indentation(source, field.project.first) }) catch return error.OutOfMemory;
@@ -170,27 +168,27 @@ const testing = std.testing;
 test "media entries append to multi-line, inline, and empty tables" {
     const a = testing.allocator;
     const multi = "return cutl1ne.project({\n\twidth = 1920, height = 1080, fps = 24,\n\tmedia = {\n\t\tintro = \"intro.mp4\", -- the cold open\n\t},\n})";
-    const out = try addMedia(a, multi, "b_roll", "media/street.mov");
+    const out = try addMedia(a, multi, "b_roll", "\"media/street.mov\"");
     defer a.free(out);
     try testing.expectEqualStrings("return cutl1ne.project({\n\twidth = 1920, height = 1080, fps = 24,\n\tmedia = {\n\t\tintro = \"intro.mp4\", -- the cold open\n\t\tb_roll = \"media/street.mov\",\n\t},\n})", out);
 
     const inline_table = "return cutl1ne.project({ width = 1, height = 1, fps = 24, media = { a = \"a.mov\" } })";
-    const out2 = try addMedia(a, inline_table, "b", "b \"quoted\".mov");
+    const out2 = try addMedia(a, inline_table, "b", "\"b \\\"quoted\\\".mov\"");
     defer a.free(out2);
     try testing.expectEqualStrings("return cutl1ne.project({ width = 1, height = 1, fps = 24, media = { a = \"a.mov\", b = \"b \\\"quoted\\\".mov\" } })", out2);
 
     const no_comma = "return cutl1ne.project({\n\tmedia = {\n\t\ta = \"a.mov\" -- first\n\t},\n})";
-    const out5 = try addMedia(a, no_comma, "b", "b.mov");
+    const out5 = try addMedia(a, no_comma, "b", "\"b.mov\"");
     defer a.free(out5);
     try testing.expectEqualStrings("return cutl1ne.project({\n\tmedia = {\n\t\ta = \"a.mov\", -- first\n\t\tb = \"b.mov\",\n\t},\n})", out5);
 
     const empty = "return cutl1ne.project({\n\twidth = 1,\n\tmedia = {},\n})";
-    const out3 = try addMedia(a, empty, "a", "a.mov");
+    const out3 = try addMedia(a, empty, "a", "\"a.mov\"");
     defer a.free(out3);
     try testing.expectEqualStrings("return cutl1ne.project({\n\twidth = 1,\n\tmedia = {\n\t\ta = \"a.mov\",\n\t},\n})", out3);
 
     const missing = "return cutl1ne.project({\n\twidth = 1,\n})";
-    const out4 = try addMedia(a, missing, "a", "a.mov");
+    const out4 = try addMedia(a, missing, "a", "\"a.mov\"");
     defer a.free(out4);
     try testing.expectEqualStrings("return cutl1ne.project({\n\twidth = 1,\n\tmedia = {\n\t\ta = \"a.mov\",\n\t},\n})", out4);
 }
@@ -198,9 +196,9 @@ test "media entries append to multi-line, inline, and empty tables" {
 test "generated fields are left alone and fields are replaced in place" {
     const a = testing.allocator;
     const generated = "local m = { a = \"a.mov\" }\nreturn cutl1ne.project({ width = 1, media = m })";
-    try testing.expectError(error.Generated, addMedia(a, generated, "b", "b.mov"));
-    try testing.expectError(error.ParseError, addMedia(a, "return cutl1ne.project({", "b", "b.mov"));
-    try testing.expectError(error.NoProject, addMedia(a, "return 5", "b", "b.mov"));
+    try testing.expectError(error.Generated, addMedia(a, generated, "b", "\"b.mov\""));
+    try testing.expectError(error.ParseError, addMedia(a, "return cutl1ne.project({", "b", "\"b.mov\""));
+    try testing.expectError(error.NoProject, addMedia(a, "return 5", "b", "\"b.mov\""));
     const src = "-- keep me\nreturn cutl1ne.project({\n\twidth = 1,\n\ttimeline = { video = {} }, -- edited by hand\n})";
     const out = try setField(a, src, "timeline", "{ audio = {} }");
     defer a.free(out);

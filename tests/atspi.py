@@ -294,6 +294,15 @@ wait(lambda: find(find(find(settings(), "Layouts"), "Layouts"), "Mine"), "the sa
 keys("Escape")
 wait(lambda: settings() is None, "Escape closes Settings again")
 
+# Text: New text adds a text clip, whose words and color the Inspector edits.
+act(find(panel("Media"), "New text"))
+words = wait(lambda: find(panel("Inspector"), "Text"), "a new text clip shows its words in the Inspector")
+assert words.getRole() == spi.ROLE_ENTRY and words.queryText().getText(0, -1) == "Title"
+wait(lambda: 'text = { text = "Title", size = 96, color = "#ffffff" }' in source(), "the text is saved in the media table")
+act(find(panel("Inspector"), "Yellow"))
+wait(lambda: 'color = "#ffd60a"' in source(), "choosing a color changes the text's color")
+wait(lambda: state(find(panel("Inspector"), "Yellow"), spi.STATE_CHECKED), "and shows it as chosen")
+
 # Panels: a panel's Hide button hides it, and the Panels menu shows it again.
 act(find(panel("Media"), "Hide Media"))
 wait(lambda: panel("Media") is None, "Hide Media hides the Media panel")
@@ -304,4 +313,4 @@ assert [(item.name, state(item, spi.STATE_CHECKED)) for item in panels_menu()] =
 act(find(panels_menu(), "Media"))
 wait(lambda: panel("Media") is not None and bin() is not None, "choosing Media brings it back")
 
-print("cutl1ne: imported files are read; Enter places video with linked audio and saves; arrows, Shift, ruler clicks and drags, and AT-SPI scrub; Space plays and pauses; S cuts; Delete, undo and redo; dragging resizes a track; Shift+] and the Inspector change a clip's speed; Edit as code opens the file and outside edits reload; Export writes a 3 s file; Settings saves the theme, a new shortcut that works at once, and a named layout; panels hide and show again")
+print("cutl1ne: imported files are read; Enter places video with linked audio and saves; arrows, Shift, ruler clicks and drags, and AT-SPI scrub; Space plays and pauses; S cuts; Delete, undo and redo; dragging resizes a track; Shift+] and the Inspector change a clip's speed; Edit as code opens the file and outside edits reload; Export writes a 3 s file; Settings saves the theme, a new shortcut that works at once, and a named layout; panels hide and show again; new text is saved and recolored")

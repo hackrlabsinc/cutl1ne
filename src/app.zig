@@ -6,6 +6,11 @@ const backend = @import("chezui-sdl");
 const s = backend.c;
 const layout = @import("layout.zig");
 const viewer_edit = @import("ui/viewer_edit.zig");
+const text_render = @import("render/text.zig");
+
+/// Measures text on the UI thread; see `App.textSize`.
+var ui_typesetter: text_render.Typesetter = .{};
+var text_sizes: std.AutoHashMapUnmanaged(u64, [2]f32) = .empty;
 const media = @import("media/library.zig");
 const model = @import("timeline/model.zig");
 const project = @import("project/project.zig");
@@ -167,6 +172,21 @@ pub const Edge = union(enum) {
 };
 
 /// Buttons and other click targets outside the panels' own content.
+/// The Inspector's controls for a text clip that take the keyboard.
+pub const TextControl = enum { field, size };
+
+/// The colors offered for text.
+pub const text_colors = [_]struct { name: [:0]const u8, rgb: u24 }{
+    .{ .name = "White", .rgb = 0xffffff },
+    .{ .name = "Black", .rgb = 0x000000 },
+    .{ .name = "Yellow", .rgb = 0xffd60a },
+    .{ .name = "Orange", .rgb = 0xff9f0a },
+    .{ .name = "Red", .rgb = 0xff453a },
+    .{ .name = "Green", .rgb = 0x30d158 },
+    .{ .name = "Blue", .rgb = 0x0a84ff },
+    .{ .name = "Purple", .rgb = 0xbf5af2 },
+};
+
 pub const Control = enum { settings, code, export_project, panels, play, play_backward, jump_back, jump_forward, speed, add_video, add_audio, new_project, open_project };
 
 pub const Events = struct {
@@ -228,6 +248,12 @@ pub const App = struct {
     hover_expand: ?usize = null,
     /// The button adding a track under the pointer.
     hover_add: ?model.Kind = null,
+    /// The selected text clip's words and size as the Inspector edits them,
+    /// which text media they're from, and which of them has the keyboard.
+    text_field: ui.Textarea(4096) = .{},
+    text_size: ui.NumberField = .{ .label = "Size", .range = .{ .min = project.Text.min_size, .max = project.Text.max_size, .value = project.default_text_size }, .step = 2 },
+    text_media: ?u32 = null,
+    text_focus: ?TextControl = null,
     /// The clip whose picture in the viewer is under the pointer.
     hover_picture: ?viewer_edit.ClipRef = null,
     /// The panel whose Hide button is under the pointer.
@@ -283,6 +309,8 @@ pub const App = struct {
     }
 
     pub fn deinit(self: *App) void {
+        ui_typesetter.deinit();
+        text_sizes.deinit(allocator);
         self.exports.deinit();
         if (self.draft) |*d| d.deinit(allocator);
         self.status.deinit(allocator);
@@ -359,7 +387,7 @@ pub const App = struct {
         const current = doc.current orelse return;
         var paths: std.ArrayList([]const u8) = .empty;
         defer paths.deinit(allocator);
-        for (current.media) |m| paths.append(allocator, m.path) catch return;
+        for (current.media) |m| if (m.text == null) paths.append(allocator, m.path) catch return;
         _ = self.library.import(paths.items) catch {};
         self.bin.setCount(current.media.len);
         if (self.bin.selected == null and current.media.len > 0) self.bin.selected = 0;
@@ -502,9 +530,11 @@ pub const App = struct {
     /// video track and its sound on an audio track, starting together.
     pub fn place(self: *App, index: u32, aim: Aim) void {
         const p = self.currentProject() orelse return;
-        const clip_info = self.library.byPath(p.media[index].path) orelse return;
-        if (clip_info.state == .reading) return self.say(false, "Still reading {s}", .{p.media[index].name});
-        if (clip_info.state == .failed) return self.say(true, "{s} can't be read, so it can't go on the timeline", .{p.media[index].name});
+        if (p.media[index].text == null) {
+            const clip_info = self.library.byPath(p.media[index].path) orelse return;
+            if (clip_info.state == .reading) return self.say(false, "Still reading {s}", .{p.media[index].name});
+            if (clip_info.state == .failed) return self.say(true, "{s} can't be read, so it can't go on the timeline", .{p.media[index].name});
+        }
         const spot = self.landing(index, aim) orelse return;
         var next = self.editable() orelse return;
         inline for (.{ model.Kind.video, model.Kind.audio }) |kind| if (spot.track(kind)) |ti| {
@@ -529,7 +559,7 @@ pub const App = struct {
             seen += 1;
         };
         self.focus = .timeline;
-        self.say(false, "Added {s} at {s}", .{ p.media[index].name, self.timecode(spot.clip.at) });
+        self.say(false, "Added {s} at {s}", .{ p.media[index].label(), self.timecode(spot.clip.at) });
     }
 
     /// How many tracks of track `ti`'s kind come before it.
@@ -546,6 +576,8 @@ pub const App = struct {
         const p = self.currentProject() orelse return null;
         const t = self.timeline() orelse return null;
         if (index >= p.media.len) return null;
+        // Text is a picture, and starts at five seconds long.
+        if (p.media[index].text != null) return plan(t.*, .{ .media = index, .at = @max(0, aim.at), .from = 0, .to = p.rate.frames(5) }, true, false, aim);
         const clip_info = self.library.byPath(p.media[index].path) orelse return null;
         if (clip_info.state != .ready) return null;
         const info = clip_info.info;
@@ -937,6 +969,110 @@ pub const App = struct {
         const clip = track.clips.items[ci];
         if (playhead >= clip.at and playhead < clip.end()) return track.sourceFrame(ci, playhead);
         return clip.from;
+    }
+
+    /// Adds a text clip at the playhead, as one change, and selects it for
+    /// editing in the Inspector.
+    pub fn newText(self: *App) void {
+        const doc = &(self.doc orelse return);
+        const name = doc.addText("Title") catch |err| return self.explain(err);
+        defer allocator.free(name);
+        self.projectChanged();
+        const p = self.currentProject() orelse return;
+        const index = p.mediaIndex(name) orelse return;
+        self.doc.?.join_next = true;
+        self.place(index, .{ .at = self.playhead, .track = self.selection.track });
+        self.doc.?.join_next = false;
+        self.focus = .inspector;
+        self.loadTextField();
+        self.text_focus = .field;
+        self.text_field.selectAll();
+        self.inspector_scroll = 0;
+    }
+
+    /// The selected clip's text media, when it's a text clip.
+    pub fn selectedText(self: *const App) ?struct { index: u32, text: project.Text } {
+        const p = self.currentProject() orelse return null;
+        const t = self.timeline() orelse return null;
+        const ti = self.selection.track orelse return null;
+        const ci = self.selection.clip orelse return null;
+        if (ti >= t.tracks.items.len or ci >= t.tracks.items[ti].clips.items.len) return null;
+        const index = t.tracks.items[ti].clips.items[ci].media;
+        const text = p.media[index].text orelse return null;
+        return .{ .index = index, .text = text };
+    }
+
+    /// Fills the Inspector's text controls from the selected text clip.
+    pub fn loadTextField(self: *App) void {
+        const selected = self.selectedText() orelse {
+            self.text_media = null;
+            self.text_focus = null;
+            return;
+        };
+        self.text_field = @TypeOf(self.text_field).init(selected.text.content) catch .{};
+        self.text_size.set(selected.text.size);
+        self.text_media = selected.index;
+    }
+
+    /// Keeps the text controls showing the selected clip's text, unless
+    /// they're being edited.
+    pub fn syncTextField(self: *App) void {
+        const selected = self.selectedText();
+        const index: ?u32 = if (selected) |sel| sel.index else null;
+        if (index != self.text_media) {
+            self.endTextEditing();
+            return self.loadTextField();
+        }
+        if (self.text_focus != null) return;
+        const sel = selected orelse return;
+        if (!std.mem.eql(u8, sel.text.content, self.text_field.value()) or sel.text.size != self.text_size.range.value) self.loadTextField();
+    }
+
+    /// Writes the text controls to the selected text clip's media.
+    pub fn applyText(self: *App) void {
+        const selected = self.selectedText() orelse return;
+        var text = selected.text;
+        text.content = @constCast(self.text_field.value());
+        text.size = @floatCast(self.text_size.range.value);
+        self.setText(selected.index, text);
+    }
+
+    pub fn setTextColor(self: *App, rgb: u24) void {
+        const selected = self.selectedText() orelse return;
+        var text = selected.text;
+        text.color = rgb;
+        self.setText(selected.index, text);
+        self.endTextEditing();
+    }
+
+    fn setText(self: *App, index: u32, text: project.Text) void {
+        const doc = &(self.doc orelse return);
+        doc.setText(index, text) catch |err| return self.explain(err);
+        self.projectChanged();
+    }
+
+    /// Takes the keyboard from the text controls; the next change to the text
+    /// is its own undo step.
+    pub fn endTextEditing(self: *App) void {
+        if (self.text_focus == .size) self.text_size.commit();
+        self.text_focus = null;
+        if (self.doc) |*doc| doc.endMerge();
+    }
+
+    /// How big text media's words are in the project's frame, in pixels. The
+    /// size is remembered, since the viewer asks often.
+    pub fn textSize(words: project.Text) ?[2]f32 {
+        var hash = std.hash.Wyhash.init(0);
+        hash.update(words.content);
+        hash.update(std.mem.asBytes(&words.size));
+        const key = hash.final();
+        if (text_sizes.get(key)) |size| return size;
+        const measured = ui_typesetter.measure(words, 1) orelse return null;
+        const size = [2]f32{ @floatFromInt(measured[0]), @floatFromInt(measured[1]) };
+        // Typing makes a new size each time, so old ones are let go.
+        if (text_sizes.count() > 256) text_sizes.clearRetainingCapacity();
+        text_sizes.put(allocator, key, size) catch {};
+        return size;
     }
 
     /// The project's frame, in pixels, for showing positions.

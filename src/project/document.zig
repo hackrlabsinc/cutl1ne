@@ -21,6 +21,12 @@ pub const Document = struct {
     problem: ?[]u8 = null,
     undo_stack: std.ArrayList([]u8) = .empty,
     redo_stack: std.ArrayList([]u8) = .empty,
+    /// What the last change was to, when changes to it merge into one undo
+    /// step, as typing does; see `replaceMerging`.
+    merging: ?u64 = null,
+    /// Makes the next change part of the last one's undo step, for one action
+    /// that changes the file twice.
+    join_next: bool = false,
 
     pub fn open(allocator: std.mem.Allocator, path: []const u8) Error!Document {
         const owned = try allocator.dupeSentinel(u8, path, 0);
@@ -80,7 +86,16 @@ pub const Document = struct {
 
     /// Replaces the file's contents with `source`, which the document takes.
     fn replace(self: *Document, source: []u8) Error!void {
+        self.merging = null;
         try write(self.path, source);
+        if (self.join_next and self.undo_stack.items.len > 0) {
+            self.join_next = false;
+            self.allocator.free(self.source);
+            self.source = source;
+            self.modified = modifiedTime(self.path);
+            self.evaluate();
+            return;
+        }
         try self.undo_stack.append(self.allocator, self.source);
         for (self.redo_stack.items) |x| self.allocator.free(x);
         self.redo_stack.clearRetainingCapacity();
@@ -89,7 +104,28 @@ pub const Document = struct {
         self.evaluate();
     }
 
+    /// Like `replace`, but changes in a row to the same `subject` are one
+    /// undo step, until `endMerge`.
+    fn replaceMerging(self: *Document, source: []u8, subject: u64) Error!void {
+        if (self.merging != subject or self.undo_stack.items.len == 0) {
+            try self.replace(source);
+            self.merging = subject;
+            return;
+        }
+        try write(self.path, source);
+        self.allocator.free(self.source);
+        self.source = source;
+        self.modified = modifiedTime(self.path);
+        self.evaluate();
+    }
+
+    /// Ends a run of merged changes; the next change is its own undo step.
+    pub fn endMerge(self: *Document) void {
+        self.merging = null;
+    }
+
     fn swap(self: *Document, from: *std.ArrayList([]u8), to: *std.ArrayList([]u8)) Error!bool {
+        self.merging = null;
         const previous = from.pop() orelse return false;
         write(self.path, previous) catch |err| {
             from.append(self.allocator, previous) catch self.allocator.free(previous);
@@ -130,8 +166,10 @@ pub const Document = struct {
             try names.append(self.allocator, name);
             const kept = try self.adopt(path);
             defer self.allocator.free(kept);
-            const relative = if (std.mem.startsWith(u8, kept, self.dir) and kept.len > self.dir.len and kept[self.dir.len] == '/') kept[self.dir.len + 1 ..] else kept;
-            const next = try edit.addMedia(self.allocator, source, name, relative);
+            var quoted: std.Io.Writer.Allocating = .init(self.allocator);
+            defer quoted.deinit();
+            edit.quote(&quoted.writer, self.relative(kept)) catch return error.OutOfMemory;
+            const next = try edit.addMedia(self.allocator, source, name, quoted.written());
             self.allocator.free(source);
             source = next;
             added += 1;
@@ -142,6 +180,55 @@ pub const Document = struct {
         }
         try self.replace(source);
         return added;
+    }
+
+    /// `path` relative to the project folder when it's inside it.
+    fn relative(self: *const Document, path: []const u8) []const u8 {
+        return if (std.mem.startsWith(u8, path, self.dir) and path.len > self.dir.len and path[self.dir.len] == '/') path[self.dir.len + 1 ..] else path;
+    }
+
+    /// Adds text media saying `words`, and returns its name, which the
+    /// caller frees.
+    pub fn addText(self: *Document, words: []const u8) Error![]u8 {
+        const current = self.current orelse return error.Broken;
+        if (self.problem != null) return error.Broken;
+        const names = try current.mediaNames(self.allocator);
+        defer self.allocator.free(names);
+        var buffer: [96]u8 = undefined;
+        const name = try self.allocator.dupe(u8, edit.mediaName(&buffer, "text", names));
+        errdefer self.allocator.free(name);
+        var value: std.Io.Writer.Allocating = .init(self.allocator);
+        defer value.deinit();
+        writeText(&value.writer, .{ .content = @constCast(words) }) catch return error.OutOfMemory;
+        const source = try edit.addMedia(self.allocator, self.source, name, value.written());
+        errdefer self.allocator.free(source);
+        try self.replace(source);
+        return name;
+    }
+
+    /// Changes text media `index` to `text`. Changes in a row to the same
+    /// text are one undo step, as typing is, until `endMerge`.
+    pub fn setText(self: *Document, index: usize, text: project.Text) Error!void {
+        const current = self.current orelse return error.Broken;
+        if (self.problem != null) return error.Broken;
+        if (index >= current.media.len or current.media[index].text == null) return error.Broken;
+        var table: std.Io.Writer.Allocating = .init(self.allocator);
+        defer table.deinit();
+        const w = &table.writer;
+        w.writeAll("{\n") catch return error.OutOfMemory;
+        for (current.media, 0..) |m, i| {
+            w.print("\t\t{s} = ", .{m.name}) catch return error.OutOfMemory;
+            if (m.text) |own| {
+                writeText(w, if (i == index) text else own) catch return error.OutOfMemory;
+            } else {
+                edit.quote(w, self.relative(m.path)) catch return error.OutOfMemory;
+            }
+            w.writeAll(",\n") catch return error.OutOfMemory;
+        }
+        w.writeAll("\t}") catch return error.OutOfMemory;
+        const source = try edit.setField(self.allocator, self.source, "media", table.written());
+        errdefer self.allocator.free(source);
+        try self.replaceMerging(source, 0x7e47_0000_0000 | @as(u64, index));
     }
 
     /// Moves an imported file into the project's `assets` folder, so the
@@ -190,12 +277,11 @@ pub const Document = struct {
     /// the project folder is written relative to it.
     pub fn setExport(self: *Document, path: []const u8, video: project.VideoCodec, audio: project.AudioCodec, quality: u8) Error!void {
         if (self.current == null or self.problem != null) return error.Broken;
-        const relative = if (std.mem.startsWith(u8, path, self.dir) and path.len > self.dir.len and path[self.dir.len] == '/') path[self.dir.len + 1 ..] else path;
         var text: std.Io.Writer.Allocating = .init(self.allocator);
         defer text.deinit();
         const w = &text.writer;
         w.writeAll("{ path = ") catch return error.OutOfMemory;
-        edit.quote(w, relative) catch return error.OutOfMemory;
+        edit.quote(w, self.relative(path)) catch return error.OutOfMemory;
         w.print(", video = \"{t}\", audio = \"{t}\", quality = {d} }}", .{ video, audio, quality }) catch return error.OutOfMemory;
         const source = try edit.setField(self.allocator, self.source, "export", text.written());
         errdefer self.allocator.free(source);
@@ -348,6 +434,24 @@ test "a new project opens, records edits, and undoes them" {
     try std.testing.expect(try doc.redo());
     try std.testing.expectEqual(@as(usize, 1), doc.current.?.timeline.tracks.items[0].clips.items.len);
 
+    // Text media is added, then changed in place; changes in a row are one
+    // undo step. Files in the media table keep their relative paths.
+    const name = try doc.addText("Title");
+    defer a.free(name);
+    try std.testing.expectEqualStrings("text", name);
+    const ti = doc.current.?.mediaIndex("text").?;
+    try std.testing.expectEqualStrings("Title", doc.current.?.media[ti].text.?.content);
+    var words = "Title\nby \"us\"".*;
+    try doc.setText(ti, .{ .content = &words, .size = 64, .color = 0xffcc00 });
+    try doc.setText(ti, .{ .content = &words, .size = 72, .color = 0xffcc00 });
+    const changed = doc.current.?.media[ti].text.?;
+    try std.testing.expect(std.mem.eql(u8, changed.content, "Title\nby \"us\"") and changed.size == 72 and changed.color == 0xffcc00);
+    try std.testing.expect(std.mem.indexOf(u8, doc.source, "ambience = \"assets/Ambience.wav\"") != null);
+    try std.testing.expect(try doc.undo());
+    try std.testing.expectEqualStrings("Title", doc.current.?.media[ti].text.?.content);
+    try std.testing.expect(try doc.redo());
+    try std.testing.expectEqual(@as(f32, 72), doc.current.?.media[ti].text.?.size);
+
     // A broken outside edit keeps the last good project and reports the problem.
     try write(doc.path, "return cutl1ne.project({ width = ");
     doc.modified = 0;
@@ -356,4 +460,11 @@ test "a new project opens, records edits, and undoes them" {
     try std.testing.expectError(error.Broken, doc.addMedia(&.{"/x.mov"}));
     try std.testing.expect(try doc.undo());
     try std.testing.expect(doc.problem == null);
+}
+
+/// Writes text media as the project file has it: `{ text = "Title", size = 96, color = "#ffffff" }`.
+fn writeText(w: *std.Io.Writer, text: project.Text) !void {
+    try w.writeAll("{ text = ");
+    try edit.quote(w, text.content);
+    try w.print(", size = {d}, color = \"#{x:0>6}\" }}", .{ text.size, text.color });
 }
