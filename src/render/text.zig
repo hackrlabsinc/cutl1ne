@@ -54,6 +54,16 @@ pub const Typesetter = struct {
         return .{ @intCast(w), @intCast(h) };
     }
 
+    /// How wide `part` of `text`'s words is, on one line, at its size times `scale`.
+    pub fn width(self: *Typesetter, text: project.Text, scale: f32, part: []const u8) f32 {
+        if (part.len == 0) return 0;
+        const font = self.sized(pixelSize(text, scale)) orelse return 0;
+        var w: c_int = 0;
+        var h: c_int = 0;
+        if (!s.TTF_GetStringSize(font, part.ptr, part.len, &w, &h)) return 0;
+        return @floatFromInt(w);
+    }
+
     /// Sets `text` at its size times `scale` into `pixels`, as RGBA, growing
     /// it as needed. Returns the picture's size, or null when there's nothing to show.
     pub fn render(self: *Typesetter, allocator: std.mem.Allocator, text: project.Text, scale: f32, pixels: *[]u8) ?[2]u32 {

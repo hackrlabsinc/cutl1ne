@@ -261,6 +261,12 @@ pub const Document = struct {
 
     /// Writes `timeline` into the file's `timeline` table.
     pub fn setTimeline(self: *Document, timeline: model.Timeline) Error!void {
+        return self.setTimelineMerging(timeline, null);
+    }
+
+    /// Like `setTimeline`; changes in a row with the same `subject` are one
+    /// undo step, until `endMerge`.
+    pub fn setTimelineMerging(self: *Document, timeline: model.Timeline, subject: ?u64) Error!void {
         const current = self.current orelse return error.Broken;
         if (self.problem != null) return error.Broken;
         const names = try current.mediaNames(self.allocator);
@@ -270,7 +276,7 @@ pub const Document = struct {
         model.write(&text.writer, timeline, names, current.rate, 1) catch return error.OutOfMemory;
         const source = try edit.setField(self.allocator, self.source, "timeline", text.written());
         errdefer self.allocator.free(source);
-        try self.replace(source);
+        if (subject) |merge| try self.replaceMerging(source, merge) else try self.replace(source);
     }
 
     /// Writes the project's export settings: where to, and how. A path inside

@@ -9,6 +9,7 @@ const app_mod = @import("../app.zig");
 const layout = @import("../layout.zig");
 const model = @import("../timeline/model.zig");
 const Placement = @import("../render/place.zig").Placement;
+const project = @import("../project/project.zig");
 const App = app_mod.App;
 const Rect = ui.Rect;
 
@@ -148,6 +149,7 @@ pub fn begin(a: *App, x: i32, y: i32) bool {
     } else .move;
     a.selection = .{ .track = ref.track, .clip = ref.clip };
     a.focus = .viewer;
+    a.picture_picked = true;
     const t = a.timeline().?;
     const track = t.tracks.items[ref.track];
     const clip = &track.clips.items[ref.clip];
@@ -216,6 +218,7 @@ fn distance(a: [2]f32, b: [2]f32) f32 {
 /// The pointer's shape over the viewer's pictures and handles.
 pub fn pointerShape(a: *const App, x: i32, y: i32) ?@import("cursors.zig").Shape {
     if (a.drag == .picture) return shapeFor(a, a.drag.picture.mode, null);
+    if (editedTextAt(a, x, y)) return .text;
     if (handleAt(a, x, y)) |h| return switch (h) {
         .corner => |corner| shapeFor(a, .scale, corner),
         .turn => .pointer,
@@ -257,6 +260,7 @@ pub fn draw(a: *const App, c: anytype) void {
     const top = toScreen(a, r, placement.fromLocal(.{ 0, -placement.size[1] / 2 }));
     c.polyline(&.{ top, points[4] }, 1.5, t.ink);
     c.dots(&points, 5, 1.5, 0xffffff, 0x1d1d1f);
+    drawCaret(a, c, r);
 }
 
 fn outline(a: *const App, c: anytype, r: Rect, placement: Placement, rgb: u24, width: f32) void {
@@ -264,4 +268,133 @@ fn outline(a: *const App, c: anytype, r: Rect, placement: Placement, rgb: u24, w
     for (placement.corners(), 0..) |corner, i| points[i] = toScreen(a, r, corner);
     points[4] = points[0];
     c.polyline(&points, width, rgb);
+}
+
+// --- Typing on text ------------------------------------------------------------
+
+/// Text being edited, while it shows in the viewer: its words, where its
+/// picture is, and how big the words are before the clip scales them.
+const Editing = struct {
+    words: project.Text,
+    placement: Placement,
+    size: [2]f32,
+
+    /// Frame pixels per pixel of the words.
+    fn scale(self: Editing) f32 {
+        return self.placement.size[0] / self.size[0];
+    }
+
+    fn lineHeight(self: Editing) f32 {
+        const lines = std.mem.count(u8, self.words.content, "\n") + 1;
+        return self.size[1] / @as(f32, @floatFromInt(lines));
+    }
+
+    /// Line `line` of the words: where it starts and ends in them, and how
+    /// far its left edge is from the words' center, each line being centered.
+    fn lineAt(self: Editing, line: usize) struct { start: usize, end: usize, left: f32 } {
+        const content = self.words.content;
+        var start: usize = 0;
+        for (0..line) |_| start = (std.mem.indexOfScalarPos(u8, content, start, '\n') orelse content.len) + 1;
+        start = @min(start, content.len);
+        const end = std.mem.indexOfScalarPos(u8, content, start, '\n') orelse content.len;
+        const w = App.textWidth(self.words, content[start..end]);
+        return .{ .start = start, .end = end, .left = -w / 2 };
+    }
+
+    /// Where byte `offset` of the words is: its x from the center, and its
+    /// line's top, in pixels of the words.
+    fn caretAt(self: Editing, offset: usize) [2]f32 {
+        const content = self.words.content;
+        const at = @min(offset, content.len);
+        const line = std.mem.count(u8, content[0..at], "\n");
+        const l = self.lineAt(line);
+        const x = l.left + App.textWidth(self.words, content[l.start..at]);
+        return .{ x, -self.size[1] / 2 + @as(f32, @floatFromInt(line)) * self.lineHeight() };
+    }
+
+    /// A point in pixels of the words, from their center, in frame pixels.
+    fn toFrame(self: Editing, p: [2]f32) [2]f32 {
+        return self.placement.fromLocal(.{ p[0] * self.scale(), p[1] * self.scale() });
+    }
+};
+
+fn editing(a: *const App) ?Editing {
+    if (a.text_focus != .field) return null;
+    const ref = selected(a) orelse return null;
+    const chosen = a.selectedText() orelse return null;
+    const placement = placementOf(a, ref) orelse return null;
+    const size = App.textSize(chosen.text) orelse return null;
+    if (size[0] <= 0) return null;
+    return .{ .words = chosen.text, .placement = placement, .size = size };
+}
+
+/// Whether (x, y) is on text being edited in the viewer.
+pub fn editedTextAt(a: *const App, x: i32, y: i32) bool {
+    const e = editing(a) orelse return false;
+    const r = frameRect(a) orelse return false;
+    return e.placement.contains(toFrame(a, r, x, y));
+}
+
+/// Puts the caret where (x, y) is on the text being edited: with `extend`,
+/// the selection reaches there, and with `word`, the word there is selected.
+pub fn placeCaret(a: *App, x: i32, y: i32, extend: bool, word: bool) void {
+    const e = editing(a) orelse return;
+    const r = frameRect(a) orelse return;
+    const local = e.placement.toLocal(toFrame(a, r, x, y));
+    const lx = local[0] / e.scale();
+    const ly = local[1] / e.scale();
+    const lines = std.mem.count(u8, e.words.content, "\n") + 1;
+    const row: usize = @intFromFloat(std.math.clamp(@floor((ly + e.size[1] / 2) / e.lineHeight()), 0, @as(f32, @floatFromInt(lines - 1))));
+    const l = e.lineAt(row);
+    // The nearest gap between characters on that line.
+    const content = e.words.content;
+    var best = l.start;
+    var best_distance = std.math.inf(f32);
+    var i = l.start;
+    while (true) {
+        const off = @abs(l.left + App.textWidth(e.words, content[l.start..i]) - lx);
+        if (off < best_distance) {
+            best = i;
+            best_distance = off;
+        }
+        if (i >= l.end) break;
+        i += std.unicode.utf8ByteSequenceLength(content[i]) catch 1;
+        i = @min(i, l.end);
+    }
+    const field = &a.text_field;
+    field.anchor = if (extend) field.anchor orelse field.caret else null;
+    field.caret = best;
+    field.preferred_x = null;
+    if (word) field.selectWord();
+}
+
+/// The caret, and the selection, on text being edited in the viewer.
+fn drawCaret(a: *const App, c: anytype, r: Rect) void {
+    const e = editing(a) orelse return;
+    const t = a.theme;
+    const line_h = e.lineHeight();
+    const zoom_k = zoom(a, r) * e.scale();
+    if (a.text_field.selection()) |range| {
+        var faint = c;
+        faint.opacity *= 0.4;
+        const content = e.words.content;
+        var line: usize = 0;
+        var start: usize = 0;
+        while (start <= content.len) : (line += 1) {
+            const l = e.lineAt(line);
+            const from = @max(range[0], l.start);
+            const to = @min(range[1], l.end);
+            if (from < to or (range[0] <= l.end and range[1] > l.end)) {
+                const x0 = e.caretAt(from)[0];
+                const x1 = if (from < to) e.caretAt(to)[0] else x0 + e.words.size * 0.25;
+                const mid = -e.size[1] / 2 + (@as(f32, @floatFromInt(line)) + 0.5) * line_h;
+                faint.polyline(&.{ toScreen(a, r, e.toFrame(.{ x0, mid })), toScreen(a, r, e.toFrame(.{ x1, mid })) }, line_h * zoom_k, t.ring);
+            }
+            start = l.end + 1;
+        }
+    }
+    const caret = e.caretAt(a.text_field.caret);
+    const top = toScreen(a, r, e.toFrame(caret));
+    const bottom = toScreen(a, r, e.toFrame(.{ caret[0], caret[1] + line_h }));
+    c.polyline(&.{ top, bottom }, @max(2, 0.06 * line_h * zoom_k), t.ring);
 }

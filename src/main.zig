@@ -744,12 +744,20 @@ fn pressText(app: *App, x: i32, y: i32, clicks: u8) bool {
     return false;
 }
 
+fn isArrow(code: s.SDL_Keycode) bool {
+    return code == s.SDLK_LEFT or code == s.SDLK_RIGHT or code == s.SDLK_UP or code == s.SDLK_DOWN;
+}
+
 fn keyInProject(app: *App, code: s.SDL_Keycode, shift: bool) bool {
     const fps: i64 = if (app.currentProject()) |p| p.rate.nominal() else 24;
     switch (code) {
-        s.SDLK_TAB, s.SDLK_F6 => app.focus = app.nextShown(app.focus, shift),
+        s.SDLK_TAB, s.SDLK_F6 => {
+            app.focus = app.nextShown(app.focus, shift);
+            app.picture_picked = false;
+        },
         s.SDLK_ESCAPE => {
             app.selection = .{};
+            app.picture_picked = false;
         },
         else => switch (app.focus) {
             .media => switch (code) {
@@ -777,7 +785,17 @@ fn keyInProject(app: *App, code: s.SDL_Keycode, shift: bool) bool {
                 s.SDLK_LEFT, s.SDLK_RIGHT => app.stepProperty(code == s.SDLK_RIGHT, shift),
                 else => return false,
             } else return false,
-            .viewer, .timeline => switch (code) {
+            // With a picture selected in the viewer, the arrows move it a
+            // pixel, or ten with Shift; Escape lets them go back to the playhead.
+            .viewer, .timeline => if (app.focus == .viewer and app.picture_picked and viewer_edit.selected(app) != null and isArrow(code)) {
+                const step: f32 = if (shift) 10 else 1;
+                switch (code) {
+                    s.SDLK_LEFT => app.nudge(-step, 0),
+                    s.SDLK_RIGHT => app.nudge(step, 0),
+                    s.SDLK_UP => app.nudge(0, -step),
+                    else => app.nudge(0, step),
+                }
+            } else switch (code) {
                 s.SDLK_LEFT, s.SDLK_RIGHT => {
                     app.engine.pause();
                     const step: i64 = if (shift) fps else 1;
@@ -831,20 +849,27 @@ fn press(app: *App, x: i32, y: i32, clicks: u8) void {
     }
     if (app.hideButtonAt(x, y)) |region| return app.hidePanel(region);
     if (pressText(app, x, y, clicks)) return;
-    // Pressing anywhere else stops editing text.
+    // While text is edited in the viewer, pressing on it moves the caret.
+    const extend = s.SDL_GetModState() & s.SDL_KMOD_SHIFT != 0;
+    if (viewer_edit.editedTextAt(app, x, y)) {
+        app.focus = .viewer;
+        viewer_edit.placeCaret(app, x, y, extend, clicks >= 2);
+        return;
+    }
+    // Pressing anywhere else stops editing text, and lets the arrows move the
+    // playhead unless it picks a picture.
     app.endTextEditing();
-    // Double-clicking text in the viewer edits its words.
+    app.picture_picked = false;
+    // Double-clicking text in the viewer types on it, with the word there selected.
     if (clicks >= 2) if (viewer_edit.pictureAt(app, x, y)) |ref| {
         const t = app.timeline().?;
         const media = t.tracks.items[ref.track].clips.items[ref.clip].media;
         if (app.currentProject().?.media[media].text != null) {
             app.selection = .{ .track = ref.track, .clip = ref.clip };
-            if (!app.shown(.inspector)) app.showPanel(.inspector);
-            app.focus = .inspector;
+            app.focus = .viewer;
             app.loadTextField();
             app.text_focus = .field;
-            app.text_field.selectAll();
-            app.inspector_scroll = 0;
+            viewer_edit.placeCaret(app, x, y, false, true);
             return;
         }
     };

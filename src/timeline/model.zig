@@ -531,8 +531,9 @@ fn writeCurves(writer: anytype, clip: Clip, rate: Rate) !void {
 }
 
 /// A value to three decimal places, without trailing zeros.
+/// Five decimals keep a position to a fraction of a pixel, even across a 4K frame.
 fn writeValue(writer: anytype, v: f32) !void {
-    try writer.print("{d}", .{@round(@as(f64, v) * 1000) / 1000});
+    try writer.print("{d}", .{@round(@as(f64, v) * 100_000) / 100_000});
 }
 
 fn tabs(writer: anytype, n: usize) !void {

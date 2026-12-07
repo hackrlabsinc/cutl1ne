@@ -266,6 +266,9 @@ pub const App = struct {
     text_size: ui.NumberField = .{ .label = "Size", .range = .{ .min = project.Text.min_size, .max = project.Text.max_size, .value = project.default_text_size }, .step = 2 },
     text_media: ?u32 = null,
     text_focus: ?TextControl = null,
+    /// Whether the selected clip was picked by its picture in the viewer, so
+    /// the arrow keys move the picture rather than the playhead.
+    picture_picked: bool = false,
     /// The clip whose picture in the viewer is under the pointer.
     hover_picture: ?viewer_edit.ClipRef = null,
     /// The panel whose Hide button is under the pointer.
@@ -500,6 +503,11 @@ pub const App = struct {
     }
 
     fn commit(self: *App, next: *model.Timeline) void {
+        self.commitMerging(next, null);
+    }
+
+    /// Like `commit`; changes in a row with the same `subject` are one undo step.
+    fn commitMerging(self: *App, next: *model.Timeline, subject: ?u64) void {
         defer next.deinit(allocator);
         // The project file can't hold overlapping clips; writing them would leave
         // a project that won't open, so the change is refused instead.
@@ -507,7 +515,7 @@ pub const App = struct {
             var label: [8]u8 = undefined;
             return self.say(true, "That change would overlap clips on {s}, so it wasn't made", .{timeline_view.trackLabel(&label, next.*, o.track)});
         }
-        self.doc.?.setTimeline(next.*) catch |err| return self.explain(err);
+        self.doc.?.setTimelineMerging(next.*, subject) catch |err| return self.explain(err);
         self.projectChanged();
     }
 
@@ -1091,6 +1099,11 @@ pub const App = struct {
         if (self.doc) |*doc| doc.endMerge();
     }
 
+    /// How wide `part` of text media's words is in the project's frame, in pixels.
+    pub fn textWidth(words: project.Text, part: []const u8) f32 {
+        return ui_typesetter.width(words, 1, part);
+    }
+
     /// How big text media's words are in the project's frame, in pixels. The
     /// size is remembered, since the viewer asks often.
     pub fn textSize(words: project.Text) ?[2]f32 {
@@ -1148,6 +1161,22 @@ pub const App = struct {
         if (!self.applyProperty(&next, property, v)) return next.deinit(allocator);
         self.commit(&next);
         self.sayValue(property, v);
+    }
+
+    /// Moves the selected picture by (dx, dy) pixels of the project's frame.
+    /// Nudges in a row are one undo step.
+    pub fn nudge(self: *App, dx: f32, dy: f32) void {
+        const ti = self.selection.track orelse return;
+        const ci = self.selection.clip orelse return;
+        const size = self.frameSize();
+        const x = (self.inspectedValue(.x) orelse return) + dx / @as(f32, @floatFromInt(size[0]));
+        const y = (self.inspectedValue(.y) orelse return) + dy / @as(f32, @floatFromInt(size[1]));
+        var next = self.editable() orelse return;
+        if (!self.applyProperty(&next, .x, x) or !self.applyProperty(&next, .y, y)) return next.deinit(allocator);
+        self.commitMerging(&next, 0x6e75_0000_0000_0000 | @as(u64, ti) << 24 | @as(u64, ci));
+        var bx: [16]u8 = undefined;
+        var by: [16]u8 = undefined;
+        self.say(false, "Position {s}, {s}", .{ formatValue(&bx, .x, x, size), formatValue(&by, .y, y, size) });
     }
 
     /// Nudges the focused property by 5%, or 1% with `fine`.
