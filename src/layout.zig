@@ -19,15 +19,20 @@ pub const Region = enum {
         };
     }
 
-    /// Where the panel goes when shown again with none of its old neighbors
-    /// left: where the standard layout has it.
-    pub fn home(self: Region) ui.Dock.Drop {
-        return switch (self) {
-            .media => .{ .target = panel(.viewer), .side = .left },
-            .viewer => .{ .target = panel(.inspector), .side = .left },
-            .inspector => .{ .target = panel(.viewer), .side = .right },
-            .timeline => .{ .target = null, .side = .bottom },
-        };
+    /// Where the panel goes when shown again without its old neighbors: as the
+    /// standard layout has it, given which panels are `shown`. Media, Viewer, and
+    /// Inspector run in that order along the top, above the Timeline.
+    pub fn home(self: Region, shown: std.EnumArray(Region, bool)) ui.Dock.Drop {
+        const top = [_]Region{ .media, .viewer, .inspector };
+        const at = std.mem.indexOfScalar(Region, &top, self) orelse return .{ .target = null, .side = .bottom };
+        // Beside the nearest shown panel along the top, before the one after it
+        // or after the one before it.
+        for (1..top.len) |distance| {
+            if (at + distance < top.len and shown.get(top[at + distance])) return .{ .target = panel(top[at + distance]), .side = .left };
+            if (at >= distance and shown.get(top[at - distance])) return .{ .target = panel(top[at - distance]), .side = .right };
+        }
+        if (shown.get(.timeline)) return .{ .target = panel(.timeline), .side = .top };
+        return .{ .target = null, .side = .right };
     }
 
     /// Tab moves forward through the panels and wraps; Shift+Tab moves back.
@@ -214,6 +219,17 @@ test "a saved arrangement is used when it's valid, and may leave panels hidden" 
     for ([_][]const u8{ "r0.5(0,0)", "garbage" }) |bad| {
         try std.testing.expectEqualStrings(default_dock, try dock(bad).format(&buffer));
     }
+}
+
+test "panels shown without their old neighbors go where the standard layout has them" {
+    var shown = std.EnumArray(Region, bool).initFill(true);
+    try std.testing.expectEqual(ui.Dock.Drop{ .target = panel(.viewer), .side = .left }, Region.media.home(shown));
+    try std.testing.expectEqual(ui.Dock.Drop{ .target = panel(.viewer), .side = .right }, Region.inspector.home(shown));
+    try std.testing.expectEqual(ui.Dock.Drop{ .target = null, .side = .bottom }, Region.timeline.home(shown));
+    shown.set(.inspector, false);
+    try std.testing.expectEqual(ui.Dock.Drop{ .target = panel(.media), .side = .right }, Region.viewer.home(shown));
+    shown.set(.media, false);
+    try std.testing.expectEqual(ui.Dock.Drop{ .target = panel(.timeline), .side = .top }, Region.viewer.home(shown));
 }
 
 test "frames fit 16:9 and timecode counts frames" {

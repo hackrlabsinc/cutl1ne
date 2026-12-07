@@ -378,8 +378,9 @@ pub const App = struct {
         const p = self.currentProject() orelse return .{ 16, 9 };
         const frame = self.viewerFrame();
         const fit = layout.fitInside(frame, @intCast(p.width), @intCast(p.height));
-        const w: u32 = @intFromFloat(@min(@as(f32, @floatFromInt(p.width)), @as(f32, @floatFromInt(fit.w)) * scale));
-        const h: u32 = @intFromFloat(@min(@as(f32, @floatFromInt(p.height)), @as(f32, @floatFromInt(fit.h)) * scale));
+        // A hidden viewer has no room; it still renders, tiny, so playback runs.
+        const w: u32 = @intFromFloat(@min(@as(f32, @floatFromInt(p.width)), @as(f32, @floatFromInt(@max(0, fit.w))) * scale));
+        const h: u32 = @intFromFloat(@min(@as(f32, @floatFromInt(p.height)), @as(f32, @floatFromInt(@max(0, fit.h))) * scale));
         return .{ @max(2, w & ~@as(u32, 1)), @max(2, h & ~@as(u32, 1)) };
     }
 
@@ -1326,7 +1327,9 @@ pub const App = struct {
 
     /// Shows `region` where it was, and focuses it.
     pub fn showPanel(self: *App, region: Region) void {
-        self.dock.show(self.dockArea(), layout.panel(region), region.home());
+        var showing = std.EnumArray(Region, bool).initUndefined();
+        for (std.enums.values(Region)) |other| showing.set(other, self.shown(other));
+        self.dock.show(self.dockArea(), layout.panel(region), region.home(showing));
         self.focus = region;
         self.panelsChanged();
     }
