@@ -326,7 +326,7 @@ pub const Accessibility = struct {
             };
             _ = b.node(panel, slider, ids.of(.property, i));
         };
-        if (info.mode == .clip) for (app_mod.speeds, 0..) |speed, i| {
+        if (draw.showsSpeed(app)) for (app_mod.speeds, 0..) |speed, i| {
             var label: [16]u8 = undefined;
             const active = @abs(info.speed - speed) < 1e-6;
             _ = b.node(panel, .{ .name = std.fmt.bufPrintSentinel(&label, "{d}× speed", .{speed}, 0) catch "speed", .role = .radio, .disabled = !active and !app.speedFits(speed), .pressed = active, .focused = kb and app.focus == .inspector and active }, ids.of(.speed, i));

@@ -90,6 +90,10 @@ int cut_is_still_format(const char *name) {
          (n > 5 && strcmp(name + n - 5, "_pipe") == 0);
 }
 
+int cut_is_looping_format(const char *name) {
+  return strcmp(name, "gif") == 0;
+}
+
 int cut_probe(const char *path, CutMediaInfo *info, int max_w, int max_h) {
   // SVG files are drawn by nanosvg rather than read by FFmpeg.
   if (cut_is_vector_path(path))
@@ -138,6 +142,8 @@ int cut_probe(const char *path, CutMediaInfo *info, int max_w, int max_h) {
       info->still = 1;
       info->duration_us = 0;
     }
+    info->loops = cut_is_looping_format(format->iformat->name) &&
+                  info->duration_us > 0;
     if (video_decoder && max_w > 0 && max_h > 0) {
       // A frame a tenth of the way in, capped at two seconds, avoids black
       // leaders.

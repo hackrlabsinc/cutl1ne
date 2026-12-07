@@ -229,6 +229,8 @@ pub const App = struct {
     /// The newest rendered frame, shown in the viewer.
     texture: ?*s.SDL_Texture = null,
     texture_size: [2]u32 = .{ 0, 0 },
+    /// The timeline frame the texture shows.
+    texture_frame: i64 = -1,
     playhead: i64 = 0,
     view: View = .{},
     selection: Selection = .{},
@@ -856,6 +858,7 @@ pub const App = struct {
     pub fn stepSpeed(self: *App, faster: bool) void {
         const track = self.selection.track orelse return self.say(false, "Select a clip to change its speed", .{});
         const clip = self.selection.clip orelse return self.say(false, "Select a clip to change its speed", .{});
+        if (self.selectedText() != null) return self.say(false, "Text plays the same at any speed", .{});
         const t = self.timeline() orelse return;
         const current = t.tracks.items[track].clips.items[clip].speed;
         var target = current;

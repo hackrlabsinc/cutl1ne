@@ -120,7 +120,7 @@ pub fn inspectorContent(a: *const App) i32 {
         return detailsHeight(info.count);
     };
     const properties: i32 = @intCast(model.Property.of(kind).len);
-    return detailsHeight(Inspector.clip_details) + 32 + textSectionHeight(a) + speed_rows_height + 70 + properties * 56 - 20;
+    return detailsHeight(Inspector.clip_details) + 32 + textSectionHeight(a) + speedSectionHeight(a) + properties * 56 - 20;
 }
 
 fn detailsHeight(count: usize) i32 {
@@ -196,6 +196,17 @@ pub fn speedRect(a: *const App, entries: usize, i: usize) Rect {
 
 /// The height of the speed buttons' rows.
 const speed_rows_height: i32 = ((app_mod.speeds.len + 4) / 5) * 38;
+
+/// Whether the selected clip has speeds to choose: text plays the same at any.
+pub fn showsSpeed(a: *const App) bool {
+    return a.selectedClipKind() != null and a.selectedText() == null;
+}
+
+/// From the top of the speed section to the first property slider. Without
+/// speeds, "Properties" takes the place of "Speed".
+fn speedSectionHeight(a: *const App) i32 {
+    return if (showsSpeed(a)) speed_rows_height + 70 else 18;
+}
 
 // --- Drawing -----------------------------------------------------------------
 
@@ -620,7 +631,7 @@ fn drawInspectorContent(a: *const App, c: Canvas, info: Inspector) void {
     (ui.PropertyList{ .entries = info.entries[0..info.count] }).draw(c, .{ .x = body.x, .y = body.y + 32, .w = body.w, .h = body.h - 32 }, t);
     if (info.mode != .clip) return;
     drawTextSection(a, c, info);
-    drawClipSpeeds(a, c, info);
+    if (showsSpeed(a)) drawClipSpeeds(a, c, info);
     drawClipProperties(a, c, info.count);
 }
 
@@ -693,7 +704,7 @@ fn drawClipProperties(a: *const App, c: Canvas, entries: usize) void {
 /// `entries` details.
 pub fn propertySliderRect(a: *const App, entries: usize, i: usize) Rect {
     const r = a.view_layout().inspector;
-    const top = sectionsTop(a, entries) + textSectionHeight(a) + speed_rows_height + 70;
+    const top = sectionsTop(a, entries) + textSectionHeight(a) + speedSectionHeight(a);
     return .{ .x = r.x + 4, .y = top + @as(i32, @intCast(i)) * 56, .w = r.w - 8, .h = 28 };
 }
 

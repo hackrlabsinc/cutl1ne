@@ -107,6 +107,8 @@ struct CutVideo {
   Input in;
   // A single picture, shown whatever the time.
   int still;
+  // How long an animation that loops takes once round, in seconds, or 0.
+  double loop;
   AVFrame *shown;
   double shown_at, shown_until;
   int have;
@@ -123,6 +125,9 @@ CutVideo *cut_video_open(const char *path) {
     return NULL;
   }
   v->still = cut_is_still_format(v->in.format->iformat->name);
+  if (cut_is_looping_format(v->in.format->iformat->name) &&
+      v->in.format->duration > 0)
+    v->loop = (double)v->in.format->duration / AV_TIME_BASE;
   return v;
 }
 
@@ -187,6 +192,8 @@ static int show(CutVideo *v, double seconds) {
     v->have = 1;
     return 0;
   }
+  if (v->loop > 0)
+    seconds = fmod(seconds, v->loop);
   if (v->have && seconds >= v->shown_at && seconds < v->shown_until)
     return 0;
   // Short jumps forward decode through; anything else seeks.

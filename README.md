@@ -100,7 +100,7 @@ On macOS, use Command (⌘) in place of Ctrl for the shortcuts below, except Ctr
 
 | Action | How |
 | --- | --- |
-| Import | Drop files on the window, press Ctrl+I, or click **+** in Media and choose what to import. Files move into the project's `assets` folder. Besides video and audio, pictures such as PNG, JPEG, WebP, and SVG go on video tracks and last 5 seconds, or as long as they're trimmed to; animated GIFs play like video. SVG pictures stay sharp at any scale. Transparent parts of pictures show the tracks under them |
+| Import | Drop files on the window, press Ctrl+I, or click **+** in Media and choose what to import. Files move into the project's `assets` folder. Besides video and audio, pictures such as PNG, JPEG, WebP, and SVG go on video tracks and last 5 seconds, or as long as they're trimmed to; animated GIFs loop for as long as their clip lasts. SVG pictures stay sharp at any scale. Transparent parts of pictures show the tracks under them |
 | Place a clip | Drag a file onto a track, double-click it, or press Enter in Media. Video goes on a video track, with its sound on an audio track. While dragging, the clips it would make show where they'd land; where a track is taken, they go on another, or on a new track at the top or bottom. Drop on the row that adds a track to place it on a new one |
 | Scrub | Click or drag on the ruler; ← and → step a frame, Shift steps a second; Home and End |
 | Play | The buttons under the Viewer play backward or forward, jump back or forward, and set the playback speed. Right-click a jump button, or press Shift+F10 in the Viewer, to choose how far it jumps; Alt+← and Alt+→ jump too. Space plays and pauses; J, K, and L play backward, pause, and play forward, and pressing J or L again plays faster |

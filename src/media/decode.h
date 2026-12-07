@@ -15,7 +15,12 @@ typedef struct {
   /// A single picture, such as a PNG or JPEG, which shows for as long as its
   /// clip lasts. Its duration is 0.
   int still;
+  /// An animated GIF, which plays over and over for as long as its clip lasts.
+  int loops;
 } CutMediaInfo;
+
+/// Whether FFmpeg's demuxer `name` reads animations that loop.
+int cut_is_looping_format(const char *name);
 
 /// Whether FFmpeg's demuxer `name` reads single pictures rather than video.
 int cut_is_still_format(const char *name);

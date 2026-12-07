@@ -23,6 +23,8 @@ pub const Info = extern struct {
     poster_height: c_int = 0,
     /// A single picture, which shows for as long as its clip lasts.
     still: c_int = 0,
+    /// An animated GIF, which plays over and over for as long as its clip lasts.
+    loops: c_int = 0,
 
     pub fn videoCodec(self: *const Info) []const u8 {
         return std.mem.sliceTo(&self.video_codec, 0);

@@ -197,6 +197,7 @@ fn upload(app: *App, frame: @import("engine/playback.zig").Frame) void {
         app.texture_size = .{ frame.width, frame.height };
     }
     if (app.texture) |t| _ = s.SDL_UpdateTexture(t, null, frame.pixels.ptr, @intCast(frame.width * 4));
+    app.texture_frame = frame.t;
 }
 
 fn runEditor(args: []const [:0]const u8, capture: bool, smoke: bool) !u8 {
@@ -389,9 +390,10 @@ fn renderOnce(app: *App, surface: backend.Surface, canvas: *backend.Canvas, dens
         while (true) {
             var event: s.SDL_Event = undefined;
             if (!s.SDL_WaitEventTimeout(&event, 10_000)) return error.FrameTimeout;
+            // A frame asked for before the playhead moved may come first.
             if (event.type == app.events.frame) {
                 app.engine.take(app, upload);
-                break;
+                if (app.texture_frame == app.playhead) break;
             }
         }
     }
@@ -865,7 +867,7 @@ fn press(app: *App, x: i32, y: i32, clicks: u8) void {
         app.beginSlider(property, draw.sliderValue(r, property, x));
         return;
     };
-    if (in_inspector and app.selectedClipKind() != null) {
+    if (in_inspector and draw.showsSpeed(app)) {
         var info = draw.Inspector{};
         info.fill(app);
         for (app_mod.speeds, 0..) |speed, i| if (draw.speedRect(app, info.count, i).contains(x, y)) {
@@ -1024,7 +1026,7 @@ fn pointerShape(app: *const App) @import("ui/cursors.zig").Shape {
     if (controlAt(app, x, y) != null) return .pointer;
     if (app.doc == null) return .default;
     if (app.hover_expand != null) return .pointer;
-    if (app.selectedClipKind() != null) {
+    if (draw.showsSpeed(app)) {
         var info = draw.Inspector{};
         info.fill(app);
         for (app_mod.speeds, 0..) |speed, i| if (draw.speedRect(app, info.count, i).contains(x, y)) {
@@ -1180,10 +1182,11 @@ fn motion(app: *App, x: i32, y: i32) bool {
             } else {
                 clip.to = tr.original.from + @as(i64, @intFromFloat(@round(@as(f64, @floatFromInt(frame - tr.original.at)) * clip.speed)));
                 if (clip.to <= clip.from) return false;
-                // Trimming out can't extend past the end of the source file.
+                // Trimming out can't extend past the end of the source file,
+                // except for pictures and animations that loop.
                 if (app.currentProject()) |p| if (app.library.byPath(p.media[clip.media].path)) |info| {
                     const limit = p.rate.frames(@as(f64, @floatFromInt(info.info.duration_us)) / 1e6);
-                    if (limit > 0) clip.to = @min(clip.to, limit);
+                    if (limit > 0 and info.info.loops == 0) clip.to = @min(clip.to, limit);
                 };
             }
             // Only the times and speed change; the draft's clip keeps its own curves.
