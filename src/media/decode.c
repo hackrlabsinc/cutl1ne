@@ -1,5 +1,6 @@
 // Reads a media file's properties and decodes one poster frame with FFmpeg.
 #include "decode.h"
+#include "vector.h"
 
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
@@ -90,6 +91,9 @@ int cut_is_still_format(const char *name) {
 }
 
 int cut_probe(const char *path, CutMediaInfo *info, int max_w, int max_h) {
+  // SVG files are drawn by nanosvg rather than read by FFmpeg.
+  if (cut_is_vector_path(path))
+    return cut_vector_probe(path, info, max_w, max_h);
   memset(info, 0, sizeof *info);
   av_log_set_level(AV_LOG_ERROR);
   AVFormatContext *format = NULL;

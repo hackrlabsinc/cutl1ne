@@ -70,6 +70,7 @@ pub fn notices(out: *Notices) void {
         if (std.mem.indexOf(u8, configuration, encoder.option) != null) out.add(encoder.notice);
     }
     out.add(.{ .name = "Luau", .version = build_info.luau_version, .license = "MIT" });
+    out.add(.{ .name = "nanosvg, for SVG", .license = "Zlib" });
     out.add(.{ .name = "Inter typeface", .license = "OFL-1.1" });
     out.add(.{ .name = "Lucide icons", .license = "ISC" });
     if (builtin.os.tag == .linux) out.add(.{ .name = "ATK, AT-SPI, and GLib", .license = "LGPL-2.1-or-later" });

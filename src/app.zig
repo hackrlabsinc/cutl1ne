@@ -1363,7 +1363,7 @@ pub const App = struct {
         switch (purpose) {
             .import => {
                 const filters = [_]s.SDL_DialogFileFilter{
-                    .{ .name = "Video, audio, and images", .pattern = "mp4;mov;mkv;webm;avi;m4v;mxf;mts;mp3;wav;aac;flac;m4a;ogg;opus;png;jpg;jpeg;webp;gif;bmp;tif;tiff" },
+                    .{ .name = "Video, audio, and images", .pattern = "mp4;mov;mkv;webm;avi;m4v;mxf;mts;mp3;wav;aac;flac;m4a;ogg;opus;png;jpg;jpeg;webp;gif;bmp;tif;tiff;svg" },
                     .{ .name = "All files", .pattern = "*" },
                 };
                 const dir = if (self.doc) |*d| d.dir else null;

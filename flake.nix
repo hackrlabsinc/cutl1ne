@@ -35,6 +35,12 @@
             sha256 = "13dq891sjjq8pczi4fgkc7hldmvbp3bxjwnvc0n4ws7037bv5c4p";
           };
           luauPackage = "N-V-__8AAPjfGgFG_Ps7mXvCH5VHQbc2TojbrtiKBntwm277";
+          # The nanosvg commit in build.zig.zon, which draws SVG pictures.
+          nanosvg = pkgs.fetchzip {
+            url = "https://github.com/memononen/nanosvg/archive/239e102ec2c691f2902e20ace2ed36ee4a35cfe6.tar.gz";
+            sha256 = "18nl3y2f9g3jsrf32hgv3h0h8j7vv9dr27jibj9dbpq031x1rkam";
+          };
+          nanosvgPackage = "N-V-__8AAE5yBwD_bLZNt1HvBZCk6poKiYnxBFzEuwomFCsa";
           root = ''
             export PKG_CONFIG_PATH="${
               lib.makeSearchPath "lib/pkgconfig" (
@@ -103,6 +109,7 @@
               chmod -R u+w "$NIX_BUILD_TOP/chezui"
               mkdir -p "$sourceRoot/zig-pkg"
               cp -r ${luau} "$sourceRoot/zig-pkg/${luauPackage}"
+              cp -r ${nanosvg} "$sourceRoot/zig-pkg/${nanosvgPackage}"
               chmod -R u+w "$sourceRoot/zig-pkg"
             '';
             configurePhase = ''export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-cache"'';

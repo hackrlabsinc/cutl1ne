@@ -79,6 +79,9 @@ pub const Sources = struct {
     typesetter: text.Typesetter = .{},
     /// Each text media's picture as last set, by media index.
     texts: std.AutoHashMapUnmanaged(u32, SetText) = .empty,
+    /// Open SVG pictures, by media index, and each one as last drawn.
+    vectors: std.AutoHashMapUnmanaged(u32, ?*stream.Vector) = .empty,
+    drawn: std.AutoHashMapUnmanaged(u32, SetText) = .empty,
 
     /// A text's picture, and what it was set from.
     const SetText = struct { key: u64, pixels: []u8 = &.{}, size: [2]u32 = .{ 0, 0 } };
@@ -102,7 +105,41 @@ pub const Sources = struct {
         var set = self.texts.valueIterator();
         while (set.next()) |entry| self.allocator.free(entry.pixels);
         self.texts.deinit(self.allocator);
+        var vectors = self.vectors.valueIterator();
+        while (vectors.next()) |open| if (open.*) |x| x.close();
+        self.vectors.deinit(self.allocator);
+        var drawn = self.drawn.valueIterator();
+        while (drawn.next()) |entry| self.allocator.free(entry.pixels);
+        self.drawn.deinit(self.allocator);
         self.typesetter.deinit();
+    }
+
+    fn vector(self: *Sources, snapshot: *const Snapshot, media: u32) ?*stream.Vector {
+        const entry = self.vectors.getOrPut(self.allocator, media) catch return null;
+        if (!entry.found_existing) entry.value_ptr.* = stream.Vector.open(snapshot.paths[media]);
+        return entry.value_ptr.*;
+    }
+
+    /// SVG media `media` drawn at `size`, drawn again only when the size changes.
+    fn drawVector(self: *Sources, media: u32, picture: *stream.Vector, size: [2]u32) ?SetText {
+        const key = @as(u64, size[0]) << 32 | size[1];
+        const entry = self.drawn.getOrPut(self.allocator, media) catch return null;
+        if (!entry.found_existing) entry.value_ptr.* = .{ .key = key +% 1 };
+        const cached = entry.value_ptr;
+        if (cached.key != key) {
+            const len = size[0] * size[1] * 4;
+            if (cached.pixels.len < len) {
+                self.allocator.free(cached.pixels);
+                cached.pixels = self.allocator.alloc(u8, len) catch {
+                    cached.pixels = &.{};
+                    return null;
+                };
+            }
+            if (!picture.render(size[0], size[1], cached.pixels[0..len])) return null;
+            cached.key = key;
+            cached.size = size;
+        }
+        return cached.*;
     }
 
     /// Text media `media`'s picture at its size times `scale`, set again only
@@ -197,6 +234,14 @@ pub const Sources = struct {
             if (placement.size[0] < 0.5 or placement.size[1] < 0.5) return null;
             return .{ .source = .{ .text = .{ .media = clip.media, .words = words, .scale = k * clip.value(.scale, at) } }, .picture = measured, .placement = placement, .opacity = opacity, .color = color };
         }
+        // SVG pictures fit the frame like footage, and are drawn at the size they show.
+        if (stream.Vector.isPath(snapshot.paths[clip.media])) {
+            const picture = self.vector(snapshot, clip.media) orelse return null;
+            const own = picture.size();
+            const placement = Placement.ofClip(size, Placement.fitted(size, own), clip, at);
+            if (placement.size[0] < 0.5 or placement.size[1] < 0.5) return null;
+            return .{ .source = .{ .vector = .{ .media = clip.media, .picture = picture } }, .picture = .{ @intFromFloat(@ceil(own[0])), @intFromFloat(@ceil(own[1])) }, .placement = placement, .opacity = opacity, .color = color };
+        }
         const reader = self.video(snapshot, clip.media, ti) orelse return null;
         const picture = reader.size();
         const frame_size = Placement.fitted(size, .{ @floatFromInt(picture[0]), @floatFromInt(picture[1]) });
@@ -210,6 +255,8 @@ pub const Sources = struct {
             video: struct { reader: *stream.Video, seconds: f64 },
             /// Text media `media`, set at its size times `scale`.
             text: struct { media: u32, words: project.Text, scale: f32 },
+            /// SVG media `media`.
+            vector: struct { media: u32, picture: *stream.Vector },
         },
         /// The source picture's size in pixels.
         picture: [2]u32,
@@ -221,7 +268,7 @@ pub const Sources = struct {
         fn seeThrough(self: Layer) bool {
             return switch (self.source) {
                 .video => |v| v.reader.hasAlpha(),
-                .text => true,
+                .text, .vector => true,
             };
         }
 
@@ -251,6 +298,14 @@ pub const Sources = struct {
                 const set = self.setText(t.media, t.words, t.scale) orelse return false;
                 w = set.size[0];
                 h = set.size[1];
+                const picture = self.layerPixels(w * h * 4) orelse return false;
+                @memcpy(picture, set.pixels[0 .. w * h * 4]);
+            },
+            // Vectors are drawn at the size they show, up to twice the frame's.
+            .vector => |v| {
+                w = std.math.clamp(@as(u32, @intFromFloat(@round(p.size[0]))), 1, 2 * width);
+                h = std.math.clamp(@as(u32, @intFromFloat(@round(p.size[1]))), 1, 2 * height);
+                const set = self.drawVector(v.media, v.picture, .{ w, h }) orelse return false;
                 const picture = self.layerPixels(w * h * 4) orelse return false;
                 @memcpy(picture, set.pixels[0 .. w * h * 4]);
             },

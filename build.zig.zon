@@ -10,6 +10,10 @@
             .url = "https://github.com/luau-lang/luau/archive/refs/tags/0.738.tar.gz",
             .hash = "N-V-__8AAPjfGgFG_Ps7mXvCH5VHQbc2TojbrtiKBntwm277",
         },
+        .nanosvg = .{
+            .url = "https://github.com/memononen/nanosvg/archive/239e102ec2c691f2902e20ace2ed36ee4a35cfe6.tar.gz",
+            .hash = "N-V-__8AAE5yBwD_bLZNt1HvBZCk6poKiYnxBFzEuwomFCsa",
+        },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src", "data", "README.md" },
 }

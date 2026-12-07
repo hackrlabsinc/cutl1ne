@@ -30,7 +30,7 @@ git clone git@github.com:hackrlabsinc/chezui.git ../chezui
 zig build run
 ```
 
-If SDL3 is outside the default search paths, pass `-Dsdl-include=DIR -Dsdl-lib=DIR -Dttf-prefix=DIR` to `zig build`. Zig fetches Luau on the first build. Installing puts a desktop entry and a MIME type for `.c1` files under `share/`, so file managers open projects with cutl1ne.
+If SDL3 is outside the default search paths, pass `-Dsdl-include=DIR -Dsdl-lib=DIR -Dttf-prefix=DIR` to `zig build`. Zig fetches Luau and nanosvg on the first build. Installing puts a desktop entry and a MIME type for `.c1` files under `share/`, so file managers open projects with cutl1ne.
 
 ### With Nix
 
@@ -100,7 +100,7 @@ On macOS, use Command (⌘) in place of Ctrl for the shortcuts below, except Ctr
 
 | Action | How |
 | --- | --- |
-| Import | Drop files on the window, click **Import**, or press Ctrl+I. Files move into the project's `assets` folder. Besides video and audio, pictures such as PNG, JPEG, and WebP go on video tracks and last 5 seconds, or as long as they're trimmed to; animated GIFs play like video. Transparent parts of pictures show the tracks under them |
+| Import | Drop files on the window, click **Import**, or press Ctrl+I. Files move into the project's `assets` folder. Besides video and audio, pictures such as PNG, JPEG, WebP, and SVG go on video tracks and last 5 seconds, or as long as they're trimmed to; animated GIFs play like video. SVG pictures stay sharp at any scale. Transparent parts of pictures show the tracks under them |
 | Place a clip | Drag a file onto a track, double-click it, or press Enter in Media. Video goes on a video track, with its sound on an audio track. While dragging, the clips it would make show where they'd land; where a track is taken, they go on another, or on a new track at the top or bottom. Drop on the row that adds a track to place it on a new one |
 | Scrub | Click or drag on the ruler; ← and → step a frame, Shift steps a second; Home and End |
 | Play | The buttons under the Viewer play backward or forward, jump back or forward, and set the playback speed. Right-click a jump button, or press Shift+F10 in the Viewer, to choose how far it jumps; Alt+← and Alt+→ jump too. Space plays and pauses; J, K, and L play backward, pause, and play forward, and pressing J or L again plays faster |

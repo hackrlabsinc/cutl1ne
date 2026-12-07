@@ -27,6 +27,10 @@ pub fn build(b: *std.Build) void {
     app.addCSourceFile(.{ .file = b.path("src/media/decode.c") });
     app.addCSourceFile(.{ .file = b.path("src/media/stream.c") });
     app.addIncludePath(b.path("src/media"));
+    // SVG pictures draw through nanosvg; see src/media/vector.h.
+    const nanosvg = b.dependency("nanosvg", .{});
+    app.addCSourceFile(.{ .file = b.path("src/media/vector.c") });
+    app.addIncludePath(nanosvg.path("src"));
     for ([_][]const u8{ "libavformat", "libavcodec", "libavutil", "libswscale", "libswresample", "libavfilter" }) |library| app.linkSystemLibrary(library, .{ .use_pkg_config = .force });
     app.link_libc = true;
     // Versions shown in Settings, under About.

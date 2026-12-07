@@ -181,6 +181,7 @@ pub fn imageFormatName(id: []const u8) []const u8 {
     const names = [_][2][]const u8{
         .{ "png", "PNG" },   .{ "mjpeg", "JPEG" }, .{ "webp", "WebP" }, .{ "bmp", "BMP" },
         .{ "tiff", "TIFF" }, .{ "gif", "GIF" },    .{ "qoi", "QOI" },   .{ "jpegxl", "JPEG XL" },
+        .{ "svg", "SVG" },
     };
     for (names) |pair| if (std.mem.eql(u8, id, pair[0])) return pair[1];
     return id;

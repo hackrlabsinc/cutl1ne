@@ -43,6 +43,42 @@ pub const Video = opaque {
     }
 };
 
+/// SVG pictures, drawn at any size; see vector.h.
+pub const Vector = opaque {
+    extern fn cut_is_vector_path(path: [*:0]const u8) c_int;
+    extern fn cut_vector_open(path: [*:0]const u8) ?*Vector;
+    extern fn cut_vector_size(vector: *Vector, width: *f32, height: *f32) void;
+    extern fn cut_vector_render(vector: *Vector, width: c_int, height: c_int, rgba: [*]u8) c_int;
+    extern fn cut_vector_close(vector: *Vector) void;
+
+    /// Whether `path` names an SVG file.
+    pub fn isPath(path: [:0]const u8) bool {
+        return cut_is_vector_path(path.ptr) != 0;
+    }
+
+    pub fn open(path: [:0]const u8) ?*Vector {
+        return cut_vector_open(path.ptr);
+    }
+
+    /// The picture's own size, in pixels.
+    pub fn size(self: *Vector) [2]f32 {
+        var w: f32 = 0;
+        var h: f32 = 0;
+        cut_vector_size(self, &w, &h);
+        return .{ w, h };
+    }
+
+    /// Draws all of the picture at exactly `width` × `height`, with its alpha.
+    pub fn render(self: *Vector, width: u32, height: u32, rgba: []u8) bool {
+        std.debug.assert(rgba.len >= width * height * 4);
+        return cut_vector_render(self, @intCast(width), @intCast(height), rgba.ptr) == 0;
+    }
+
+    pub fn close(self: *Vector) void {
+        cut_vector_close(self);
+    }
+};
+
 extern fn cut_ffmpeg_version() [*:0]const u8;
 extern fn cut_ffmpeg_license() [*:0]const u8;
 extern fn cut_ffmpeg_configuration() [*:0]const u8;
@@ -190,4 +226,23 @@ test "encoded video reads back frame-accurately, and audio at any speed" {
         audio.read(5, &buffer);
         for (buffer) |s| try std.testing.expectEqual(@as(f32, 0), s);
     }
+}
+
+test "SVG pictures draw at any size, see-through where they're empty" {
+    var buffer: [256]u8 = undefined;
+    const path = scratchPath(&buffer, "cutl1ne-vector.svg");
+    const file = std.c.fopen(path.ptr, "w") orelse return error.SkipZigTest;
+    const svg = "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'><rect x='10' y='5' width='20' height='10' fill='#ff0000'/></svg>";
+    _ = std.c.fwrite(svg.ptr, 1, svg.len, file);
+    _ = std.c.fclose(file);
+    try std.testing.expect(Vector.isPath(path) and !Vector.isPath("clip.mp4"));
+    const picture = Vector.open(path) orelse return error.OpenFailed;
+    defer picture.close();
+    try std.testing.expectEqual([2]f32{ 40, 20 }, picture.size());
+    // At twice its size, the red box is in the middle and the corners are clear.
+    var rgba: [80 * 40 * 4]u8 = undefined;
+    try std.testing.expect(picture.render(80, 40, &rgba));
+    const center = (20 * 80 + 40) * 4;
+    try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255 }, rgba[center..][0..4]);
+    try std.testing.expectEqual(@as(u8, 0), rgba[3]);
 }
