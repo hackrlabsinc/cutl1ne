@@ -21,6 +21,8 @@ pub const Info = extern struct {
     poster: ?[*]u8 = null,
     poster_width: c_int = 0,
     poster_height: c_int = 0,
+    /// A single picture, which shows for as long as its clip lasts.
+    still: c_int = 0,
 
     pub fn videoCodec(self: *const Info) []const u8 {
         return std.mem.sliceTo(&self.video_codec, 0);
@@ -173,6 +175,16 @@ pub const Library = struct {
         return null;
     }
 };
+
+/// Familiar names for picture formats; others keep FFmpeg's short name.
+pub fn imageFormatName(id: []const u8) []const u8 {
+    const names = [_][2][]const u8{
+        .{ "png", "PNG" },   .{ "mjpeg", "JPEG" }, .{ "webp", "WebP" }, .{ "bmp", "BMP" },
+        .{ "tiff", "TIFF" }, .{ "gif", "GIF" },    .{ "qoi", "QOI" },   .{ "jpegxl", "JPEG XL" },
+    };
+    for (names) |pair| if (std.mem.eql(u8, id, pair[0])) return pair[1];
+    return id;
+}
 
 /// Familiar names for common codecs; others keep FFmpeg's short name.
 pub fn codecName(id: []const u8) []const u8 {

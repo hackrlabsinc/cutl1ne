@@ -12,7 +12,13 @@ typedef struct {
   /// RGBA pixels of a frame near the start, or NULL. Free with cut_media_free.
   uint8_t *poster;
   int poster_width, poster_height;
+  /// A single picture, such as a PNG or JPEG, which shows for as long as its
+  /// clip lasts. Its duration is 0.
+  int still;
 } CutMediaInfo;
+
+/// Whether FFmpeg's demuxer `name` reads single pictures rather than video.
+int cut_is_still_format(const char *name);
 
 /// Returns 0 when the file has a video or audio stream FFmpeg can read. The
 /// poster frame fits max_w × max_h; pass 0 to skip decoding it.

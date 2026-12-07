@@ -81,6 +81,14 @@ done:
   return rgba;
 }
 
+int cut_is_still_format(const char *name) {
+  // Picture files read through "image2", or a "_pipe" demuxer such as
+  // "png_pipe". Animated GIFs have their own demuxer, and play as video.
+  size_t n = strlen(name);
+  return strcmp(name, "image2") == 0 ||
+         (n > 5 && strcmp(name + n - 5, "_pipe") == 0);
+}
+
 int cut_probe(const char *path, CutMediaInfo *info, int max_w, int max_h) {
   memset(info, 0, sizeof *info);
   av_log_set_level(AV_LOG_ERROR);
@@ -122,6 +130,10 @@ int cut_probe(const char *path, CutMediaInfo *info, int max_w, int max_h) {
     info->fps_den = rate.den;
     copy_name(info->video_codec, sizeof info->video_codec,
               avcodec_get_name(stream->codecpar->codec_id));
+    if (cut_is_still_format(format->iformat->name)) {
+      info->still = 1;
+      info->duration_us = 0;
+    }
     if (video_decoder && max_w > 0 && max_h > 0) {
       // A frame a tenth of the way in, capped at two seconds, avoids black
       // leaders.

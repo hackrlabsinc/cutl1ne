@@ -378,6 +378,7 @@ fn drawMedia(a: *const App, c: Canvas) void {
             .ready => blk: {
                 var d: [16]u8 = undefined;
                 const length = media.shortDuration(&d, info.info.duration_us);
+                if (info.info.still != 0) break :blk std.fmt.bufPrint(&buffer, "Image  ·  {d} × {d}", .{ info.info.width, info.info.height }) catch "";
                 break :blk if (info.info.has_video != 0) std.fmt.bufPrint(&buffer, "{s}  ·  {d} × {d}", .{ length, info.info.width, info.info.height }) catch "" else std.fmt.bufPrint(&buffer, "{s}  ·  audio", .{length}) catch "";
             },
         } else "Reading…";
@@ -508,6 +509,12 @@ pub const Inspector = struct {
             return;
         }
         const info = &clip.info;
+        if (info.still != 0) {
+            self.add("Resolution", "{d} × {d}", .{ info.width, info.height });
+            self.add("Format", "{s}", .{media.imageFormatName(info.videoCodec())});
+            self.add("File", "{s}", .{std.fs.path.basename(m.path)});
+            return;
+        }
         var d: [16]u8 = undefined;
         self.add("Duration", "{s}", .{media.shortDuration(&d, info.duration_us)});
         if (info.has_video != 0) {

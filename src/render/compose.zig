@@ -123,7 +123,12 @@ pub const Sources = struct {
         var shown = false;
         for (lowest..tracks.len) |ti| {
             const layer = self.layerAt(snapshot, ti, t, size) orelse continue;
-            if (self.draw(snapshot, layer, width, height, pixels)) shown = true;
+            if (self.draw(snapshot, layer, width, height, pixels)) {
+                shown = true;
+            } else if (covered and ti == lowest) {
+                // The frame wasn't cleared for it, so it's cleared now.
+                black(pixels);
+            }
         }
         return shown;
     }

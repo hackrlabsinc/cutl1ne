@@ -1,5 +1,6 @@
 // Frame-accurate video reading, speed-adjusted audio reading, and encoding.
 #include "stream.h"
+#include "decode.h"
 
 #include <libavcodec/avcodec.h>
 #include <libavfilter/avfilter.h>
@@ -104,6 +105,8 @@ static int input_next(Input *in) {
 
 struct CutVideo {
   Input in;
+  // A single picture, shown whatever the time.
+  int still;
   AVFrame *shown;
   double shown_at, shown_until;
   int have;
@@ -119,6 +122,7 @@ CutVideo *cut_video_open(const char *path) {
     cut_video_close(v);
     return NULL;
   }
+  v->still = cut_is_still_format(v->in.format->iformat->name);
   return v;
 }
 
@@ -171,6 +175,18 @@ static int render(CutVideo *v, int width, int height, uint8_t *rgba) {
 
 // Makes `v->shown` the frame shown at `seconds`. Returns 0 on success.
 static int show(CutVideo *v, double seconds) {
+  // A single picture is decoded once and kept. Picture files can't seek, so
+  // it's read straight from the start.
+  if (v->still) {
+    if (v->have)
+      return 0;
+    if (input_next(&v->in) < 0)
+      return -1;
+    av_frame_unref(v->shown);
+    av_frame_move_ref(v->shown, v->in.frame);
+    v->have = 1;
+    return 0;
+  }
   if (v->have && seconds >= v->shown_at && seconds < v->shown_until)
     return 0;
   // Short jumps forward decode through; anything else seeks.
