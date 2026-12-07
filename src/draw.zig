@@ -631,11 +631,14 @@ fn drawTimeline(a: *const App, c: Canvas) void {
         var buffer: [8]u8 = undefined;
         const label = tv.nextTrackLabel(&buffer, timeline.*, kind);
         const pressed = a.press == (if (kind == .video) Control.add_video else Control.add_audio);
-        const hover: f32 = if (pressed) 1 else if (a.hover_add == kind) 0.7 else 0;
+        // Dragged media that would make a new track lights up the row it'd take.
+        const adding = if (mediaLanding(a)) |spot| (spot.track(kind) orelse 0) >= timeline.tracks.items.len else false;
+        const hover: f32 = if (pressed) 1 else if (a.hover_add == kind or adding) 0.7 else 0;
         const box = view.addRect(r, timeline.*, kind);
         (ui.Button{ .label = label, .icon = ui.Icon.lucide.plus, .label_hidden = true, .subdued = true }).drawQuiet(tracks_clip, box, t, hover);
         tracks_clip.text(box.x + 10, box.y + 8, label, ui.blend(t.muted, t.ink, hover));
     }
+    if (mediaLanding(a)) |spot| drawLanding(a, tracks_clip, r, timeline, spot);
     // Shows when the tracks don't all fit, so a row cut off at the edge reads as scrollable.
     scrollbars.drawBar(a, tracks_clip, .timeline);
 
@@ -844,7 +847,42 @@ fn drawTrimEdge(c: Canvas, clip: Rect, start: bool) void {
     c.pill(bar, trim_color);
 }
 
+/// Where the media being dragged would land, if it's over the timeline.
+fn mediaLanding(a: *const App) ?app_mod.Placement {
+    return if (a.drag == .media) a.drag.media.landing else null;
+}
+
+/// Ghosts of the clips dragged media would make, on the tracks they'd land on:
+/// existing tracks, or the rows that add new ones. A line marks where they start.
+fn drawLanding(a: *const App, c: Canvas, r: Rect, timeline: *const model.Timeline, spot: app_mod.Placement) void {
+    const t = a.theme;
+    const p = a.currentProject() orelse return;
+    const lanes = tv.View.lanes(r);
+    const area = tv.View.trackArea(r);
+    const x0 = a.view.xAt(r, spot.clip.at);
+    const x1 = a.view.xAt(r, spot.clip.end());
+    const clipped = c.clipTo(.{ .x = lanes.x, .y = area.y, .w = lanes.w, .h = area.h });
+    defer clipped.unclip(c);
+    var faint = clipped;
+    faint.opacity *= 0.7;
+    faint.fill(.{ .x = x0, .y = area.y, .w = 1, .h = area.h }, t.ink);
+    for ([_]model.Kind{ .video, .audio }) |kind| {
+        const ti = spot.track(kind) orelse continue;
+        const row = if (ti < timeline.tracks.items.len) a.view.row(r, timeline.*, ti) else a.view.addRect(r, timeline.*, kind);
+        const ghost = Rect{ .x = x0, .y = row.y + 2, .w = @max(2, x1 - x0), .h = row.h - 4 };
+        var shade = clipped;
+        shade.opacity *= 0.6;
+        shade.rounded(ghost, 5, ui.blend(t.panel, kindColor(kind), 0.6));
+        clipped.outline(ghost, 5, 2, ui.blend(kindColor(kind), 0xffffff, 0.35));
+        const inner = clipped.clipTo(.{ .x = ghost.x + 1, .y = ghost.y, .w = @max(0, ghost.w - 2), .h = ghost.h });
+        inner.typeAt(ghost.x + 8, ghost.y + 4, p.media[spot.clip.media].name, t.ink, 12, false);
+        inner.unclip(clipped);
+    }
+}
+
 fn drawMediaGhost(a: *const App, c: Canvas) void {
+    // Over the timeline, the clips it would make show instead.
+    if (a.drag.media.landing != null) return;
     const p = a.currentProject() orelse return;
     const m = p.media[a.drag.media.media];
     var x: f32 = 0;

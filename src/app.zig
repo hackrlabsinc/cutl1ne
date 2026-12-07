@@ -111,7 +111,8 @@ pub const Drag = union(enum) {
     scrub,
     /// A press on a media row that becomes a drag once the pointer moves.
     media_pending: struct { media: u32, x: i32, y: i32 },
-    media: struct { media: u32 },
+    /// Media dragged from the bin; `landing` is where it would go if dropped now.
+    media: struct { media: u32, landing: ?Placement = null },
     move: struct { track: usize, clip: usize, grab: i64, original: model.Clip, current_track: usize },
     trim: struct { track: usize, clip: usize, start: bool, original: model.Clip },
     /// A point on a clip's property curve, being dragged.
@@ -125,6 +126,22 @@ pub const Drag = union(enum) {
     divider: ui.Dock.Divider,
     /// A scrollbar, held to scroll its view.
     scrollbar: @import("ui/scrollbars.zig").Id,
+};
+
+/// Where media dropped on the timeline aims: a frame, and a track it prefers,
+/// or a new track of a kind when it's over the row that adds one.
+pub const Aim = struct { at: i64, track: ?usize = null, new: ?model.Kind = null };
+
+/// Where media lands: its clip, and the tracks its picture and sound go on.
+/// Tracks numbered at or past the timeline's count are new, added in order.
+pub const Placement = struct {
+    clip: model.Clip,
+    video: ?usize = null,
+    audio: ?usize = null,
+
+    pub fn track(self: Placement, kind: model.Kind) ?usize {
+        return if (kind == .video) self.video else self.audio;
+    }
 };
 
 /// A point on a clip's property curve.
@@ -471,50 +488,87 @@ pub const App = struct {
         return View.extent(self.duration(), fps);
     }
 
-    /// Places media `index` on the timeline at `at`: its picture on a video track
-    /// and its sound on an audio track, starting together. `hint` prefers a track.
-    pub fn place(self: *App, index: u32, at_frame: i64, hint: ?usize) void {
+    /// Places media `index` on the timeline where `aim` says: its picture on a
+    /// video track and its sound on an audio track, starting together.
+    pub fn place(self: *App, index: u32, aim: Aim) void {
         const p = self.currentProject() orelse return;
         const clip_info = self.library.byPath(p.media[index].path) orelse return;
         if (clip_info.state == .reading) return self.say(false, "Still reading {s}", .{p.media[index].name});
         if (clip_info.state == .failed) return self.say(true, "{s} can't be read, so it can't go on the timeline", .{p.media[index].name});
+        const spot = self.landing(index, aim) orelse return;
+        var next = self.editable() orelse return;
+        inline for (.{ model.Kind.video, model.Kind.audio }) |kind| if (spot.track(kind)) |ti| {
+            if (ti >= next.tracks.items.len) next.tracks.append(allocator, .{ .kind = kind }) catch return next.deinit(allocator);
+            next.tracks.items[ti].clips.append(allocator, spot.clip) catch {};
+            next.tracks.items[ti].sort();
+        };
+        const kind: model.Kind = if (spot.video != null) .video else .audio;
+        const ordinal = kindOrdinal(next, spot.track(kind) orelse return next.deinit(allocator));
+        self.commit(&next);
+        // The file lists video tracks before audio ones, so after the commit the
+        // clip is found by its track's place among those of its kind.
+        const current = self.timeline() orelse return;
+        var seen: usize = 0;
+        for (current.tracks.items, 0..) |track, ti| if (track.kind == kind) {
+            if (seen == ordinal) {
+                for (track.clips.items, 0..) |c, ci| if (c.at == spot.clip.at and c.media == index) {
+                    self.selection = .{ .track = ti, .clip = ci };
+                };
+                break;
+            }
+            seen += 1;
+        };
+        self.focus = .timeline;
+        self.say(false, "Added {s} at {s}", .{ p.media[index].name, self.timecode(spot.clip.at) });
+    }
+
+    /// How many tracks of track `ti`'s kind come before it.
+    fn kindOrdinal(t: model.Timeline, ti: usize) usize {
+        var count: usize = 0;
+        for (t.tracks.items[0..ti]) |track| if (track.kind == t.tracks.items[ti].kind) {
+            count += 1;
+        };
+        return count;
+    }
+
+    /// Where media `index` would land for `aim`, or null while it can't be placed.
+    pub fn landing(self: *const App, index: u32, aim: Aim) ?Placement {
+        const p = self.currentProject() orelse return null;
+        const t = self.timeline() orelse return null;
+        if (index >= p.media.len) return null;
+        const clip_info = self.library.byPath(p.media[index].path) orelse return null;
+        if (clip_info.state != .ready) return null;
         const info = clip_info.info;
         var length = p.rate.frames(@as(f64, @floatFromInt(info.duration_us)) / 1e6);
         if (length <= 0) length = p.rate.frames(5);
-        var next = self.editable() orelse return;
-        const clip = model.Clip{ .media = index, .at = @max(0, at_frame), .from = 0, .to = length };
-        var placed_track: ?usize = null;
-        inline for (.{ model.Kind.video, model.Kind.audio }) |kind| {
-            const wanted = if (kind == .video) info.has_video != 0 else info.has_audio != 0;
-            if (wanted) {
-                const track = findTrack(&next, kind, clip, hint) catch {
-                    next.deinit(allocator);
-                    return;
-                };
-                next.tracks.items[track].clips.append(allocator, clip) catch {};
-                next.tracks.items[track].sort();
-                if (placed_track == null) placed_track = track;
-            }
-        }
-        const track = placed_track orelse {
-            next.deinit(allocator);
-            return;
-        };
-        const sorted_index = for (next.tracks.items[track].clips.items, 0..) |c, i| {
-            if (c.at == clip.at) break i;
-        } else 0;
-        self.commit(&next);
-        self.selection = .{ .track = track, .clip = sorted_index };
-        self.focus = .timeline;
-        self.say(false, "Added {s} at {s}", .{ p.media[index].name, self.timecode(clip.at) });
+        return plan(t.*, .{ .media = index, .at = @max(0, aim.at), .from = 0, .to = length }, info.has_video != 0, info.has_audio != 0, aim);
     }
 
-    /// A track of `kind` where `clip` fits: the hinted one, then others, then a new one.
-    fn findTrack(t: *model.Timeline, kind: model.Kind, clip: model.Clip, hint: ?usize) !usize {
-        if (hint) |h| if (h < t.tracks.items.len and t.tracks.items[h].kind == kind and t.tracks.items[h].fits(clip, null)) return h;
-        for (t.tracks.items, 0..) |track, i| if (track.kind == kind and track.fits(clip, null)) return i;
-        try t.tracks.append(allocator, .{ .kind = kind });
-        return t.tracks.items.len - 1;
+    /// The tracks `clip` lands on: a new one when aimed at one, else the aimed
+    /// track, then the first other where it fits, then a new one.
+    fn plan(t: model.Timeline, clip: model.Clip, video: bool, audio: bool, aim: Aim) ?Placement {
+        var result = Placement{ .clip = clip };
+        var added: usize = 0;
+        inline for (.{ model.Kind.video, model.Kind.audio }) |kind| {
+            const wanted = if (kind == .video) video else audio;
+            if (wanted) {
+                const tracks = t.tracks.items;
+                const aimed: ?usize = if (aim.new == kind) null else if (aim.track) |h|
+                    (if (h < tracks.len and tracks[h].kind == kind and tracks[h].fits(clip, null)) h else null)
+                else
+                    null;
+                const first: ?usize = if (aim.new == kind) null else for (tracks, 0..) |track, i| {
+                    if (track.kind == kind and track.fits(clip, null)) break i;
+                } else null;
+                const chosen = aimed orelse first orelse blk: {
+                    added += 1;
+                    break :blk tracks.len + added - 1;
+                };
+                if (kind == .video) result.video = chosen else result.audio = chosen;
+            }
+        }
+        if (result.video == null and result.audio == null) return null;
+        return result;
     }
 
     var timecode_buffer: [16]u8 = undefined;
@@ -1394,4 +1448,29 @@ pub fn exportSettings(o: project.Export) !compose.ExportSettings {
 
 pub fn systemTheme() ui.Theme {
     return if (s.SDL_GetSystemTheme() == s.SDL_SYSTEM_THEME_LIGHT) ui.Theme.light else ui.Theme.dark;
+}
+
+test "dragged media lands on the aimed track, another that fits, or a new one" {
+    const a = std.testing.allocator;
+    var t = model.Timeline{};
+    defer t.deinit(a);
+    try t.tracks.append(a, .{ .kind = .video });
+    try t.tracks.append(a, .{ .kind = .audio });
+    try t.tracks.items[0].clips.append(a, .{ .media = 0, .at = 0, .from = 0, .to = 100 });
+    const clip = model.Clip{ .media = 1, .at = 50, .from = 0, .to = 48 };
+    // V1 is taken there, so the picture goes on a new track; the sound fits A1.
+    const over = App.plan(t, clip, true, true, .{ .at = 50, .track = 0 }).?;
+    try std.testing.expect(over.video == 2 and over.audio == 1);
+    // After V1's clip, both fit where they're aimed and beside it.
+    var later = clip;
+    later.at = 100;
+    const after = App.plan(t, later, true, true, .{ .at = 100, .track = 1 }).?;
+    try std.testing.expect(after.video == 0 and after.audio == 1);
+    // Over the row that adds an audio track, the sound gets a new one.
+    const new = App.plan(t, later, true, true, .{ .at = 100, .new = .audio }).?;
+    try std.testing.expect(new.video == 0 and new.audio == 2);
+    // Two new tracks are numbered in the order they're added.
+    const both = App.plan(t, clip, true, true, .{ .at = 50, .new = .audio }).?;
+    try std.testing.expect(both.video == 2 and both.audio == 3);
+    try std.testing.expect(App.plan(t, clip, false, false, .{ .at = 0 }) == null);
 }

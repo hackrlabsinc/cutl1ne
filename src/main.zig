@@ -645,7 +645,7 @@ fn keyInProject(app: *App, code: s.SDL_Keycode, shift: bool) bool {
                 s.SDLK_HOME => app.bin.key(draw.binRect(app), .home),
                 s.SDLK_END => app.bin.key(draw.binRect(app), .end),
                 // Enter places the selected file at the playhead.
-                s.SDLK_RETURN, s.SDLK_KP_ENTER => if (app.bin.selected) |i| app.place(@intCast(i), app.playhead, app.selection.track),
+                s.SDLK_RETURN, s.SDLK_KP_ENTER => if (app.bin.selected) |i| app.place(@intCast(i), .{ .at = app.playhead, .track = app.selection.track }),
                 else => return false,
             },
             // With a clip selected, Up and Down choose one of its properties and Left
@@ -741,7 +741,7 @@ fn press(app: *App, x: i32, y: i32, clicks: u8) void {
     if (app.bin.hit(draw.binRect(app), x, y)) |i| {
         app.bin.select(draw.binRect(app), i);
         app.selection = .{};
-        if (clicks >= 2) app.place(@intCast(i), app.playhead, null) else app.drag = .{ .media_pending = .{ .media = @intCast(i), .x = x, .y = y } };
+        if (clicks >= 2) app.place(@intCast(i), .{ .at = app.playhead }) else app.drag = .{ .media_pending = .{ .media = @intCast(i), .x = x, .y = y } };
         return;
     }
     const timeline = app.timeline() orelse return;
@@ -833,6 +833,32 @@ fn curvePointAt(app: *const App, x: i32, y: i32) ?app_mod.PointRef {
     const ci = h.curve.clip orelse return null;
     const index = app.pointAt(h.curve.track, ci, h.curve.property, x, y) orelse return null;
     return .{ .track = h.curve.track, .clip = ci, .property = h.curve.property, .index = index };
+}
+
+/// Where media dropped at (x, y) aims: the frame under the pointer, snapped,
+/// and the track there, or a new track over the rows that add one.
+fn mediaAim(app: *const App, x: i32, y: i32) ?app_mod.Aim {
+    const t = app.timeline() orelse return null;
+    const r = app.view_layout().timeline;
+    if (!tv.View.trackArea(r).contains(x, y)) return null;
+    const at = app.snap(r, app.view.frameAt(r, x), null, null);
+    for ([_]model.Kind{ .video, .audio }) |kind| {
+        const add = app.view.addRect(r, t.*, kind);
+        if (y >= add.y and y < add.y + add.h) return .{ .at = at, .new = kind };
+    }
+    const hit = app.view.hit(r, t.*, x, y) orelse return null;
+    const track: usize = switch (hit) {
+        .ruler => return null,
+        .head, .resize, .expand => |i| i,
+        .clip => |c| c.track,
+        .lane => |lane| lane.track,
+        .curve => |curve| curve.track,
+    };
+    return .{ .at = at, .track = track };
+}
+
+fn mediaLanding(app: *const App, media_index: u32, x: i32, y: i32) ?app_mod.Placement {
+    return app.landing(media_index, mediaAim(app, x, y) orelse return null);
 }
 
 /// Stretches `clip`, clip `i` of `track`, so its start or end edge meets
@@ -945,9 +971,13 @@ fn motion(app: *App, x: i32, y: i32) bool {
         .divider => |divider| app.dock.resize(app.dockArea(), divider, x, y),
         .scrollbar => |id| scrollbars.drag(app, id, y),
         .media_pending => |m| if (@abs(x - m.x) + @abs(y - m.y) > 4) {
-            app.drag = .{ .media = .{ .media = m.media } };
+            app.drag = .{ .media = .{ .media = m.media, .landing = mediaLanding(app, m.media, x, y) } };
         },
-        .media => {},
+        // The ghost follows the pointer, and shows where the media would land.
+        .media => |*m| {
+            m.landing = mediaLanding(app, m.media, x, y);
+            return true;
+        },
         .resize => |rs| {
             var d = &(app.draft orelse return false);
             d.tracks.items[rs.track].height = @max(model.min_track_height, rs.height + y - rs.y);
@@ -1045,15 +1075,7 @@ fn release(app: *App, x: i32, y: i32) void {
     app.drag = .none;
     if (drag == .scrollbar) return scrollbars.end(app, drag.scrollbar);
     switch (drag) {
-        .media => |m| {
-            const r = app.view_layout().timeline;
-            const t = app.timeline() orelse return;
-            if (app.view.hit(r, t.*, x, y)) |h| switch (h) {
-                .lane => |lane| app.place(m.media, app.snap(r, lane.frame, null, null), lane.track),
-                .clip => |c| app.place(m.media, app.view.frameAt(r, x), c.track),
-                else => {},
-            };
-        },
+        .media => |m| if (mediaAim(app, x, y)) |aim| app.place(m.media, aim),
         .move => |mv| {
             const unchanged = app.draft != null and app.draft.?.tracks.items[mv.current_track].clips.items[mv.clip].samePlace(mv.original) and mv.current_track == mv.track;
             app.endDraft(!unchanged);
