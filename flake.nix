@@ -5,7 +5,7 @@
     nixpkgs.url = "github:nixos/nixpkgs/31ecbaca1bdefa45dffc409f0250bd8039ea0010";
     # Packaged builds use this ChezUI revision; development commands use the sibling ../chezui checkout.
     chezui = {
-      url = "git+ssh://git@github.com/hackrlabsinc/chezui";
+      url = "github:hackrlabsinc/chezui";
       flake = false;
     };
   };
