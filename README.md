@@ -150,3 +150,7 @@ Settings has these sections:
 Settings are saved as they change, in a `settings` file of `key = value` lines in cutl1ne's data folder, such as `~/.local/share/cutl1ne/settings`. It holds only what differs from the defaults. Set `CUTL1NE_FONT=/path/to/font.ttf` to replace the bundled Inter.
 
 Capture a frame with `nix run .#dev -- --capture out.png 2560 1600 dark 2 [PROJECT.c1] [FRAME]`: width and height are output pixels, followed by the theme, the display scale, a project to open, and the frame to show. Set `CUTL1NE_REDUCED_MOTION=1` to turn off scrolling animations, or `CUTL1NE_TRACE_INPUT=1` to print each frame's timing and how far it trails the newest pointer motion.
+
+## License
+
+cutl1ne is released under the [MIT License](LICENSE). Builds from the Nix flake link an FFmpeg built with GPL-licensed components, so those binaries are distributed under the terms of the GNU GPL. Settings › About lists the components cutl1ne is built with and their licenses.

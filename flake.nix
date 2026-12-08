@@ -124,6 +124,7 @@
               test -f $out/share/mime/packages/cutl1ne-project.xml
             '';
             meta.mainProgram = "cutl1ne";
+            meta.license = pkgs.lib.licenses.mit;
           };
         in
         {

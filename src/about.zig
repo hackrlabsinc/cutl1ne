@@ -10,8 +10,8 @@ pub const version = build_info.version;
 
 /// cutl1ne's license, in brief.
 pub const license =
-    "cutl1ne is free for everyone, people and companies alike. Donations are " ++
-    "appreciated and fund its development.";
+    "cutl1ne is free and open source under the MIT License, for people and " ++
+    "companies alike. Donations are appreciated and fund its development.";
 
 pub const Notice = struct {
     name: []const u8,
